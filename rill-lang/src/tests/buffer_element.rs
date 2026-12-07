@@ -188,12 +188,12 @@ fn the_legal_element_check_is_data_driven() {
     // spellings of `Double` answer alike and nothing else does.
     let env = TypeEnv::with_builtins();
     assert!(
-        env.is_buffer_element_name("Double"),
+        env.is_buffer_element_name("Double", 4),
         "`Double` is the element"
     );
     for other in ["Int", "Bool", "String", "()", "Buffer", "FixedBuffer"] {
         assert!(
-            !env.is_buffer_element_name(other),
+            !env.is_buffer_element_name(other, 4),
             "`{other}` must not be a buffer element"
         );
     }
@@ -212,14 +212,17 @@ fn the_legal_element_check_is_data_driven() {
     // alone is `Con(FixedBuffer, [])`, unsaturated but nameable — the same
     // answer a bare `List` gets.
     assert!(
-        env.vty_of_name("FixedBuffer").is_some(),
+        env.vty_of_name_in("FixedBuffer", 4).is_some(),
         "`FixedBuffer` alone is a nameable constructor"
     );
     assert!(
-        env.vty_of_expr(&crate::ast::TypeExpr::TApp(
-            "FixedBuffer".into(),
-            vec![crate::ast::TypeExpr::TName("Double".into())]
-        ))
+        env.vty_of_expr(
+            &crate::ast::TypeExpr::TApp(
+                "FixedBuffer".into(),
+                vec![crate::ast::TypeExpr::TName("Double".into())]
+            ),
+            4
+        )
         .is_some(),
         "`FixedBuffer Double` is the buffer value type"
     );

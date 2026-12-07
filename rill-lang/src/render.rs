@@ -1227,7 +1227,7 @@ mod tests {
             ],
         );
         for te in [&nested_in_arg, &nested_in_arg2] {
-            let vty = crate::types::infer::data_field_vty(&env, &[], te);
+            let vty = crate::types::infer::data_field_vty(&env, 4, &[], te);
             assert_eq!(
                 render_type_key(te),
                 crate::types::ty::value_type_key(&env, &vty).expect("concrete type spells a key"),

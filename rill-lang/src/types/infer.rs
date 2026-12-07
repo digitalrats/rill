@@ -1964,11 +1964,12 @@ fn max_placeholder(ty: &ValueTy) -> u32 {
 /// declared in the prelude and registered by [`TypeEnv::with_builtins`]).
 pub(crate) fn data_field_vty(
     env: &TypeEnv,
+    from: crate::types::ty::ModuleId,
     tyvars: &[String],
     te: &crate::ast::TypeExpr,
 ) -> ValueTy {
     let mut free: Vec<String> = Vec::new();
-    data_field_vty_with_free(env, tyvars, te, &mut free)
+    data_field_vty_scoped(env, tyvars, te, &mut free, from)
 }
 
 /// [`data_field_vty`] with an explicit free-variable list.
@@ -2003,13 +2004,9 @@ pub(crate) fn data_field_vty_scoped(
     free: &mut Vec<String>,
     owner: crate::types::ty::ModuleId,
 ) -> ValueTy {
-    let resolve = |n: &str| -> Option<ValueTy> {
-        if owner == crate::types::ty::ModuleId::default() {
-            env.vty_of_name(n)
-        } else {
-            env.vty_of_name_in(n, owner)
-        }
-    };
+    // A REAL SCOPE ALWAYS. The unscoped form never filled a parameterised
+    // type's arguments — `Con(Tuple2, [])` — which is the measured defect.
+    let resolve = |n: &str| -> Option<ValueTy> { env.vty_of_name_in(n, owner) };
     match te {
         crate::ast::TypeExpr::TName(n) => match tyvars.iter().position(|t| t == n) {
             Some(k) => ValueTy::Var((k + 1) as u32),
@@ -2876,7 +2873,7 @@ fn raise_context_demands(
         // its arguments are the instantiated ones, which is what the context
         // must be substituted at.
         Some(ty) => ty.clone(),
-        None => inst.class_var_ty(&ctx.env),
+        None => inst.class_var_ty(&ctx.env, ctx.module),
     };
     let args: Vec<ValueTy> = match head_ty {
         ValueTy::Con(_, a) => a,
@@ -4931,7 +4928,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // (`type variable 1 cannot unify with … Con(#0, [Var(1)])`), because
             // whether `a` landed on id 1 depended on how many variables earlier
             // bodies had burned.
-            let shape = info.class_var_ty(&ctx.env);
+            let shape = info.class_var_ty(&ctx.env, ctx.module);
             let mut bindings: HashMap<u32, ValueTy> = HashMap::new();
             ClassVarSubst::Ty(freshen_placeholders(&shape, &mut bindings, &mut || {
                 ValueTy::Var(ctx.bump())
@@ -4942,7 +4939,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // one argument. Passing the head's own placeholder args here put
             // TWO on `f a` (`Con("W", [Var(1), Var(12)])`), and the instance
             // body's `m` then could not unify with the real `W a`.
-            let all_args: Vec<ValueTy> = match info.class_var_ty(&ctx.env) {
+            let all_args: Vec<ValueTy> = match info.class_var_ty(&ctx.env, ctx.module) {
                 ValueTy::Con(_, a) => a,
                 _ => Vec::new(),
             };
@@ -5829,12 +5826,13 @@ fn infer_module_in(
 /// The scheme a `Decl::Builtin` declares, keyed by its name.
 pub(crate) fn builtin_scheme_for(
     env: &crate::types::ty::TypeEnv,
+    module: crate::types::ty::ModuleId,
     name: &str,
     sig: &crate::ast::TypeExpr,
 ) -> Option<(String, Scheme)> {
     let mut vars: Vec<TypeVarId> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
-    let vty = builtin_sig_vty(env, sig, &mut vars, &mut seen)?;
+    let vty = builtin_sig_vty(env, module, sig, &mut vars, &mut seen)?;
     Some((
         name.to_string(),
         Scheme {
@@ -5855,6 +5853,7 @@ pub(crate) fn builtin_scheme_for(
 /// what makes `cons : a -> List a -> List a` demand one element type.
 fn builtin_sig_vty(
     env: &crate::types::ty::TypeEnv,
+    owner: crate::types::ty::ModuleId,
     te: &crate::ast::TypeExpr,
     vars: &mut Vec<TypeVarId>,
     seen: &mut HashMap<String, usize>,
@@ -5862,7 +5861,7 @@ fn builtin_sig_vty(
     use crate::ast::TypeExpr;
     match te {
         TypeExpr::TName(n) => {
-            if let Some(v) = env.vty_of_name(n) {
+            if let Some(v) = env.vty_of_name_in(n, owner) {
                 return Some(v);
             }
             if !n
@@ -5883,16 +5882,16 @@ fn builtin_sig_vty(
             let (head, args) = env.expand_alias_head(head, args.clone());
             let targs: Option<Vec<ValueTy>> = args
                 .iter()
-                .map(|a| builtin_sig_vty(env, a, vars, seen))
+                .map(|a| builtin_sig_vty(env, owner, a, vars, seen))
                 .collect();
             Some(env.ctor_application(&head, targs?))
         }
         TypeExpr::TFunc(args, ret) => {
             let targs: Option<Vec<ValueTy>> = args
                 .iter()
-                .map(|a| builtin_sig_vty(env, a, vars, seen))
+                .map(|a| builtin_sig_vty(env, owner, a, vars, seen))
                 .collect();
-            let r = builtin_sig_vty(env, ret, vars, seen)?;
+            let r = builtin_sig_vty(env, owner, ret, vars, seen)?;
             Some(nest_thunk(&targs?, r))
         }
         TypeExpr::TForall(bound, inner) => {
@@ -5903,9 +5902,9 @@ fn builtin_sig_vty(
                     vars.len() - 1
                 });
             }
-            builtin_sig_vty(env, inner, vars, seen)
+            builtin_sig_vty(env, owner, inner, vars, seen)
         }
-        TypeExpr::TConstrained(_, inner) => builtin_sig_vty(env, inner, vars, seen),
+        TypeExpr::TConstrained(_, inner) => builtin_sig_vty(env, owner, inner, vars, seen),
     }
 }
 
@@ -8002,15 +8001,14 @@ fn default_residuals(
             });
         }
         // Rule 3: `default (Integer, Double)`, first candidate satisfying all.
-        let chosen =
-            ["Integer", "Double"]
-                .into_iter()
-                .find(|cand| match ctx.env.vty_of_name(cand) {
-                    Some(ty) => classes
-                        .iter()
-                        .all(|(c, _, _, _)| ctx.env.instance_exists(c, &ty, ctx.module)),
-                    None => false,
-                });
+        let chosen = ["Integer", "Double"].into_iter().find(|cand| {
+            match ctx.env.vty_of_name_in(cand, ctx.module) {
+                Some(ty) => classes
+                    .iter()
+                    .all(|(c, _, _, _)| ctx.env.instance_exists(c, &ty, ctx.module)),
+                None => false,
+            }
+        });
         let Some(cand) = chosen else {
             return Err(CompileError::Type {
                 msg: format!(
@@ -8022,7 +8020,7 @@ fn default_residuals(
         };
         let ty = ctx
             .env
-            .vty_of_name(cand)
+            .vty_of_name_in(cand, ctx.module)
             .expect("the chosen candidate is a registered type");
         unify_value(&ctx.env, &ValueTy::Var(id), &ty, &mut ctx.subst, first_span)?;
         defaulted_any = true;
@@ -11183,7 +11181,7 @@ fn instantiate_builtin_sig_vty_inner(
                 return Ok(v);
             }
             ctx.env
-                .vty_of_name(n)
+                .vty_of_name_in(n, ctx.module)
                 .ok_or_else(|| crate::types::ty::unknown_type_name(n))
         }
         TypeExpr::TApp(head, args) => {

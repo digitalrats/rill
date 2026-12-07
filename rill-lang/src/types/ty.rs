@@ -273,7 +273,7 @@ pub fn default_for<'a>(
     let classes: Vec<&str> = classes.into_iter().collect();
     ["Integer", "Double"]
         .into_iter()
-        .find(|cand| match env.vty_of_name(cand) {
+        .find(|cand| match env.vty_of_name_in(cand, from) {
             Some(ty) => classes.iter().all(|c| env.instance_exists(c, &ty, from)),
             None => false,
         })
@@ -1424,8 +1424,8 @@ impl InstanceInfo {
     /// The value type an instance head binds to the class variable, in the
     /// signature converter's spelling (a bare head resolves through the type
     /// environment, an applied one becomes a constructor application).
-    pub(crate) fn class_var_ty(&self, env: &TypeEnv) -> ValueTy {
-        let bare = crate::types::infer::data_field_vty(env, &[], &self.head);
+    pub(crate) fn class_var_ty(&self, env: &TypeEnv, from: ModuleId) -> ValueTy {
+        let bare = crate::types::infer::data_field_vty(env, from, &[], &self.head);
         // A head that QUANTIFIES over its parameters must carry them as FRESH
         // VARIABLES, not as an empty argument list. `instance Monoid List` is
         // the rill spelling of `instance Monoid [a]`, so its class variable is
@@ -1952,13 +1952,11 @@ fn substitute_tyvars_in(
     env: &TypeEnv,
     owner: ModuleId,
 ) -> ValueTy {
-    let resolve = |n: &str| -> Option<ValueTy> {
-        if owner == ModuleId::default() {
-            env.vty_of_name(n)
-        } else {
-            env.vty_of_name_in(n, owner)
-        }
-    };
+    // AN OWNERLESS NODE HAS NO SCOPE, and answering from the whole table is how
+    // a `TypeCtor` collapsed to `Con(Tuple2, [])` (measured: the unscoped form
+    // never fills a parameterised type's arguments). `Module` carries the id, so
+    // an ownerless call still resolves in a REAL scope — the module asking.
+    let resolve = |n: &str| -> Option<ValueTy> { env.vty_of_name_in(n, owner) };
     match te {
         TypeExpr::TName(n) => match tyvars.iter().position(|t| t == n) {
             Some(k) => bound
@@ -5909,7 +5907,9 @@ impl TypeEnv {
                 .unwrap_or_default();
             let schemes: Vec<(String, Scheme)> = sigs
                 .iter()
-                .filter_map(|(n, sig)| crate::types::infer::builtin_scheme_for(&env, n, sig))
+                .filter_map(|(n, sig)| {
+                    crate::types::infer::builtin_scheme_for(&env, compiler_module, n, sig)
+                })
                 .collect();
             if let Some(module) = env.modules.get_mut(&compiler_module) {
                 crate::types::infer::fill_module_values_builtin(module, &schemes);
@@ -6874,7 +6874,7 @@ impl TypeEnv {
                 ValueTy::Var(id) => id,
                 other => unreachable!("`fresh` must yield a variable, got {other:?}"),
             };
-            let head_ty = self.instance_head_vty(instance, &mut fresh);
+            let head_ty = self.instance_head_vty(from, instance, &mut fresh);
             let subst = crate::types::infer::ClassVarSubst::Ty(head_ty.clone());
             let (params, ret) = crate::types::infer::signature_param_and_result_tys_conv(
                 self,
@@ -6951,6 +6951,7 @@ impl TypeEnv {
     /// [`Self::vty_of_name`].
     fn instance_head_vty(
         &self,
+        from: ModuleId,
         instance: &InstanceInfo,
         fresh: &mut impl FnMut() -> ValueTy,
     ) -> ValueTy {
@@ -6965,7 +6966,7 @@ impl TypeEnv {
                 crate::ast::TypeExpr::TName(n) => bound
                     .get(n.as_str())
                     .cloned()
-                    .or_else(|| self.vty_of_name(n)),
+                    .or_else(|| self.vty_of_name_in(n, from)),
                 _ => None,
             }
         };
@@ -6980,7 +6981,7 @@ impl TypeEnv {
                     self.ctor_application(n, args)
                 }
                 _ => self
-                    .vty_of_name(n)
+                    .vty_of_name_in(n, from)
                     .unwrap_or(ValueTy::Con(self.intern(n), vec![])),
             },
             crate::ast::TypeExpr::TApp(head, args) => {
@@ -10957,11 +10958,14 @@ impl TypeEnv {
     /// scalar is one edit at the seed.
     /// The registered buffer element spellings, in registration order, for a
     /// diagnostic ("the only buffer element is `Double`").
-    pub fn is_buffer_element_name(&self, name: &str) -> bool {
-        // By NAME, resolved to the TYPE it denotes: the rule itself is the FFI
-        // boundary's (`types::ffi::is_ffi_buffer_element`), so this asks the one
-        // authority instead of keeping a second list.
-        self.vty_of_name(name)
+    pub fn is_buffer_element_name(&self, name: &str, from: ModuleId) -> bool {
+        // BY NAME, RESOLVED IN `from`'s SCOPE. A buffer element is a property of
+        // the TYPE the name denotes (`types::ffi::is_ffi_buffer_element`), and a
+        // name denotes different types in different modules — a user
+        // `MyDouble` is a registered scalar in ITS module and nothing anywhere
+        // else. The scope is a parameter for the same reason it is on every
+        // other name query.
+        self.vty_of_name_in(name, from)
             .is_some_and(|t| crate::types::ffi::is_ffi_buffer_element(self, &t))
     }
 
@@ -11342,7 +11346,7 @@ impl TypeEnv {
                 // language does not have. The requirement is named in the error,
                 // and the rule is a registry property — not a name list.
                 if self.is_buffer_ctor(&head) && args.len() == 1 {
-                    self.validate_buffer_element(&args[0], tyvars, span)?;
+                    self.validate_buffer_element(&args[0], tyvars, from, span)?;
                 }
                 for a in args {
                     self.validate_type_names_in(&a, tyvars, from, span)?;
@@ -11414,6 +11418,7 @@ impl TypeEnv {
         &self,
         elem: &crate::ast::TypeExpr,
         tyvars: &[String],
+        from: ModuleId,
         span: Span,
     ) -> Result<(), CompileError> {
         use crate::ast::TypeExpr;
@@ -11433,7 +11438,7 @@ impl TypeEnv {
             // that could disagree (measured: the diagnostic named `Double` as
             // the only legal element while rejecting `Double`, because the flag
             // said the declared `data Double` was not a scalar).
-            TypeExpr::TName(n) if self.is_buffer_element_name(n) => Ok(()),
+            TypeExpr::TName(n) if self.is_buffer_element_name(n, from) => Ok(()),
             // An UPPERCASE name nothing declares is not an element problem: it
             // is a name that does not exist (Haskell 2010 §3.1), and the
             // diagnostic must say so rather than blame the element rule.
@@ -11612,12 +11617,56 @@ impl TypeEnv {
                 }
             }
             TypeExpr::TApp(head, args) => {
-                let head_ty = self.vty_of_name_in(head, from)?;
                 let arg_tys: Vec<ValueTy> = args
                     .iter()
                     .map(|a| self.vty_of_expr_at_in(a, depth + 1, from))
                     .collect::<Option<Vec<_>>>()?;
+                // THE HEAD ALREADY CARRIES ITS OWN APPLICATION.
+                //
+                // `vty_of_name_in` resolves through the synonym chain, so an
+                // alias head (`type F = Tuple2 Int`) answers `Tuple2` with the
+                // target's spine, and a bare type name answers with the
+                // declaration's parameter slots. The syntactic arguments FILL
+                // those slots in order; any surplus is appended (an alias of a
+                // partially applied target, whose spine is longer).
+                let head_ty = self.vty_of_name_in(head, from)?;
                 Some(match head_ty {
+                    ValueTy::Con(sym, declared) if self.is_alias(head) => {
+                        // A SYNONYM TAKES WHATEVER ITS TARGET STILL WANTS.
+                        //
+                        // `type L = []` denotes `List a` — the target is
+                        // PARAMETERISED, so `L Int` FILLS its open slot.
+                        // `type F = Tuple2 Int` denotes a partially applied
+                        // target with a CONCRETE argument in place, so `F Bool`
+                        // APPENDS. The TARGET's arity decides: as many of the
+                        // syntactic arguments as it still wants go into the
+                        // spine, and any surplus is appended.
+                        let target = self.alias_final_expr(head);
+                        let head_name: String = match &target {
+                            Some(TypeExpr::TApp(t, _)) | Some(TypeExpr::TName(t)) => t.clone(),
+                            _ => sym.as_str(self),
+                        };
+                        // PLACEHOLDER SLOTS ARE OPEN; CONCRETE ONES ARE TAKEN.
+                        //
+                        // A synonym's spine carries the target's OWN parameter
+                        // slots as placeholders (`type L = []` → `List Var(1)`),
+                        // so those are what the syntactic arguments fill. A
+                        // target that already names a concrete argument (`type
+                        // F = Tuple2 Int`) has none open, so `F Bool` APPENDS.
+                        let mut full = declared;
+                        let mut given = arg_tys.iter();
+                        for slot in full.iter_mut() {
+                            let placeholder = matches!(slot, ValueTy::Var(k) if *k <= 16);
+                            if placeholder {
+                                if let Some(actual) = given.next() {
+                                    *slot = actual.clone();
+                                }
+                            }
+                        }
+                        full.extend(given.cloned());
+                        let _ = &head_name;
+                        ValueTy::Con(sym, full)
+                    }
                     ValueTy::Con(sym, _) => ValueTy::Con(sym, arg_tys),
                     other => other,
                 })
@@ -11631,33 +11680,6 @@ impl TypeEnv {
                 Some(cur)
             }
             _ => None,
-        }
-    }
-
-    pub fn vty_of_name(&self, name: &str) -> Option<ValueTy> {
-        // A synonym denotes whatever its target EXPRESSION denotes, so a
-        // parameterized target resolves as an application (`type Rational =
-        // Ratio Integer` → `Con("Ratio", [Integer])`).
-        if let Some(target) = self.alias_target(name) {
-            return self.vty_of_expr_at(target, 0);
-        }
-        match self.type_entry(name)? {
-            TypeEntry::Scalar(vty) => Some(vty),
-            // A synonym never reaches here: the expression arm above answers
-            // for every alias name. Kept for exhaustiveness.
-            TypeEntry::Alias(target) => self.vty_of_name(&target),
-            TypeEntry::Newtype => {
-                // A BARE wrapper name means "for every parameter": its KIND
-                // says so, exactly as it does for a bare `List` or a bare
-                // `data Box a`. A wrapper with no parameters is monomorphic.
-                let args: Vec<ValueTy> = match self.type_ctor_arity(name) {
-                    Some(k) if k > 0 => (0..k).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
-                    _ => Vec::new(),
-                };
-                Some(ValueTy::Con(self.intern(name), args))
-            }
-            TypeEntry::TypeCtor { .. } => Some(ValueTy::Con(self.intern(name), vec![])),
-            TypeEntry::Variable => None,
         }
     }
 
@@ -11700,62 +11722,8 @@ impl TypeEnv {
     /// that expands into itself (`type A = Box A`) cannot recurse forever; such
     /// a cycle is already rejected by the declaration check
     /// ([`Self::validate_type_names`]).
-    pub fn vty_of_expr(&self, te: &TypeExpr) -> Option<ValueTy> {
-        self.vty_of_expr_at(te, 0)
-    }
-
-    fn vty_of_expr_at(&self, te: &TypeExpr, depth: usize) -> Option<ValueTy> {
-        if depth > MAX_VALUE_RESOLVE_DEPTH {
-            return None;
-        }
-        match te {
-            TypeExpr::TName(n) => {
-                // Follow the SYNONYM CHAIN iteratively — one hop per alias, so a
-                // long acyclic chain costs no recursion (the hop limit is the
-                // alias count, the same bound the name walk has always used).
-                // Only the final target's STRUCTURE recurses below.
-                if !self.is_alias(n) {
-                    return self.vty_of_name(n);
-                }
-                // A cyclic chain denotes no type; the declaration check reports
-                // it, and this answers `None` rather than looping.
-                let target = self.alias_final_expr(n)?;
-                match target {
-                    TypeExpr::TName(final_name) => self.vty_of_name(final_name),
-                    other => self.vty_of_expr_at(other, depth + 1),
-                }
-            }
-            TypeExpr::TApp(head, args) => {
-                // A synonym HEAD expands to its target before conversion:
-                // `type L = List` makes `L Int` denote `List Int`, and
-                // `type F = Tuple2 Int` makes `F Bool` denote `Tuple2 Int Bool`.
-                // Without this a synonym of an unsaturated target could not be
-                // applied at all, although GHC accepts `type B = []`.
-                let (head, args) = self.expand_alias_head(head, args.clone());
-                let vargs: Vec<ValueTy> = args
-                    .iter()
-                    .map(|a| self.vty_of_expr_at(a, depth + 1))
-                    .collect::<Option<Vec<_>>>()?;
-                // The one application shape ([`Self::ctor_application`]) builds
-                // it, so a buffer channel constructor keeps its single buffer
-                // representation whatever spelling named it.
-                Some(self.ctor_application(&head, vargs))
-            }
-            TypeExpr::TFunc(args, ret) => {
-                // `a -> b -> r` is `Thunk(a, Thunk(b, r))`: the arrow is unary,
-                // so a multi-argument signature becomes a NEST, built from the
-                // result backwards.
-                let mut ty = self.vty_of_expr_at(ret, depth + 1)?;
-                for a in args.iter().rev() {
-                    let arg = self.vty_of_expr_at(a, depth + 1)?;
-                    ty = ValueTy::thunk(arg, ty);
-                }
-                Some(ty)
-            }
-            TypeExpr::TForall(_, inner) | TypeExpr::TConstrained(_, inner) => {
-                self.vty_of_expr_at(inner, depth + 1)
-            }
-        }
+    pub fn vty_of_expr(&self, te: &TypeExpr, from: ModuleId) -> Option<ValueTy> {
+        self.vty_of_expr_at_in(te, 0, from)
     }
 
     /// A user-facing spelling of a value type for diagnostics: nominals by
@@ -11815,7 +11783,7 @@ impl TypeEnv {
                     // reader that turns one into a value type (a parameterized
                     // target resolves as an application), so the comparison is
                     // against the same fact the type checker used.
-                    if let Some(denoted) = self.vty_of_expr_at(target, 0) {
+                    if let Some(denoted) = self.vty_of_expr_at_in(target, 0, id) {
                         if &denoted == t {
                             return Some(name.clone());
                         }
@@ -12894,19 +12862,25 @@ mod hkt_value_ty_tests {
         // the Prelude's declared sum type, so its name resolves to the
         // zero-argument `Data` application the prelude registered.
         let env = TypeEnv::with_builtins();
-        assert_eq!(env.vty_of_name("Bool"), Some(ValueTy::bool_ty(&env)));
-        assert_eq!(env.vty_of_name("String"), Some(ValueTy::string_ty(&env)));
+        assert_eq!(env.vty_of_name_in("Bool", 4), Some(ValueTy::bool_ty(&env)));
+        assert_eq!(
+            env.vty_of_name_in("String", 4),
+            Some(ValueTy::string_ty(&env))
+        );
         // `Double` and `Int` are `data` with one constructor each over an
         // unlifted payload (`data Int = I# Int#`, GHC's own declaration), so a
         // NAME resolves to the application — `Con("Double", [])` — exactly as
         // `Bool` and `Integer` do. `ValueTy::double_ty(&env)`/`Int` are the same lifted
         // types under the compiler's internal leaf spelling, not other types.
-        assert_eq!(env.vty_of_name("Double"), Some(ValueTy::double_ty(&env)));
-        assert_eq!(env.vty_of_name("Int"), Some(ValueTy::int_ty(&env)));
+        assert_eq!(
+            env.vty_of_name_in("Double", 4),
+            Some(ValueTy::double_ty(&env))
+        );
+        assert_eq!(env.vty_of_name_in("Int", 4), Some(ValueTy::int_ty(&env)));
         // `Integer` is a DECLARED SUM type (Haskell 2010 §6.4 / GHC's own
         // declaration): its name denotes `Con("Integer", [])`, registered by the
         // prelude's `Decl::Sum` path, and NOT a scalar leaf.
-        let integer_ty = env.vty_of_name("Integer").expect("Integer is a type");
+        let integer_ty = env.vty_of_name_in("Integer", 4).expect("Integer is a type");
         assert!(
             env.is_integer_ty(&integer_ty),
             "Integer must be Con(\"Integer\", []), got {integer_ty:?}"
@@ -12914,10 +12888,10 @@ mod hkt_value_ty_tests {
         // A name nothing declares is not a type (Haskell 2010 §3.1): a
         // phantom `Data("Word8", [])` would make `f :: Word8 -> Word8`
         // typecheck over a type no value can inhabit.
-        assert_eq!(env.vty_of_name("Word8"), None);
-        assert_eq!(env.vty_of_name("Void"), None);
+        assert_eq!(env.vty_of_name_in("Word8", 4), None);
+        assert_eq!(env.vty_of_name_in("Void", 4), None);
         assert_eq!(
-            env.vty_of_name("()"),
+            env.vty_of_name_in("()", 4),
             Some(ValueTy::Con(env.intern("()"), Vec::new()))
         );
     }

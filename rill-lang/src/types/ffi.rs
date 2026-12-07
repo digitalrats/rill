@@ -67,7 +67,7 @@ fn validate_result_typeexpr(
     // A result must be a buffer the host can produce, which is exactly: a
     // `FixedBuffer elem` whose element the registry marks.
     let elem = env
-        .vty_of_expr(&expanded)?
+        .vty_of_expr(&expanded, _module)?
         .buffer_element_ty(env)
         .cloned()?;
     if !is_ffi_buffer_element(env, &elem) {
@@ -360,7 +360,7 @@ pub fn ffi_sig_from_typeexpr(
                         while let TypeExpr::TFunc(_, inner) = r {
                             r = inner;
                         }
-                        match env.vty_of_expr(r) {
+                        match env.vty_of_expr(r, module) {
                             Some(t) => t,
                             None => return None,
                         }
@@ -420,7 +420,7 @@ fn param_vty(env: &TypeEnv, te: &TypeExpr, module: crate::types::ty::ModuleId) -
     // because the host can only materialise the registry's element; a `Tape`
     // parameter denotes `Con("Tape", [elem])` and is rejected by having no
     // role, not by a special case.
-    let vty = env.vty_of_expr(&expanded)?;
+    let vty = env.vty_of_expr(&expanded, module)?;
     if let Some(elem) = vty.buffer_element_ty(env) {
         if !is_ffi_buffer_element(env, elem) {
             return None;

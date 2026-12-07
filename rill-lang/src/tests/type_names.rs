@@ -100,7 +100,14 @@ fn compile_err(src: &str) -> String {
 /// hand back the resulting type environment. That is exactly the object every
 /// consumer reads, so a registry assertion here is an assertion about the
 /// compiler, not about a test-local copy.
-fn env_of(decls: &str) -> TypeEnv {
+/// The module `Test`'s id in a `with_builtins` environment.
+///
+/// `env_of` registers its declarations into a module of its own, so a scoped
+/// name query must ask THERE — the builtin ids (4 = Prelude) do not see a
+/// `Test` declaration.
+const TEST_MODULE_HINT: &str = "see env_of";
+
+fn env_of_mod(decls: &str) -> (TypeEnv, crate::types::ty::ModuleId) {
     // A LIBRARY module: `main = 1.0` is a probe binding, and a headerless file
     // is `module Main` (Haskell 2010 §5.1), where `main` owes `IO t` — the
     // probe would be an entry-contract error rather than the registry question
@@ -108,9 +115,15 @@ fn env_of(decls: &str) -> TypeEnv {
     let src = format!("module Test where\n{decls}\nmain = 1.0;");
     let toks = crate::lexer::tokenize(&src).unwrap();
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
-    crate::types::infer::infer_module(&prog, crate::mode::Mode::Realtime)
-        .expect("the probe program must infer")
-        .type_env
+    let t = crate::types::infer::infer_module(&prog, crate::mode::Mode::Realtime)
+        .expect("the probe program must infer");
+    let m = t.module;
+    (t.type_env, m)
+}
+
+/// [`env_of_mod`] when the test does not need the module id.
+fn env_of(decls: &str) -> TypeEnv {
+    env_of_mod(decls).0
 }
 
 #[test]
@@ -142,7 +155,7 @@ fn an_undeclared_type_name_is_rejected() {
     let env = TypeEnv::with_builtins();
     // `Integer` is a DECLARED SUM now, not a scalar leaf.
     assert_eq!(
-        env.vty_of_name("Integer"),
+        env.vty_of_name_in("Integer", 4),
         Some(ValueTy::Con(env.intern("Integer"), vec![]))
     );
     compile("f :: Integer -> Integer; f x = x; main = 1.0;")
@@ -161,7 +174,7 @@ fn char_is_a_registered_declared_type() {
     let env = TypeEnv::with_builtins();
     assert!(env.is_type_name("Char"), "`Char` is a declared type");
     assert_eq!(
-        env.vty_of_name("Char"),
+        env.vty_of_name_in("Char", 4),
         Some(ValueTy::Con(env.intern("Char"), Vec::new())),
         "`Char` denotes the zero-argument application, like `Int`/`Double`"
     );
@@ -200,9 +213,12 @@ fn float_is_undeclared_after_the_rename() {
     // The registry agrees: no entry, no value type, and `Double` took its place.
     let env = TypeEnv::with_builtins();
     assert_eq!(env.type_entry("Float"), None);
-    assert_eq!(env.vty_of_name("Float"), None);
+    assert_eq!(env.vty_of_name_in("Float", 4), None);
     assert!(!env.is_type_name("Float"));
-    assert_eq!(env.vty_of_name("Double"), Some(ValueTy::double_ty(&env)));
+    assert_eq!(
+        env.vty_of_name_in("Double", 4),
+        Some(ValueTy::double_ty(&env))
+    );
 }
 
 #[test]
@@ -214,7 +230,7 @@ fn a_type_variable_is_still_accepted() {
     assert_eq!(env.type_entry("a"), Some(TypeEntry::Variable));
     assert!(env.is_type_variable("a"));
     assert!(!env.is_type_name("a"), "a type variable is not a type");
-    assert_eq!(env.vty_of_name("a"), None);
+    assert_eq!(env.vty_of_name_in("a", 4), None);
 
     let out = compile("f :: Num a => a -> a; f x = x; main = f 1;").expect("must compile");
     // The call site leaves `a` ambiguous, so `default (Integer, Double)` takes
@@ -243,7 +259,7 @@ fn a_lowercase_name_is_a_type_variable() {
     let env = env_of("");
     assert_eq!(env.type_entry("f32"), Some(TypeEntry::Variable));
     assert!(!env.is_type_name("f32"));
-    assert_eq!(env.vty_of_name("f32"), None);
+    assert_eq!(env.vty_of_name_in("f32", 4), None);
 
     // A user-declared parameterized type's own variable behaves the same way.
     compile(
@@ -256,7 +272,7 @@ fn a_lowercase_name_is_a_type_variable() {
 fn a_declared_data_type_is_accepted() {
     // A user `data` declaration IS a type, so a signature may mention it. The
     // registry must report a constructor entry with its arity.
-    let env = env_of("data P = P { x :: Int }; data Pair3 a b c = Pair3 { a1 :: a }");
+    let (env, tm) = env_of_mod("data P = P { x :: Int }; data Pair3 a b c = Pair3 { a1 :: a }");
     assert_eq!(env.type_entry("P"), Some(TypeEntry::TypeCtor { arity: 0 }));
     assert_eq!(
         env.type_entry("Pair3"),
@@ -264,7 +280,7 @@ fn a_declared_data_type_is_accepted() {
     );
     assert!(env.is_type_name("P"));
     assert_eq!(
-        env.vty_of_name("P"),
+        env.vty_of_name_in("P", tm),
         Some(ValueTy::Con(env.intern("P"), vec![]))
     );
 
@@ -274,7 +290,7 @@ fn a_declared_data_type_is_accepted() {
 
     // The same for the other declaration forms: `newtype`, `type` synonym, and
     // an abstract type.
-    let env = env_of(
+    let (env, tm) = env_of_mod(
         "newtype Hz = Hz Double; type Angles = Double; type HzAlias = Hz; data Opaque; \
          data Box a = Box { unBox :: a };",
     );
@@ -327,7 +343,7 @@ fn the_unit_type_is_the_parentheses() {
     // registry holds exactly that spelling.
     assert!(env.is_type_name("()"));
     assert_eq!(
-        env.vty_of_name("()"),
+        env.vty_of_name_in("()", 4),
         Some(ValueTy::Con(env.intern("()"), Vec::new()))
     );
     // ... and `Unit` is NOT a name in this language: GHC 9.10.3 answers
@@ -360,25 +376,25 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     // The registry resolves the alias to the applied type, not to a name.
     // `Int` resolves to its LEAF value type, so the payload of `Box` is
     // `ValueTy::Int` — the same type a `Box Int` signature parameter has.
-    let env = env_of("data Box a = Box { v :: a }; type IntBox = Box Int;");
+    let (env, tm) = env_of_mod("data Box a = Box { v :: a }; type IntBox = Box Int;");
     assert_eq!(
-        env.vty_of_name("IntBox"),
+        env.vty_of_name_in("IntBox", tm),
         Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::int_ty(&env)]))
     );
     assert_eq!(env.kind_of("IntBox"), Some(crate::types::ty::Kind::TYPE));
 
     // A synonym may name ANOTHER synonym of a parameterized type, and the
     // target may nest applications.
-    let env = env_of(
+    let (env, tm) = env_of_mod(
         "data Box a = Box { v :: a }; type IntBox = Box Int; type IntBox2 = IntBox; \
          type PairBox = Box (Box Int);",
     );
     assert_eq!(
-        env.vty_of_name("IntBox2"),
+        env.vty_of_name_in("IntBox2", tm),
         Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::int_ty(&env)]))
     );
     assert_eq!(
-        env.vty_of_name("PairBox"),
+        env.vty_of_name_in("PairBox", tm),
         Some(ValueTy::Con(
             env.intern("Box"),
             vec![ValueTy::Con(env.intern("Box"), vec![ValueTy::int_ty(&env)])]
@@ -410,13 +426,13 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
 
     // The registry agrees: the alias has the constructor's kind, and the
     // value type it denotes is the target's.
-    let env = env_of("type L = [];");
+    let (env, tm) = env_of_mod("type L = [];");
     assert_eq!(env.kind_of("L"), Some(crate::types::ty::Kind::of_arity(1)));
     assert_eq!(
-        env.vty_of_expr(&TypeExpr::TApp(
-            "L".into(),
-            vec![TypeExpr::TName("Int".into())]
-        )),
+        env.vty_of_expr(
+            &TypeExpr::TApp("L".into(), vec![TypeExpr::TName("Int".into())]),
+            tm
+        ),
         Some(ValueTy::Con(
             env.intern(crate::types::ty::LIST_TY),
             vec![ValueTy::int_ty(&env)]
@@ -426,12 +442,12 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
     // A synonym of a PARTIALLY APPLIED target is `* -> *` too (`type F = Tuple2
     // Int`), and applying it appends to the spine — so the argument lands in
     // the SECOND position.
-    let env = env_of("type F = Tuple2 Int;");
+    let (env, tm) = env_of_mod("type F = Tuple2 Int;");
     assert_eq!(
-        env.vty_of_expr(&TypeExpr::TApp(
-            "F".into(),
-            vec![TypeExpr::TName("Bool".into())]
-        )),
+        env.vty_of_expr(
+            &TypeExpr::TApp("F".into(), vec![TypeExpr::TName("Bool".into())]),
+            tm
+        ),
         Some(ValueTy::Con(
             env.intern("Tuple2"),
             vec![ValueTy::int_ty(&env), ValueTy::bool_ty(&env)]
@@ -543,18 +559,13 @@ fn a_synonym_is_transparent_to_the_ffi_classifier() {
     // opaque record.
     use crate::types::ffi::FfiSlot;
 
-    let env = env_of("type B = FixedBuffer Double; type E = Double;");
+    let (env, tm) = env_of_mod("type B = FixedBuffer Double; type E = Double;");
     let sig_te = TypeExpr::TFunc(
         vec![TypeExpr::TName("E".into()), TypeExpr::TName("B".into())],
         Box::new(TypeExpr::TApp("B".into(), vec![])),
     );
-    let sig = ffi_sig_from_typeexpr(
-        &env,
-        "probe",
-        &sig_te,
-        env.module_named("Rill").expect("catalog"),
-    )
-    .expect("a synonym must not hide a signal signature");
+    let sig = ffi_sig_from_typeexpr(&env, "probe", &sig_te, tm)
+        .expect("a synonym must not hide a signal signature");
     assert_eq!(
         sig.params,
         vec![
@@ -634,7 +645,7 @@ fn the_registry_is_the_single_source() {
             // name for the type must denote the SAME type, or two spellings of
             // one type would disagree — measured, that is exactly what this
             // assertion caught.
-            vty: env.vty_of_name("Double").expect("Double is a type"),
+            vty: env.vty_of_name_in("Double", m).expect("Double is a type"),
         },
     )
     .expect("a scalar declaration is legal");
@@ -714,18 +725,24 @@ fn the_registry_is_the_single_source() {
     // a declared `data` type, so its own spelling is the application
     // `Con("Double", [])`; a synonym of it resolves through the SAME
     // `vty_of_name`, which is what makes the two agree.
-    assert_eq!(env.vty_of_name("MyDouble"), env.vty_of_name("Double"));
     assert_eq!(
-        env.vty_of_name("Double"),
+        env.vty_of_name_in("MyDouble", m),
+        env.vty_of_name_in("Double", m)
+    );
+    assert_eq!(
+        env.vty_of_name_in("Double", m),
         Some(ValueTy::double_ty(&env)),
         "the compiler's spelling is the declared type"
     );
     // The genuinely-leaf case: `String` and a second name for it.
     assert_eq!(
-        env.vty_of_name("MyString"),
-        Some(env.vty_of_name("String").unwrap())
+        env.vty_of_name_in("MyString", m),
+        Some(env.vty_of_name_in("String", m).unwrap())
     );
-    assert_eq!(env.vty_of_name("String"), Some(ValueTy::string_ty(&env)));
+    assert_eq!(
+        env.vty_of_name_in("String", m),
+        Some(ValueTy::string_ty(&env))
+    );
 
     // 4. The derived `Eq`/`Ord` instance seed.
     env.derive_eq_ord();
@@ -781,7 +798,7 @@ fn the_registry_is_the_single_source() {
     // therefore classify alike, and a type the registry never marked is not
     // silently excluded.
     let role = |n: &str| {
-        env.vty_of_name(n)
+        env.vty_of_name_in(n, m)
             .and_then(|t| crate::types::ffi::role_of_vty(&env, &t, m))
     };
     assert_eq!(role("MyDouble"), role("Double"));
@@ -806,13 +823,11 @@ fn the_registry_is_the_single_source() {
             vec![TypeExpr::TName("MyDouble".into())],
         )),
     );
-    let sig = ffi_sig_from_typeexpr(
-        &env,
-        "probe",
-        &te,
-        env.module_named("Rill").expect("catalog"),
-    )
-    .expect("FFI sig");
+    // ASKED IN THE SCOPE THAT CAN SEE THE NAME. `MyDouble` is declared in
+    // `Mine`, and the catalog module imports nothing of it — a name query is
+    // per-module (Haskell 2010 §5.5.2), so the FFI classifier must be given the
+    // module whose declarations the signature actually uses.
+    let sig = ffi_sig_from_typeexpr(&env, "probe", &te, m).expect("FFI sig");
     assert_eq!(
         sig.params,
         vec![ValueTy::double_ty(&env)],
@@ -832,21 +847,18 @@ fn the_registry_is_the_single_source() {
             vec![TypeExpr::TName("MyDouble".into())],
         )),
     );
+    // ASKED IN `m`, the module that declares `MyDouble`. A signature names the
+    // types of the module it is written in (§5.5.2), so the catalog module —
+    // which imports nothing of `m` — cannot answer for that spelling.
     assert!(
-        ffi_sig_from_typeexpr(
-            &env,
-            "probe",
-            &old_te,
-            env.module_named("Rill").expect("catalog")
-        )
-        .is_some(),
-        "the compiler's spelling still classifies as a Scalar"
+        ffi_sig_from_typeexpr(&env, "probe", &old_te, m).is_some(),
+        "the registered spelling classifies as a Scalar in its own module"
     );
     // A buffer element is a property of the TYPE at the boundary
     // (`types::ffi::is_ffi_buffer_element`), so the question is asked of the
     // name's resolved type — and two names for one type answer alike.
-    assert!(env.is_buffer_element_name("Double"));
-    assert!(env.is_buffer_element_name("MyDouble"));
+    assert!(env.is_buffer_element_name("Double", m));
+    assert!(env.is_buffer_element_name("MyDouble", m));
     // A name NO module declares is the one that cannot convert.
     let bad_elem = TypeExpr::TFunc(
         vec![],
@@ -918,9 +930,9 @@ fn a_synonym_target_is_still_a_type_position() {
 fn a_synonym_chain_through_an_alias_resolves() {
     // A chain of synonyms resolves to the final applied target: `type IntList
     // = List Int; type L = IntList` is `List Int`.
-    let env = env_of("type IntList = [Int]; type L = IntList;");
+    let (env, tm) = env_of_mod("type IntList = [Int]; type L = IntList;");
     assert_eq!(
-        env.vty_of_name("L"),
+        env.vty_of_name_in("L", tm),
         Some(ValueTy::Con(
             env.intern(crate::types::ty::LIST_TY),
             vec![ValueTy::int_ty(&env)]

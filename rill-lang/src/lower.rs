@@ -121,11 +121,15 @@ fn param_placeholder_max(ty: &ValueTy) -> u32 {
 /// `Double`, and a type VARIABLE (`(2 :: a)`) resolves to `None` — it names no
 /// leaf, so the annotation stays inert and the literal keeps the caller's
 /// expected type.
-fn numeric_leaf_of(ty: &crate::ast::TypeExpr, env: &crate::types::ty::TypeEnv) -> Option<ValueTy> {
+fn numeric_leaf_of(
+    ty: &crate::ast::TypeExpr,
+    env: &crate::types::ty::TypeEnv,
+    module: crate::types::ty::ModuleId,
+) -> Option<ValueTy> {
     let crate::ast::TypeExpr::TName(n) = ty else {
         return None;
     };
-    match env.vty_of_name(n) {
+    match env.vty_of_name_in(n, module) {
         Some(leaf) if env.is_int_ty(&leaf) || env.is_double_ty(&leaf) => Some(leaf),
         _ => None,
     }
@@ -1612,7 +1616,10 @@ impl<'a> Lowerer<'a> {
             return t.clone();
         }
         match crate::types::ty::default_for(self.env, classes, self.module) {
-            Some(cand) => self.env.vty_of_name(cand).unwrap_or_else(|| t.clone()),
+            Some(cand) => self
+                .env
+                .vty_of_name_in(cand, self.module)
+                .unwrap_or_else(|| t.clone()),
             None => t.clone(),
         }
     }
@@ -2392,7 +2399,7 @@ impl<'a> Lowerer<'a> {
             // `x = (9223372036854775808 :: Double)` lowered the literal on the
             // `Int` track and printed `-9.223372036854776e18`.
             Expr::Annot { expr, ty, .. } => {
-                match numeric_leaf_of(ty, self.env).filter(|_| expr.is_int_literal()) {
+                match numeric_leaf_of(ty, self.env, self.module).filter(|_| expr.is_int_literal()) {
                     Some(leaf) => self.lower_value_expected(expr, Some(&leaf)),
                     None => self.lower_value_expected(expr, expected),
                 }
@@ -4375,7 +4382,7 @@ impl<'a> Lowerer<'a> {
                                         crate::types::infer::ClassVarSubst::Ty(t) => t,
                                         _ => self
                                             .env
-                                            .vty_of_name(&key)
+                                            .vty_of_name_in(&key, self.module)
                                             .unwrap_or(ValueTy::double_ty(&self.env)),
                                     });
                             // AN AMBIGUOUS CLASS VARIABLE WAS ALREADY DECIDED.
@@ -4685,7 +4692,7 @@ impl<'a> Lowerer<'a> {
                                         crate::types::infer::ClassVarSubst::Ty(t) => t.clone(),
                                         _ => self
                                             .env
-                                            .vty_of_name(key)
+                                            .vty_of_name_in(key, self.module)
                                             .unwrap_or(ValueTy::double_ty(&self.env)),
                                     })
                                 })
@@ -6475,7 +6482,8 @@ impl<'a> Lowerer<'a> {
             // binds its own variables, and `vty_of_expr` has no binding for a
             // `forall` variable — it answered `None`, so the call fell through
             // to the collection table and reported "unknown collection op".
-            if let Some((_, scheme)) = crate::types::infer::builtin_scheme_for(self.env, name, sig)
+            if let Some((_, scheme)) =
+                crate::types::infer::builtin_scheme_for(self.env, self.module, name, sig)
             {
                 let (params, ret) = crate::types::ty::flatten_thunk(&scheme.ty.vty);
                 let mut cur = ret.clone();
@@ -8605,7 +8613,7 @@ impl<'a> Lowerer<'a> {
                     let recorded = self.recorded_selection(span, &class_name);
                     let exp = match recorded.as_ref().map(|(key, subst)| match subst {
                         crate::types::infer::ClassVarSubst::Ty(t) => t.clone(),
-                        _ => match self.env.vty_of_name(key) {
+                        _ => match self.env.vty_of_name_in(key, self.module) {
                             Some(t) => t,
                             None => ValueTy::double_ty(&self.env),
                         },
@@ -9763,7 +9771,7 @@ impl<'a> Lowerer<'a> {
             // the key when one exists, else the bare constructor.
             _ => self
                 .env
-                .vty_of_name(ty_name)
+                .vty_of_name_in(ty_name, self.module)
                 .unwrap_or(ValueTy::double_ty(&self.env)),
         };
         let vty = crate::types::infer::signature_param_and_result_tys_conv(
@@ -11158,7 +11166,7 @@ impl<'a> Lowerer<'a> {
                 });
                 let vty = self
                     .env
-                    .vty_of_expr(&sig)
+                    .vty_of_expr(&sig, self.module)
                     .unwrap_or_else(|| ValueTy::double_ty(&self.env));
                 Ok((dst, vty))
             }
@@ -11600,7 +11608,7 @@ impl<'a> Lowerer<'a> {
     fn declared_result_leaf(&self, name: &str) -> Option<ValueTy> {
         let sig = self.lookup(name, self.module)?.sig()?;
         let (_, ret) = crate::types::infer::sig_func_parts(sig);
-        numeric_leaf_of(ret, self.env)
+        numeric_leaf_of(ret, self.env, self.module)
     }
 
     /// Free variables of `e`: `Ref` names not in `bound` and not shadowed by

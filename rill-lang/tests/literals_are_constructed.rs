@@ -137,7 +137,7 @@ fn no_lifted_value_exists_without_its_constructor() {
         .or_else(|| env.module_named("Prelude"))
         .expect("the compiler registry has a top prelude module");
     assert_eq!(
-        env.vty_of_name("Integer"),
+        env.vty_of_name_in("Integer", 4),
         Some(rill_lang::types::ty::ValueTy::Con(
             env.intern("Integer"),
             vec![]

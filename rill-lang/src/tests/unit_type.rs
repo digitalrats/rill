@@ -30,7 +30,7 @@ fn the_unit_type_is_named_parentheses_and_nothing_else() {
     // class 'Unit'`. So a language conforming to the Report has ONE spelling.
     let env = TypeEnv::with_builtins();
     let unit = ValueTy::Con(env.intern("()"), Vec::new());
-    assert_eq!(env.vty_of_name("()"), Some(unit.clone()));
+    assert_eq!(env.vty_of_name_in("()", 4), Some(unit.clone()));
     assert!(
         env.is_type_name("()"),
         "the type's name must resolve as a type"
