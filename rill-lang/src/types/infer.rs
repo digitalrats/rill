@@ -3250,7 +3250,10 @@ fn conv(
                     // constructor at all and resolves nominally. A partial head's
                     // leading arguments go FIRST, because the class variable
                     // stands for the partial application (`a := Kleisli m`).
-                    if env.type_ctor_arity(ctor).is_some() {
+                    // IN `from`'s SCOPE: the class variable's constructor is
+                    // named by the INSTANCE's head, which belongs to the module
+                    // that wrote it (§5.5.2).
+                    if env.type_ctor_arity_in(ctor, from).is_some() {
                         // The head's OWN representation decides: a declared
                         // NEWTYPE (`IO`, `ST s`, `STM`) must be `Newtype(..)` in
                         // the value model, or its methods' arguments unify a
@@ -3511,7 +3514,12 @@ pub(crate) fn prepend_instance_head_args(
                 .unwrap_or_else(&mut fresh)
         })
         .collect();
-    let ctor_arity = env.type_ctor_arity(ctor);
+    // THE ARITY IN THE INSTANCE'S SCOPE. `type_ctor_arity` asks the whole
+    // compilation, so it can answer a DIFFERENT declaration of one spelling —
+    // measured: `data Tuple2 = MyPair Double` gave the Prelude's own `Monad IO`
+    // body arity 0, so `partial` was false and the occurrence kept
+    // `Con(Tuple2, [])`.
+    let ctor_arity = env.type_ctor_arity_in(ctor, from);
     for t in param_tys.iter_mut() {
         prepend_head_args_into_class_var(env, t, ctor, ctor_arity, &head_values);
     }

@@ -286,35 +286,16 @@ pub fn unify_value(
         }
         // Same constructor, DIFFERENT arities: a shape error about the DECLARED
         // arity, spelled as such rather than as a general mismatch.
-        (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y => {
-            if std::env::var("ZZ_A").is_ok() {
-                eprintln!(
-                    "ZZ_A ARITY-MISMATCH x={} left={} right={}",
-                    env.name_of(*x),
-                    ax.len(),
-                    ay.len()
-                );
-                for line in std::backtrace::Backtrace::force_capture()
-                    .to_string()
-                    .lines()
-                    .skip(2)
-                {
-                    if line.contains("rill_lang") {
-                        eprintln!("ZZ_A  {}", line.trim());
-                    }
-                }
-            }
-            Err(CompileError::Type {
-                msg: format!(
+        (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y => Err(CompileError::Type {
+            msg: format!(
                 "constructor `{}` is applied to {} argument(s) on one side and {} on the other: \
                  its declared arity must agree",
                 env.name_of(*x),
                 ax.len(),
                 ay.len()
             ),
-                span,
-            })
-        }
+            span,
+        }),
         // A class-var (kind variable) unifies with a concrete constructor
         // application head, checking nothing here beyond the binding — arity is
         // checked at instance-resolution time (Phase 8).
