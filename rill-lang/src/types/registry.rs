@@ -153,6 +153,9 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
         // The lifted types and the operations over them: `data Int = I# Int#`
         // names `Unlifted`'s `Int#`.
         "RLC.base" => vec!["RLC.prim".to_string()],
+        // The `ST` family threads `State#`, which the primitives declare — the
+        // same edge GHC has from `GHC.Internal.ST` to `GHC.Prim`.
+        "RLC.Internal.ST" => vec!["RLC.base".to_string()],
         // The prelude names `Integer` (from `primitives`) and the seeded
         // classes; it depends on both.
         // The Prelude does NOT import `Data.Ix`: measured on GHC 9.10.3,
@@ -160,7 +163,10 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
         // `import Data.Ix` brings the class in. The Prelude re-exports nothing
         // of it, so a program that enumerates or offsets an index imports that
         // module — chapter 14's own arrangement.
-        "Prelude" => vec!["RLC.base".to_string()],
+        // The Prelude's `runST`, `STRef` operations and the `Monad (ST s)`
+        // instances all name the family, so the façade depends on it — exactly
+        // as `Control.Monad.ST` sits above `GHC.Internal.ST` in GHC.
+        "Prelude" => vec!["RLC.base".to_string(), "RLC.Internal.ST".to_string()],
         // The FFI catalog names prelude types.
         // The storage library: its signatures name `Array`, `Tuple2`, `Int`,
         // which `RLC.base` declares.

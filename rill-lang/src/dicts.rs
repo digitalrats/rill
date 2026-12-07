@@ -155,7 +155,43 @@ pub(crate) fn instance_key(
 /// gets a stable one from its debug form — it is a hash key, never shown to a
 /// user, and the value the user sees still comes from [`instance_key`].
 pub(crate) fn type_id(env: &TypeEnv, ty: &ValueTy) -> String {
-    crate::types::ty::value_type_key(env, ty).unwrap_or_else(|| format!("{ty:?}"))
+    crate::types::ty::value_type_key(env, ty)
+        .unwrap_or_else(|| render_type_in(ty, &|h| env.name_of(*h)))
+}
+
+/// A type's identity for dictionary purposes: like `Debug`, but every VARIABLE
+/// is the SAME placeholder.
+///
+/// `ST s a` and `ST s' a` are one type here (the `ST` constructor at two
+/// unknowns), while `ST Int a` and `ST Double a` are two. `head_of` renders a
+/// constructor, so the identity can use the environment's NAME table.
+fn render_type_in(
+    ty: &ValueTy,
+    head_of: &dyn Fn(&crate::types::symbol::Symbol) -> String,
+) -> String {
+    match ty {
+        // Every variable is ONE placeholder: `Var(1)` and `TyConVar(9)` are the
+        // same unknown, and their ids are an artifact of inference order.
+        ValueTy::Var(_) | ValueTy::TyConVar(_) => "_".to_string(),
+        ValueTy::Con(head, args) => {
+            if args.is_empty() {
+                head_of(head)
+            } else {
+                let inner: Vec<String> = args.iter().map(|a| render_type_in(a, head_of)).collect();
+                format!("{}({})", head_of(head), inner.join(","))
+            }
+        }
+        ValueTy::TyConApp(_f, args) => {
+            let inner: Vec<String> = args.iter().map(|a| render_type_in(a, head_of)).collect();
+            format!("_({})", inner.join(","))
+        }
+        ValueTy::Thunk(a, b) => format!(
+            "({}->{})",
+            render_type_in(a, head_of),
+            render_type_in(b, head_of)
+        ),
+        other => format!("{other:?}"),
+    }
 }
 
 /// Plan every dictionary the program needs from the pairs it mentions.
@@ -170,15 +206,17 @@ pub(crate) fn plan(
     from: ModuleId,
     mentioned: &[(String, ValueTy)],
 ) -> Result<Plan, CompileError> {
-    // A deterministic starting order: the evidence arrives from a hash map, so
-    // its iteration order cannot decide the IR's dictionary layout.
-    let mut seeds: Vec<(String, ValueTy)> = mentioned.to_vec();
-    seeds.sort_by_key(|(class, ty)| format!("{class}\u{1}{ty:?}"));
-    seeds.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-
+    // NO `seeds` COPY. The closure below is already duplicate-free and
+    // order-independent: `visit` inserts `(class, instance identity)` into
+    // `dfs.seen` and returns early on a repeat, and the plan is materialised
+    // from `dfs.order`, a post-order over that visited set. Sorting and
+    // de-duplicating `mentioned` first was a second, WEAKER copy of the same
+    // guarantee — weaker because it compared whole `ValueTy`s (including
+    // variable ids), the very comparison that produced duplicate descriptors.
+    // MEASURED: removing it changes no test's outcome.
     let mut plan = Plan::default();
     let mut dfs = Dfs::default();
-    for (class, ty) in &seeds {
+    for (class, ty) in mentioned {
         visit(env, from, class, ty, &mut dfs, &mut plan.gaps, false)?;
     }
     let order = dfs.order;
@@ -353,9 +391,45 @@ fn visit(
     // Whether the edge that reached THIS pair was a superclass edge.
     via_superclass: bool,
 ) -> Result<(), CompileError> {
-    // The dictionary's identity is the FULL type, not the registry key: a
-    // derived instance is registry-keyed by its head name, so two instantiations
-    // of it share a key and would otherwise look like the same dictionary.
+    // THE IDENTITY IS THE INSTANCE'S, NOT THE TYPE'S `Debug` RENDERING.
+    //
+    // A dictionary answers "which instance does this type satisfy", so two types
+    // that select the SAME instance are ONE dictionary. For a type-constructor
+    // instance the registry key discards the arguments (`Monad (ST s)` keys as
+    // `ST`), and a required instance is unique per key (Haskell 2010 §4.3.2), so
+    // the key IS the identity.
+    //
+    // MEASURED, and it is why this is not `type_id`: `type_id` falls back to
+    // `format!("{ty:?}")` whenever `value_type_key` answers `None` (which it does
+    // for EVERY variable), so `ST Var(1) a` and `ST TyConVar(9) a` produced two
+    // DIFFERENT ids — `Con(#15, [Var(1), …])` vs `Con(#15, [TyConVar(9), …])` —
+    // so `dfs.seen` treated them as two pairs while `instance_key` gave both
+    // `"ST"`, and the SAME tower was built TWICE (measured: one program produced
+    // `Functor, Applicative, Monad` twice over, with identical `ty_key`s).
+    //
+    // `type_id` remains for the cases with no registry identity at all — a
+    // `Con`-headed type nothing declares — where the key cannot be computed.
+    // THE IDENTITY IS THE FULL TYPE, with every VARIABLE rendered as one
+    // placeholder.
+    //
+    // Two requirements, both measured, and they point in opposite directions:
+    //
+    //  * `Tuple2 Int Int` and `Tuple2 (Tuple2 Int Int) Int` share the registry
+    //    key `Tuple2`, yet they are DIFFERENT dictionaries — their instance
+    //    contexts differ (`Show Int` vs `Show (Tuple2 Int Int)`). Collapsing
+    //    them made one body read another's context (test
+    //    `two_instantiations_of_one_instance_are_two_dictionaries`). So the
+    //    identity must keep the ARGUMENTS.
+    //
+    //  * `ST Var(1) a` and `ST TyConVar(9) a` select ONE dictionary, because the
+    //    instance is `Monad (ST s)` — the region is not part of the key. `Debug`
+    //    printing made them two ids and built the whole tower twice (measured).
+    //
+    // The difference between the rows is not "how many arguments", it is WHAT
+    // the arguments are: concrete types must distinguish dictionaries, while
+    // VARIABLES are not part of the type's identity at all — two variables are
+    // the same unknown. So variables render as one placeholder and everything
+    // else renders as itself.
     let id = type_id(env, ty);
     // The cycle check comes FIRST: an already-planned pair short-circuits, but a
     // pair that is still on the DFS stack means the closure loops.

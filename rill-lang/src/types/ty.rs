@@ -3393,15 +3393,22 @@ otherwise = True;
 /// in one session, because `r#"` … `"#;` boundaries are invisible.
 pub(crate) const PRELUDE_LIBRARY: &str = r#"
 --  --- Standard library -----------------------------------------------------
---  The primitive opaque tokens (`World`/`STState`/`STRef`), the `ST`/`IO`
+--  The primitive opaque tokens (`World`/`State`/`STRef`), the `ST`/`IO`
 --  monads and their instances, and the opaque io-streams handles
 --  (`InputStream`/`OutputStream`).
--- Primitive opaque tokens. `World` is the real-world token (the GHC
--- `State# RealWorld` analog), `STState` the per-region state token threaded by
--- the ST monad. Neither has constructors or fields: only the runtime creates
--- them.
+-- Primitive opaque tokens. `World` names the real-world state (GHC's
+-- `RealWorld`); `State s` is the STATE THREAD ITSELF and is declared in
+-- `RLC.base` (`Compiler::scalar_kinds`), not in this text: its GHC spelling
+-- carries `#`, which is a lexer token here (`Tok::Hash`) and therefore cannot
+-- appear in source — measured (`expected RParen, found Hash`).
+--
+-- GHC: `State# :: * -> ZeroBitType`, and `STRep s a = State# s -> (# State# s,
+-- a #)`. The PARAMETER is what makes a region crossing a TYPE error: measured on
+-- GHC 9.10.3, a monad shape with `s` absent from the body ACCEPTS a value built
+-- at an outer region, while one with `s` present as a field REFUSES it with
+-- `Couldn't match type 's' with 'Int'`. The rule is therefore not in `runST` —
+-- it is in `s` occurring in the representation.
 data World;
-data STState;
 "#;
 
 /// --  --- The Integer representation ------------------------------------------
@@ -3438,66 +3445,9 @@ integerMagnitudeBytes n :: Integer -> Int = __integer_magnitude_bytes n;
 --  rather than in the Prelude. The byte-container pair is GONE: a program
 --  cannot mint a `ByteArray#`, so it could never call one, and the literal
 --  path constructs `IP`/`IN` from the magnitude directly.
--- An opaque cell handle. Only `newSTRef` creates one; the region phantom `s`
--- keeps it from escaping its `runST` region.
-data STRef s a;
--- An opaque mutable-array handle, mirroring `STRef`. The ST effects create one
--- (`newArrayFlat`) and `runSTArray` freezes it into an immutable `Array`; the
--- region phantom `s` keeps an `STArray` from escaping its `runST` region.
-data STArray s i e;
--- The state-threading monad: a state token in, the advanced token AND the
--- result out. `runST` supplies the initial token and discards the final one.
---  A NEWTYPE with a POSITIONAL field, exactly as GHC declares it
---  (`newtype ST s a = ST (STRep s a)`). There is deliberately no `unST` accessor:
---  GHC has none, and a record field would make the monad's own bodies project a
---  field whose type mentions the class variable, which cannot be resolved where
---  the dictionary is built.
-newtype ST s a = ST (STState -> Tuple2 STState a);
---  The unwrapping FUNCTION `runST` already names is the region runner below;
---  these two are the plain projections the monad bodies need (GHC spells them
---  by pattern-matching the newtype directly, which rill also allows — the
---  functions keep the instance bodies readable).
--- A transactional variable: shared between threads by design, so it carries NO
--- phantom region parameter (GHC: `data TVar a`, no `s`).
-data TVar a;
--- The software-transactional-memory action. Like GHC's `STM`, it carries NO
--- phantom region parameter: `atomically` is the only way to run one, and a
--- `TVar` is shared across threads by design, so there is nothing to isolate.
---  A newtype with a positional field, like `ST` (GHC: `newtype STM a`).
-newtype STM a = STM (STState -> Tuple2 STState a);
--- The state-threading IO monad: `IO a` is an action from the real-world token
--- to the advanced token AND the result. The runner supplies `realWorld`; the
--- `World` token itself is an opaque value only the runtime holds.
---  A newtype with a positional field, like `ST` (GHC: `newtype IO a`).
-newtype IO a = IO (World -> Tuple2 World a);
--- Opaque stream handles: only runtime effects create them, so no program text
--- can construct, project, or match one (`fromList`/`stdout` are values/effects
--- that yield a handle).
-data InputStream  a;
-data OutputStream a;
-
--- Haskell 2010 §4.4.2 / the Prelude: `(++) :: [a] -> [a] -> [a]` is an
--- ordinary function, MONOMORPHIC to lists (it is NOT `Monoid.mappend`
--- generalized). Defined here so `(++)` is usable as a first-class value
--- (`foldl (++) …`, `f = (++)`), not only as a parser-level infix. The infix
--- `a ++ b` desugars to this same name.
-(++) a b = append_list a b;
-
-instance Monoid Double where { mempty = 0.0; mappend a b = a + b; }
--- Haskell 2010's `instance Monoid [a]` delegates TO `++` (`mappend = (++)`),
--- not the other way round: `++` is the primitive and the instance is the
--- derived form.
-instance Monoid [a] where { mempty = []; mappend a b = a ++ b; }
-
-instance Functor [] where { fmap g xs = map g xs; }
-instance Functor Maybe where {
-    fmap g m = case m of { Nothing -> Nothing; Just x -> Just (g x); };
-}
---  `Monad`/`Applicative` instances in this prelude use these as their `fmap`;
---  written out because a superclass instance is REQUIRED, not synthesised.
-instance Functor (ST s) where {
-    fmap g m = ST (\s -> case m of { ST run -> case run s of { p -> case p of { (st, a) -> (st, g a) } } });
-}
+-- The `ST` family lives in its OWN module, `RLC.Internal.ST`, exactly as
+-- GHC keeps `State#` in `ghc-prim:GHC.Prim` and `ST`/`STRef` in
+-- `ghc-internal:GHC.Internal.ST`. `STRef`/`STArray`/`ST` are imported from there.
 instance Functor STM where {
     fmap g m = STM (\s -> case m of { STM run -> case run s of { p -> case p of { (st, a) -> (st, g a) } } });
 }
@@ -3530,14 +3480,42 @@ instance Monad [] where {
     (>>=) xs f = concat_map f xs;
 }
 
-instance Applicative (ST s) where {
-    pure x = ST (\s -> (s, x));
-    (<*>) mf mx = ST (\s -> case mf of { ST runf -> case runf s of { p -> case p of { (st, f) -> case mx of { ST runx -> case runx st of { q -> case q of { (st2, a) -> (st2, f a) } } } } } });
+-- A transactional variable: shared between threads by design, so it carries NO
+-- phantom region parameter (GHC: `data TVar a`, no `s`).
+data TVar a;
+--  Its body names `State#`, so — like `ST` — it is declared in RUST
+--  (`Compiler::kinds`), not here: `#` is a symbol character (§2.2), not an
+--  identifier one. Its state is the REAL WORLD's, the one `IO` threads.
+-- The state-threading IO monad: `IO a` is an action from the real-world token
+-- to the advanced token AND the result. The runner supplies the token; it is an
+-- opaque value only the runtime holds. Declared in RUST like `ST`, because its
+-- field names `State#` (GHC: `newtype IO a = IO (State# RealWorld -> (# State#
+-- RealWorld, a #))`).
+-- Opaque stream handles: only runtime effects create them, so no program text
+-- can construct, project, or match one (`fromList`/`stdout` are values/effects
+-- that yield a handle).
+data InputStream  a;
+data OutputStream a;
+
+-- Haskell 2010 §4.4.2 / the Prelude: `(++) :: [a] -> [a] -> [a]` is an
+-- ordinary function, MONOMORPHIC to lists (it is NOT `Monoid.mappend`
+-- generalized). Defined here so `(++)` is usable as a first-class value
+-- (`foldl (++) …`, `f = (++)`), not only as a parser-level infix. The infix
+-- `a ++ b` desugars to this same name.
+(++) a b = append_list a b;
+
+instance Monoid Double where { mempty = 0.0; mappend a b = a + b; }
+-- Haskell 2010's `instance Monoid [a]` delegates TO `++` (`mappend = (++)`),
+-- not the other way round: `++` is the primitive and the instance is the
+-- derived form.
+instance Monoid [a] where { mempty = []; mappend a b = a ++ b; }
+
+instance Functor [] where { fmap g xs = map g xs; }
+instance Functor Maybe where {
+    fmap g m = case m of { Nothing -> Nothing; Just x -> Just (g x); };
 }
-instance Monad (ST s) where {
-    return x = ST (\s -> (s, x));
-    (>>=) act k = ST (\s -> case act of { ST run -> case run s of { p -> case p of { (st, a) -> case k a of { ST run2 -> run2 st } } } });
-};
+--  `Monad`/`Applicative` instances in this prelude use these as their `fmap`;
+--  written out because a superclass instance is REQUIRED, not synthesised.
 
 instance Applicative STM where {
     pure x = STM (\s -> (s, x));
@@ -4098,6 +4076,20 @@ pub fn reexport_entry(module: &str) -> String {
     format!("{REEXPORT_PREFIX}{module}")
 }
 
+/// The `ST` FAMILY's module — `ST`, `STRef`, `STArray` and their instances.
+///
+/// GHC keeps these in `ghc-internal:GHC.Internal.ST` and `GHC.Internal.STRef`
+/// (measured: `:info ST` and `:info STRef` both answer `Defined in
+/// 'ghc-internal-9.1003.0:GHC.Internal.ST…'`), reachable from a program only
+/// through `Control.Monad.ST` / `Data.STRef`. rill's counterpart is this
+/// module: the TYPES live here rather than in the Prelude, so `ST s a` has one
+/// owner and the region parameter has one place to be declared.
+///
+/// It sits ABOVE `RLC.base`, because `State#` — the token `ST` threads — is
+/// declared there, and `Data.Array` above it, because `runSTArray` freezes into
+/// an `Array`.
+pub const INTERNAL_ST_MODULE: &str = "RLC.Internal.ST";
+
 pub const COMPILER_MODULE: &str = "RLC.base";
 
 /// The UNLIFTED primitives' module: `Int#`, `Double#`, `Char#` and the rest.
@@ -4120,8 +4112,39 @@ pub const UNLIFTED_MODULE: &str = "RLC.prim";
 /// a fact about that mode rather than about the compiler, which is why it is
 /// written out: `compiler_modules` must agree with it, and a name added to one
 /// place has to be added to the other.
+/// The IMPLEMENTATION modules: supplied by the compiler, and NOT importable by
+/// a program.
+///
+/// This is GHC's `ghc-prim:GHC.Prim` + `ghc-internal:*` tier. A program reaches
+/// their contents only through the public modules below, which re-export what
+/// the language allows (`Control.Monad.ST` and `Data.STRef` are GHC's public
+/// faces of `GHC.Internal.ST`).
+///
+/// Kept separate from [`EXTENSION_MODULES`] because the two answer different
+/// questions: a name in this list may not be an import target, while everything
+/// in the other list is exactly what a program is expected to import.
+pub const INTERNAL_MODULES: &[&str] = &[COMPILER_MODULE, "RLC.prim", INTERNAL_ST_MODULE];
+
+/// The PUBLIC modules rill supplies and a program may import.
+///
+/// `Prelude` is §5.6.1's automatically imported module; `Rill`, `Data.Array`,
+/// `Data.Ix` and `Control.Arrow` are ordinary libraries a program names. They
+/// are compiler-owned in the sense that their text ships with the compiler, not
+/// in the sense of being hidden.
+pub const EXTENSION_MODULES: &[&str] =
+    &["Prelude", "Rill", "Data.Array", "Data.Ix", "Control.Arrow"];
+
+/// Every module the compiler supplies, internal and public — the union of
+/// [`INTERNAL_MODULES`] and [`EXTENSION_MODULES`].
+///
+/// The consumers of this list ask "which modules does the compiler ship", not
+/// "which may a program import": [`TypeEnv::compiler_module_bodies`] walks it to
+/// get the bodies in dependency order, and the surface enumeration reads it to
+/// list what exists. A name added to either half is picked up here.
 pub const COMPILER_MODULES: &[&str] = &[
     COMPILER_MODULE,
+    "RLC.prim",
+    INTERNAL_ST_MODULE,
     "Prelude",
     "Rill",
     "Data.Array",
@@ -4130,8 +4153,28 @@ pub const COMPILER_MODULES: &[&str] = &[
 ];
 
 /// Whether `name` is a compiler-owned module.
+///
+/// This answers "who SUPPLIES it", which is a different question from "may a
+/// program import it" — see [`is_private_module`] for that one.
 pub fn is_compiler_module(name: &str) -> bool {
     COMPILER_MODULES.contains(&name)
+}
+
+/// Whether `name` is a module a PROGRAM may not import.
+///
+/// The `RLC.*` tier — the primitives, the seeded vocabulary and the `ST`
+/// family. GHC draws the same line: `ghc-prim:GHC.Prim` and
+/// `ghc-internal:*` are implementation modules, and a program reaches their
+/// contents through public modules (`GHC.Exts`, `Control.Monad.ST`,
+/// `Data.STRef`). rill has ONE public module for that role (§5.6.1's
+/// automatically-imported one), so anything the language allows is re-exported
+/// through the Prelude and nothing else is reachable.
+///
+/// MEASURED why this is a separate predicate: the import gate named
+/// `RLC.base` alone, so `import RLC.prim` (which hands out `State#`/`Int#`) and
+/// `import RLC.Internal.ST` both COMPILED.
+pub fn is_private_module(name: &str) -> bool {
+    INTERNAL_MODULES.contains(&name) || name.starts_with("RLC.")
 }
 
 pub fn compiler_modules(mode: Mode) -> Vec<Import> {
@@ -4148,6 +4191,22 @@ pub fn compiler_modules(mode: Mode) -> Vec<Import> {
             spec: None,
         },
         Import {
+            // THE `ST` FAMILY, a module of its own — GHC's
+            // `ghc-internal:GHC.Internal.ST`. It sits between the primitives and
+            // the Prelude because `ST s a` threads `State# s` (declared in
+            // `RLC.base`) and the Prelude's `runST`/`STRef` operations name it.
+            name: INTERNAL_ST_MODULE.to_string(),
+            source: Source::Builtin,
+            imported_in: None,
+            spec: None,
+        },
+        Import {
+            // THE PUBLIC FAÇADE. GHC does not make a program write
+            // `import GHC.Internal.ST`: it imports `Control.Monad.ST`, which
+            // RE-EXPORTS the family, and `Data.STRef` for the cells. rill keeps
+            // one Prelude (§5.6.1's automatically imported module), so that is
+            // where the re-export lands — the family still has ONE declaration
+            // site (`RLC.Internal.ST`), which is what the split is for.
             name: "Prelude".to_string(),
             // THE MODE SELECTS THE CONTENT, not a second module: Strict is a
             // rill extension whose contract bans recursion, so its Prelude is
@@ -5599,14 +5658,48 @@ impl TypeEnv {
                     .unwrap_or_else(|e| panic!("`Unlifted` declares `{name}` twice: {e}"));
             }
         }
+        // THE `ST` FAMILY'S OWN MODULE, declared before `RLC.base` can claim its
+        // names: `ST`, `STRef`, `STArray` are `RLC.Internal.ST`'s declarations,
+        // not the primitive module's (GHC: `ST` is `ghc-internal:
+        // GHC.Internal.ST`, while only `State#` is `ghc-prim:GHC.Prim`).
+        let internal_st_module = env.begin_named_module(INTERNAL_ST_MODULE);
+        env.add_import(internal_st_module, unlifted_module);
+        // Its TEXT (the instances and the prose) is parsed here, exactly as
+        // `RLC.base`'s definitions are registered here — the module is
+        // compiler-owned, so it is BUILT once, in one place. Leaving this to the
+        // registry made a SECOND module of the same name (measured: `Prelude`
+        // imported the empty one, so `ST` resolved to nothing and every `do` in
+        // `ST` reported `cannot resolve method '>>='`).
+        let mut internal_st_bodies = crate::types::compiler::st_family_instances();
+        for d in internal_st_bodies.iter_mut() {
+            d.set_module(internal_st_module);
+        }
+        env.register_decls_into(internal_st_module, &internal_st_bodies)
+            .unwrap_or_else(|e| panic!("`RLC.Internal.ST` is ill-formed: {e}"));
+        if let Some(module) = env.modules.get_mut(&internal_st_module) {
+            module.bodies.extend(internal_st_bodies);
+        }
+        env.imported_modules.insert(INTERNAL_ST_MODULE.to_string());
+        for (name, kind) in compiler.kinds.iter() {
+            if !crate::types::compiler::is_st_family(name) {
+                continue;
+            }
+            env.bind(name, internal_st_module, kind.clone())
+                .unwrap_or_else(|e| panic!("`RLC.Internal.ST` declares `{name}` twice: {e}"));
+        }
         let compiler_module = env.begin_named_module(COMPILER_MODULE);
         // `Compiler` names `Unlifted`'s types in its own declarations, so the
         // edge is an ordinary import.
         env.add_import(compiler_module, unlifted_module);
         for (name, kind) in compiler.kinds.iter() {
             // The UNLIFTED types live one layer below (`Unlifted`); everything
-            // else — the lifted types AND the operations — is declared here.
-            if crate::types::compiler::is_unlifted_primitive(name) {
+            // else — the lifted types AND the operations — is declared here —
+            // except the `ST` family, which already has an owner one module up
+            // (`RLC.Internal.ST`, bound above). Binding it twice is the
+            // `Ambiguous occurrence` this loop would otherwise cause.
+            if crate::types::compiler::is_unlifted_primitive(name)
+                || crate::types::compiler::is_st_family(name)
+            {
                 continue;
             }
             env.bind(name, compiler_module, kind.clone())
@@ -12419,7 +12512,6 @@ mod hkt_value_ty_tests {
         let env = TypeEnv::with_builtins();
         for name in [
             "World",
-            "STState",
             "STRef",
             "STArray",
             "ST",
@@ -12696,14 +12788,7 @@ mod eq_ord_tests {
         let mut env = TypeEnv::with_builtins();
         let main = top_scope(&env);
         env.derive_eq_ord();
-        for handle in [
-            "World",
-            "STState",
-            "STRef",
-            "STArray",
-            "InputStream",
-            "OutputStream",
-        ] {
+        for handle in ["World", "STRef", "STArray", "InputStream", "OutputStream"] {
             assert!(
                 env.is_handle(handle, main),
                 "`{handle}` must be a HANDLE declaration for this test to mean anything"
@@ -12885,12 +12970,27 @@ mod seeded_tier_tests {
         );
         assert!(
             env.declared_in(c, "STRef", NameSpace::TyCon).is_none(),
-            "STRef belongs to the prelude, not to the seeded tier — the seeded              tier holds only what NO module declares"
+            "STRef must NOT be a seeded name: the seeded tier holds only what NO \
+             module declares, and a module declares this one"
+        );
+        // The OWNER moved with the family: GHC keeps `STRef` in
+        // `ghc-internal:GHC.Internal.STRef` (`:info STRef`), not in the Prelude,
+        // and rill keeps it in `RLC.Internal.ST`.
+        let internal_st = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "RLC.Internal.ST")
+            .map(|(id, _)| *id)
+            .expect("RLC.Internal.ST exists");
+        assert!(
+            env.declared_in(internal_st, "STRef", NameSpace::TyCon)
+                .is_some(),
+            "RLC.Internal.ST owns STRef"
         );
         assert!(
             env.declared_in(prelude, "STRef", NameSpace::TyCon)
-                .is_some(),
-            "the prelude owns STRef"
+                .is_none(),
+            "the Prelude re-exports STRef; it does not declare it"
         );
     }
 

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use crate::types::symbol::Interner;
 use crate::types::ty::{
-    ConstructorField, ConstructorInfo, DataInfo, NameKind, ValueTy, BUILTIN_CTOR_KINDS,
+    ConstructorField, ConstructorInfo, DataInfo, NameKind, NewtypeInfo, ValueTy, BUILTIN_CTOR_KINDS,
 };
 
 /// The four SCALAR types the language supplies.
@@ -82,7 +82,183 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
             "Char#".to_string(),
             scalar(ValueTy::Prim(names.intern("Char#"))),
         ),
+        // `State s` — THE STATE THREAD ITSELF (GHC: `State# s`, whose kind is
+        // `* -> ZeroBitType`). It is a HANDLE, exactly what `data X;` means here: a
+        // type a name can denote, with no constructor, so no program can build
+        // one — only the runtime holds a token.
+        //
+        // Built in Rust because `#` is a lexer token (`Tok::Hash`), not an
+        // identifier character (measured), so a `#`-bearing name cannot be written in
+        // source. That is the same reason `Int#`/`ByteArray#` live here.
+        //
+        // WHY IT EXISTS. The parameter is what makes a region crossing a TYPE
+        // error. Measured on GHC 9.10.3 across three representations of one
+        // monad shape: with `s` ABSENT from the body
+        // (`newtype StA s a = StA (Int -> (Int, a))`) a value built in an outer
+        // region is ACCEPTED; with `s` PRESENT as a field
+        // (`newtype StB s a = StB (Token s, a)`) it is REFUSED with
+        // `Couldn't match type 's' with 'Int'`. So the rule is not in `runST` —
+        // it is in `s` occurring in the representation, and `State#` is where
+        // `ST` and `IO` get theirs: `ST s a = ST (State s -> Tuple2 (State s) a)`
+        // for a per-region `s`, and `State World` for `IO`.
+        // `State# s` — THE STATE THREAD ITSELF, at the BOTTOM of the graph with
+        // the other primitive types, exactly as GHC keeps it in
+        // `ghc-prim:GHC.Prim` (`:info State#` -> `data State# a`, kind
+        // `* -> ZeroBitType`).
+        //
+        // `#` IS NOT TOUCHED IN THE LEXER. Haskell 2010 §2.2 makes `#` an
+        // ordinary symbol character, so a program writes `Int #` and rill's
+        // lexer refuses `#` inside a name — which is correct and stays that
+        // way. A compiler-owned name is declared HERE instead, as a STRING, the
+        // same way `I#`/`D#`/`Int#` already are (`Compiler::shapes` and
+        // `scalar_kinds`): the name exists because the compiler declares it, and
+        // no source text ever has to spell it.
+        ("State#".to_string(), NameKind::Handle { arity: 1 }),
     ]
+}
+
+/// The `ST` family's INSTANCES, built as AST — no source text.
+///
+/// `instance Functor (ST s)`, `instance Applicative (ST s)` and
+/// `instance Monad (ST s)` are three declarations whose bodies are ordinary
+/// lambda-nests over the `ST` constructor. They are assembled here because
+/// `RLC.Internal.ST` is a COMPILER-OWNED module: like `RLC.base`, it is built in
+/// Rust (`Source::Builtin`), so nothing about it depends on a parser, a lexer or
+/// a spelling the language cannot produce.
+///
+/// Each body is what Haskell 2010 §4.4.3's Translation produces for the
+/// equations, carrying its parameters as the leading lambda-nest (§4.4.3.1),
+/// which is the registered shape:
+///
+/// ```text
+/// fmap g m    = case m of { ST run -> ST (\s -> case run s of { (st, a) -> (st, g a) }) }
+/// pure x      = ST (\s -> (s, x))
+/// (>>=) act k = case act of { ST run -> ST (\s -> case run s of { (st, a) ->
+///                 case k a of { ST run2 -> run2 st } }) }
+/// ```
+pub fn st_family_instances() -> Vec<crate::ast::Decl> {
+    use crate::ast::{Decl, Expr, MatchArm, Param, Pattern, TypeExpr};
+    use crate::error::Span;
+
+    let sp = Span::new(0, 0);
+    let var = |n: &str| Expr::Ref(n.to_string(), 0, sp);
+    let lam = |p: &str, body: Expr| Expr::Lambda {
+        param: Box::new(Param {
+            name: p.to_string(),
+            span: sp,
+            bang: false,
+        }),
+        body: Box::new(body),
+        span: sp,
+    };
+    let ap = |callee: Expr, arg: Expr| Expr::Apply {
+        callee: Box::new(callee),
+        arg: Box::new(arg),
+        span: sp,
+    };
+    // `case SCRUT of { PAT -> BODY }`
+    let case1 = |scrut: Expr, pat: Pattern, body: Expr| Expr::Match {
+        scrutinee: Box::new(scrut),
+        arms: vec![MatchArm {
+            pattern: pat,
+            guards: vec![(None, body)],
+            span: sp,
+        }],
+        span: sp,
+    };
+    // The tuple CONSTRUCTOR is `(,)` (Haskell 2010 §3.8); `Tuple2` is the
+    // TYPE. Giving both the type's name made the registration loop skip the
+    // constructor, so the VALUE form must use the ctor spelling.
+    let tup2 = |a: Expr, b: Expr| ap(ap(var(&crate::types::ty::tuple_ctor_name(2)), a), b);
+    let pair_pat = |x: &str, y: &str| {
+        Pattern::Ctor(
+            crate::types::ty::tuple_ctor_name(2),
+            vec![Pattern::Var(x.to_string()), Pattern::Var(y.to_string())],
+        )
+    };
+    let con_pat =
+        |c: &str, v: &str| Pattern::Ctor(c.to_string(), vec![Pattern::Var(v.to_string())]);
+
+    // fmap g m = case m of { ST run -> ST (\s -> case run s of { (st,a) -> (st, g a) }) }
+    let fmap_body = lam(
+        "g",
+        lam(
+            "m",
+            case1(
+                var("m"),
+                con_pat("ST", "run"),
+                ap(
+                    var("ST"),
+                    lam(
+                        "s",
+                        case1(
+                            ap(var("run"), var("s")),
+                            pair_pat("st", "a"),
+                            tup2(var("st"), ap(var("g"), var("a"))),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+
+    // pure x = ST (\s -> (s, x))
+    let pure_body = lam("x", ap(var("ST"), lam("s", tup2(var("s"), var("x")))));
+
+    // (>>=) act k = case act of { ST run -> ST (\s -> case run s of { (st,a) ->
+    //     case k a of { ST run2 -> run2 st } }) }
+    let bind_body = lam(
+        "act",
+        lam(
+            "k",
+            case1(
+                var("act"),
+                con_pat("ST", "run"),
+                ap(
+                    var("ST"),
+                    lam(
+                        "s",
+                        case1(
+                            ap(var("run"), var("s")),
+                            pair_pat("st", "a"),
+                            case1(
+                                ap(var("k"), var("a")),
+                                con_pat("ST", "run2"),
+                                ap(var("run2"), var("st")),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+
+    let head = TypeExpr::TApp("ST".to_string(), vec![TypeExpr::TName("s".to_string())]);
+    let mut out = Vec::new();
+    for (class, methods) in [
+        ("Functor", vec![("fmap", fmap_body)]),
+        (
+            "Applicative",
+            vec![("pure", pure_body.clone()), ("<*>", pure_body.clone())],
+        ),
+        ("Monad", vec![("return", pure_body), (">>=", bind_body)]),
+    ] {
+        out.push(Decl::Instance {
+            module: 0,
+            class: class.to_string(),
+            head: head.clone(),
+            ty: "ST".to_string(),
+            constraints: Vec::new(),
+            head_args: vec!["s".to_string()],
+            method_equations: Vec::new(),
+            method_bodies: methods
+                .into_iter()
+                .map(|(n, b)| (n.to_string(), b))
+                .collect(),
+            span: sp,
+        });
+    }
+    out
 }
 
 /// The `Compiler` module's declarations, assembled.
@@ -129,8 +305,29 @@ pub struct Compiler {
 /// MEASURED: putting the lifted types in `primitives` and the representation in
 /// `Compiler` made the graph CYCLIC — `primitives` needed `Compiler` (for `Int#`)
 /// and `Compiler` needed `primitives` (for `Int` in `__show_int`'s signature).
+/// Whether `name` is one of the `ST` family's declarations — `ST`, `STRef`,
+/// `STArray` — which belong to `RLC.Internal.ST` rather than to the primitive
+/// module.
+///
+/// GHC's own split, measured: `:info ST` and `:info STRef` answer
+/// `Defined in 'ghc-internal-9.1003.0:GHC.Internal.ST…'`, while `:info State#`
+/// answers `Defined in 'ghc-prim-0.12.0:GHC.Prim'`. The token is a primitive;
+/// the family is a library.
+pub fn is_st_family(name: &str) -> bool {
+    matches!(name, "ST" | "STRef" | "STArray")
+}
+
 pub fn is_unlifted_primitive(name: &str) -> bool {
-    matches!(name, "Int#" | "Double#" | "Char#" | "ByteArray#")
+    // `State#` IS in this list, and for the ORIGINAL reason the list exists:
+    // these are the names that live in the bottom module `RLC.prim` — GHC's
+    // `ghc-prim:GHC.Prim`, which declares `State#`, `Int#`, `RealWorld` and
+    // nothing that needs a module of its own. GHC agrees on all four:
+    // `:info State#` and `:info RealWorld` both answer
+    // `Defined in 'ghc-prim-0.12.0:GHC.Prim'`.
+    matches!(
+        name,
+        "Int#" | "Double#" | "Char#" | "ByteArray#" | "State#" | "RealWorld"
+    )
 }
 
 impl Compiler {
@@ -205,6 +402,24 @@ impl Compiler {
                 }],
             }]),
         );
+        // ---- The `ST` family: `data STRef s a;`, `data STArray s i e;`,
+        //      `newtype ST s a = ST (State# s -> Tuple2 (State# s) a)` -------
+        //
+        // DECLARED IN RUST, not in the Prelude text, for the same reason
+        // `data Int = I# Int#` is: `ST`'s field names `State#`, and Haskell 2010
+        // §2.2 makes `#` a symbol character, so rill's lexer refuses it inside a
+        // name — measured, a Prelude spelling of `State# s` fails with
+        // `expected RParen, found Hash`. Here the name is a STRING, so no source
+        // text ever has to spell it, and the lexer keeps the Report's rule.
+        //
+        // GHC draws the same line: `State#` is `ghc-prim:GHC.Prim`, while
+        // `ST`/`STRef`/`STArray` are `ghc-internal:GHC.Internal.ST` (measured
+        // with `:info`). rill's split is `RLC.prim` for the token and
+        // `RLC.Internal.ST` for the family; the FORMS are built here because
+        // both modules are compiler-owned.
+        // `data STRef s a;` / `data STArray s i e;` — opaque handles: nameable,
+        // with no constructor, so no program text can build or project one. The
+        // region phantom `s` is what keeps a cell from escaping its region.
         // `data () = ()` — the UNIT TYPE, an ordinary declared sum with one
         // nullary constructor. Its NAME IS `()`: Haskell 2010 §4.1.2 puts `()`
         // in the `gtycon` production ("The trivial type is written as `()` …
@@ -1149,6 +1364,77 @@ impl Compiler {
         for (name, sig) in out {
             kinds.push((name, NameKind::Signature(sig)));
         }
+        // ---- The `ST` family's FORMS ------------------------------------
+        //
+        // `newtype ST s a = ST (State# s -> Tuple2 (State# s) a)`, and the two
+        // opaque handles beside it. Built HERE, in Rust, for one measured
+        // reason: the field names `State#`, and `#` is a SYMBOL character in
+        // Haskell 2010 §2.2, so rill's lexer refuses it inside a name — a
+        // Prelude spelling of this declaration fails with `expected RParen,
+        // found Hash`. Declaring it here means no source text ever spells the
+        // token, and the lexer keeps the Report's rule (`data Int = I# Int#` is
+        // built the same way, for the same reason).
+        //
+        // GHC splits the same way: `State#` is `ghc-prim:GHC.Prim`,
+        // `ST`/`STRef` are `ghc-internal:GHC.Internal.ST` (measured with
+        // `:info`). rill's owners are `RLC.prim` and `RLC.Internal.ST`.
+        kinds.push((
+            "ST".to_string(),
+            NameKind::Newtype(NewtypeInfo {
+                tyvars: vec!["s".to_string(), "a".to_string()],
+                ctor: "ST".to_string(),
+                target: crate::ast::TypeExpr::TFunc(
+                    vec![crate::ast::TypeExpr::TApp(
+                        "State#".to_string(),
+                        vec![crate::ast::TypeExpr::TName("s".to_string())],
+                    )],
+                    Box::new(crate::ast::TypeExpr::TApp(
+                        "Tuple2".to_string(),
+                        vec![
+                            crate::ast::TypeExpr::TApp(
+                                "State#".to_string(),
+                                vec![crate::ast::TypeExpr::TName("s".to_string())],
+                            ),
+                            crate::ast::TypeExpr::TName("a".to_string()),
+                        ],
+                    )),
+                ),
+                field: None,
+            }),
+        ));
+        // `STM` and `IO` are the SAME shape with the one state that exists:
+        // `State# RealWorld -> Tuple2 (State# RealWorld) a`. GHC writes both
+        // through `State# RealWorld`, and so does this.
+        for name in ["STM", "IO"] {
+            kinds.push((
+                name.to_string(),
+                NameKind::Newtype(NewtypeInfo {
+                    tyvars: vec!["a".to_string()],
+                    ctor: name.to_string(),
+                    target: crate::ast::TypeExpr::TFunc(
+                        vec![crate::ast::TypeExpr::TApp(
+                            "State#".to_string(),
+                            vec![crate::ast::TypeExpr::TName("World".to_string())],
+                        )],
+                        Box::new(crate::ast::TypeExpr::TApp(
+                            "Tuple2".to_string(),
+                            vec![
+                                crate::ast::TypeExpr::TApp(
+                                    "State#".to_string(),
+                                    vec![crate::ast::TypeExpr::TName("World".to_string())],
+                                ),
+                                crate::ast::TypeExpr::TName("a".to_string()),
+                            ],
+                        )),
+                    ),
+                    field: None,
+                }),
+            ));
+        }
+        // `data STRef s a;` / `data STArray s i e;` are opaque handles: nameable,
+        // no constructor, so no program text can build or project one.
+        kinds.push(("STRef".to_string(), NameKind::Handle { arity: 2 }));
+        kinds.push(("STArray".to_string(), NameKind::Handle { arity: 3 }));
         // ---- The `Show` primitives, as `Decl::Builtin` declarations ----
         //
         // A primitive is a DECLARATION here, not a reserved spelling a parser

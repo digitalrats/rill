@@ -5368,12 +5368,26 @@ fn infer_module_in(
         // `Rill`, `Data.*`) reach it through
         // `builtin_dependencies`/`compiler_modules`, and a user module cannot
         // ask for it at all.
-        const COMPILER_MODULE: &str = crate::types::ty::COMPILER_MODULE;
-        if decl.module == COMPILER_MODULE {
+        // EVERY `RLC.*` MODULE, not just `Compiler`.
+        //
+        // MEASURED before this was generalised: `import RLC.base` was refused
+        // while `import RLC.prim` and `import RLC.Internal.ST` COMPILED — the
+        // check named one module, so the other two were ordinary importable
+        // names. That is exactly the hole the comment above describes: an
+        // import edge makes the compiler's own vocabulary a thing a program can
+        // call, and `RLC.prim` hands out `State#`/`Int#`.
+        //
+        // WHAT A PROGRAM GETS INSTEAD: the Prelude. §5.6.1 makes it the one
+        // automatically-imported module, so it is where rill re-exports what the
+        // language is allowed to name — the role `Control.Monad.ST` and
+        // `Data.STRef` play for GHC's `GHC.Internal.ST`. A name the Prelude does
+        // NOT re-export is therefore not reachable at all, which is the point.
+        if crate::types::ty::is_private_module(&decl.module) {
             return Err(CompileError::Type {
                 msg: format!(
-                    "`Compiler` is an internal module and cannot be imported; its \
-                     primitives are reachable only from the Prelude"
+                    "`{}` is an internal module and cannot be imported; what the \
+                     language allows is re-exported through the Prelude",
+                    decl.module
                 ),
                 span: decl.span,
             });
