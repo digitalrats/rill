@@ -2689,13 +2689,41 @@ impl<'a> Lowerer<'a> {
                 } else {
                     None
                 };
+                // THE SUM'S DECLARED ARITY, taken from the declaration the ARM
+                // names and never from a one-parameter guess.
+                //
+                // This used to ask `type_ctor_arity(n)` — the SPELLING in the
+                // reader's scope — and on ANY hit build `Con(n, [Var])`, i.e.
+                // exactly ONE argument regardless of the sum's real arity. For
+                // the Prelude's own `(st, a)` against a program declaring
+                // `data Tuple2 = MyPair Double` that made the expected type
+                // `Con(Tuple2, [Var])` while the real pair has two, and on a miss
+                // it fell to `Con(n, [])`. Both are arity guesses where the
+                // DECLARATION has the answer.
                 let scrutinee_expected: Option<ValueTy> = pre_newtype.or(match &pre_sum {
-                    Some(n) if self.m().type_ctor_arity(n).is_some() => {
+                    Some(n) => {
+                        let owner = arms.iter().find_map(|a| match a.pattern.strip_bang() {
+                            Pattern::Ctor(_, o, _)
+                                if *o != crate::types::ty::ModuleId::default() =>
+                            {
+                                Some(*o)
+                            }
+                            _ => None,
+                        });
+                        let ctor = arms.iter().find_map(|a| match a.pattern.strip_bang() {
+                            Pattern::Ctor(c, _, _) => Some(c.as_str()),
+                            _ => None,
+                        });
+                        let arity = owner
+                            .zip(ctor)
+                            .and_then(|(o, c)| self.env.ctor_sum_arity_at(c, o))
+                            .or_else(|| self.env.type_ctor_arity_in(n, self.module))
+                            .unwrap_or(0);
                         let v = self.next_tyvar;
-                        self.next_tyvar += 1;
-                        Some(ValueTy::Con(self.env.intern(n), vec![ValueTy::Var(v)]))
+                        self.next_tyvar += arity as u32;
+                        let args = (0..arity).map(|k| ValueTy::Var(v + k as u32)).collect();
+                        Some(ValueTy::Con(self.env.intern(n), args))
                     }
-                    Some(n) => Some(ValueTy::Con(self.env.intern(n), vec![])),
                     None => None,
                 });
                 let (scrutinee_reg, scrutinee_vty) = match &scrutinee_expected {
