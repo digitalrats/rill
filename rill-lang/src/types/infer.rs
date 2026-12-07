@@ -11941,13 +11941,7 @@ fn infer_apply_impl_scoped(
         // (which is the payload type `a`, a different shape). A legacy body
         // that is not `ST`-headed is the erased region value itself; its
         // expected type is threaded below.
-        if std::env::var("ZZ_RS").is_ok() {
-            eprintln!("ZZ_RS runST body typing in ctx={:?}", ctx.module);
-        }
         let bt = infer_expr_expected(ctx, body, None);
-        if std::env::var("ZZ_RS").is_ok() {
-            eprintln!("ZZ_RS body -> {:?}", bt.as_ref().map(|a| &a.vty));
-        }
         ctx.locals = saved;
         ctx.method_lifting = saved_lifting;
         let bt = bt?;
@@ -11965,9 +11959,6 @@ fn infer_apply_impl_scoped(
         // through the `monad` chain) to this region.
         let body_vty = bt.vty.clone();
         let resolved_body = ctx.subst.resolve_value(&body_vty);
-        if std::env::var("ZZ_RB").is_ok() {
-            eprintln!("ZZ_RB runST body resolved = {resolved_body:?}");
-        }
         // The argument MUST be `ST s a`: that is what the signature says
         // (`(forall s. ST s a) -> a`), and GHC 9.10.3 rejects anything else
         // ("Couldn't match expected type 'ST s a0' with actual type 'Double'").
@@ -12123,11 +12114,6 @@ fn infer_apply_impl_scoped(
     // and STArray effects included: `newSTRef`, `getBounds`, `getElems`, …) is a
     // PERMANENTLY RESERVED identifier that shadows a user definition of the same
     // name. Lowering reserves exactly the same set; the two must stay in step.
-    if std::env::var("ZZ_BS").is_ok()
-        && (name == "runST" || name == "readSTRef" || name == "writeSTRef")
-    {
-        eprintln!("ZZ_BS builtin {name}");
-    }
     let builtin_sig = ctx.env.signature(name).cloned().map(|sig| {
         let mut binders = Vec::new();
         collect_forall_binders(&sig, &mut binders);
