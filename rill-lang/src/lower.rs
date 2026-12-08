@@ -13913,17 +13913,50 @@ impl<'a> Lowerer<'a> {
     ) -> Result<(usize, ValueTy), CompileError> {
         // The first arm that matches at runtime: the Ctor arm for `cname`, or a
         // Var/Wild arm (a Var binds the whole scrutinee, a Wild ignores it).
-        let selected = arms
-            .iter()
-            .position(|arm| match arm.pattern.strip_bang() {
-                Pattern::Ctor(c, _, _) => c == cname,
-                Pattern::Var(_) | Pattern::Wild => true,
-                _ => false,
-            })
-            .ok_or_else(|| CompileError::Type {
-                msg: format!("match over `{cname}` has no matching arm"),
-                span,
-            })?;
+        let selected = arms.iter().position(|arm| match arm.pattern.strip_bang() {
+            Pattern::Ctor(c, _, _) => c == cname,
+            Pattern::Var(_) | Pattern::Wild => true,
+            _ => false,
+        });
+        // NO ARM FOR THIS CONSTRUCTOR IS ⊥, AND ⊥ IS A VALUE.
+        //
+        // Haskell 2010 §3.13: «If no alternative succeeds, then the result is
+        // ⊥.» §3.1 adds the operative word for the implementation: «WHEN
+        // EVALUATED, errors cause immediate program termination and cannot be
+        // caught by the user» — so the fault must not fire at BINDING time. rill
+        // already has exactly that shape for `error`: the fault lives in a value
+        // that is only forced when demanded, MEASURED —
+        //
+        //   bad = error "boom" :: Double; main = do { write "before"; write "after" }
+        //     -> RAN, out="beforeafter"          (bound, never demanded: no fault)
+        //   …then `show bad`                       -> FAULT  (demanded)
+        //
+        // and GHC agrees on the same program (`let bad = f Nothing` then
+        // `putStrLn`: rc=0; with `seq bad 1`: termination).
+        //
+        // The MESSAGE is implementation-defined here: §3.1 says the strings a
+        // translation passes to `error` are «only suggestions; implementations may
+        // choose to display more or less information», and this alternative has no
+        // message in the source at all. Naming the uncovered constructor is the
+        // most useful choice and is not a semantic claim.
+        //
+        // `Realtime` never reaches this: inference refuses a non-total match there
+        // (`totality_is_dynamic`), because a thread that must never reach ⊥ cannot
+        // be given one.
+        let Some(selected) = selected else {
+            let msg = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueConstString {
+                dst: msg,
+                value: format!("non-exhaustive match: `{cname}` not covered"),
+            });
+            let dst = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueFault { dst, src: msg });
+            // `Bottom` unifies with everything, which is what a ⊥ value's type
+            // must do: the match would have produced the arms' result type had an
+            // arm existed, and any use of this value faults before it is read, so
+            // no consumer can observe a wrong type through it.
+            return Ok((dst, ValueTy::Bottom));
+        };
         let arm = &arms[selected];
         // Reachable only from the guard-free static fast path (`!has_guards`),
         // so every arm here is a bare `pattern -> body`; a guarded arm is a

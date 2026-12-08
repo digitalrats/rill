@@ -36,16 +36,26 @@ fn run(src: &str) -> String {
     prog.stdout().concat()
 }
 
-fn err(src: &str) -> String {
+fn err_in_mode(src: &str, mode: rill_lang::mode::Mode) -> String {
     let src = if src.starts_with("module ") {
         src.to_string()
     } else {
         format!("module Test where\n{src}")
     };
-    match rill_lang::compile(&src, rill_lang::mode::Mode::Complete) {
+    match rill_lang::compile(&src, mode) {
         Ok(_) => String::new(),
         Err(e) => e.to_string(),
     }
+}
+
+/// The verdict under `Realtime`, where an uncovered alternative is refused.
+///
+/// Totality is a MODE property: `Complete` takes the Report's reading (§3.13:
+/// no matching alternative ⇒ ⊥) and accepts the program, while `Realtime` — the
+/// opt-in hard-real-time restriction — requires it to be exhaustive. Callers
+/// that are ABOUT exhaustiveness must therefore say which mode they mean.
+fn err(src: &str) -> String {
+    err_in_mode(src, rill_lang::mode::Mode::Realtime)
 }
 
 #[test]
@@ -107,11 +117,20 @@ fn a_colon_pattern_matches_like_any_other_constructor() {
         err("f :: [Double] -> Double;\nf (x : xs) = x;\nf [] = 0.0;\nmain = 1.0;").is_empty(),
         "`(x : xs)` must be a constructor pattern"
     );
-    // Each arm on its own is a constructor pattern too, but the GROUP is then
-    // partial, which rill reports (as it does for every other sum).
+    // Each arm on its own is a constructor pattern too, and the GROUP is then
+    // partial — which `Realtime` refuses and `Complete` accepts (§3.13 makes the
+    // uncovered case ⊥). The pattern still parses and types as a constructor.
+    assert!(
+        !err_in_mode(
+            "f :: [Double] -> Double;\nf [] = 0.0;\nmain = 1.0;",
+            rill_lang::mode::Mode::Complete
+        )
+        .contains("non-exhaustive"),
+        "Complete takes the Report's ⊥ reading for a lone `[]` arm"
+    );
     assert!(
         err("f :: [Double] -> Double;\nf [] = 0.0;\nmain = 1.0;").contains("non-exhaustive"),
-        "a lone `[]` arm is partial, exactly like a lone `Just` arm"
+        "Realtime still refuses a lone `[]` arm"
     );
 }
 
@@ -140,16 +159,20 @@ fn a_recursive_case_over_a_list_constructor_compiles() {
     //
     // GHC 9.10.3 accepts all of these; so must rill.
     assert!(
-        err("len :: [Double] -> Int;\nlen xs = case xs of { [] -> 0; (y : ys) -> 1 + len ys };\nmain = 1.0;").is_empty(),
+        err_in_mode("len :: [Double] -> Int;\nlen xs = case xs of { [] -> 0; (y : ys) -> 1 + len ys };\nmain = 1.0;", rill_lang::mode::Mode::Complete).is_empty(),
         "a recursive `case` over a list must compile"
     );
     // The same recursion through `if` (already worked) and a plain one.
     assert!(
-        err("len :: [Double] -> Int;\nlen xs = if length xs == 0 then 0 else 1 + len (tail xs);\nmain = 1.0;").is_empty(),
+        err_in_mode("len :: [Double] -> Int;\nlen xs = if length xs == 0 then 0 else 1 + len (tail xs);\nmain = 1.0;", rill_lang::mode::Mode::Complete).is_empty(),
         "the `if` spelling must keep compiling"
     );
     assert!(
-        err("f :: [Double] -> Int;\nf xs = 1 + f xs;\nmain = 1.0;").is_empty(),
+        err_in_mode(
+            "f :: [Double] -> Int;\nf xs = 1 + f xs;\nmain = 1.0;",
+            rill_lang::mode::Mode::Complete
+        )
+        .is_empty(),
         "a plain recursive definition must keep compiling"
     );
 }

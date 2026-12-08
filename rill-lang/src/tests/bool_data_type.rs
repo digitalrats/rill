@@ -115,16 +115,88 @@ fn constructors_work_in_expression_and_pattern_position() {
 
 #[test]
 fn a_boolean_match_is_checked_for_totality_as_a_sum() {
-    // `Bool` is a sum type, so a `case` must cover BOTH constructors (or have a
-    // wildcard). This is the sum rule, not a boolean-literal rule.
+    // `Bool` is a sum type, so TOTALITY is the sum rule, not a boolean-literal
+    // rule. In `Realtime` it is a compile error; in `Complete` the uncovered
+    // alternative is ⊥ as Haskell 2010 §3.13 defines, so the program is legal.
     assert!(
-        run("", "case True of { True -> 1.0; }").is_err(),
-        "a boolean match missing `False` must be non-exhaustive"
+        eval_mode::<256>(
+            "",
+            "case True of { True -> 1.0; }",
+            ForeignRegistry::new(),
+            Mode::Realtime
+        )
+        .is_err(),
+        "a boolean match missing `False` must be non-exhaustive in Realtime"
+    );
+    assert!(
+        eval_mode::<256>(
+            "",
+            "case True of { True -> 1.0; }",
+            ForeignRegistry::new(),
+            Mode::Complete
+        )
+        .is_ok(),
+        "Complete takes the Report's ⊥ reading"
     );
     assert!(
         run("", "case True of { True -> 1.0; False -> 0.0; }").is_ok(),
         "both constructors cover the type"
     );
+}
+
+/// Haskell 2010 §3.1's «WHEN EVALUATED» governs ⊥: a partial match is a VALUE
+/// until it is demanded.
+///
+/// MEASURED against GHC 9.10.3: `let bad = f Nothing` followed by `putStrLn`
+/// exits 0, and `print (seq bad 1)` terminates. §3.13 gives the ⊥, §3.1 says the
+/// termination happens only on evaluation, and §3.1 also allows the
+/// implementation's own message («only suggestions»).
+#[test]
+fn a_partial_match_is_lazy_bottom_not_a_strict_fault() {
+    let partial = "f :: Maybe Double -> Double;\nf x = case x of { Just v -> v; };\n";
+
+    // BOUND and never demanded: the program RUNS, exactly as in GHC.
+    let src = format!(
+        "{partial}bad = f Nothing;\nmain = do {{ write (Just \"before\") stdout; write (Just \"after\") stdout }}"
+    );
+    let mut prog = crate::ProgramRunner::<f32, 256>::from_source(
+        &src,
+        crate::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("a partial match is a legal Complete program");
+    prog.run().expect("binding ⊥ must not fault");
+    assert_eq!(prog.stdout(), ["before", "after"]);
+
+    // DEMANDED: the run faults instead of answering.
+    let forced = format!("{partial}main = write (Just (show (f Nothing))) stdout");
+    let mut prog = crate::ProgramRunner::<f32, 256>::from_source(
+        &forced,
+        crate::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("partial match is still a legal program");
+    assert!(
+        prog.run().is_err(),
+        "demanding the uncovered alternative must terminate the run"
+    );
+
+    // A COVERED alternative is unaffected.
+    let hit = format!("{partial}main = write (Just (show (f (Just 3.0)))) stdout");
+    let mut prog = crate::ProgramRunner::<f32, 256>::from_source(
+        &hit,
+        crate::WorldConfig {
+            ffi: Some(ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    prog.run().unwrap();
+    assert_eq!(prog.stdout(), ["3.0"]);
 }
 
 #[test]

@@ -8992,7 +8992,7 @@ fn check_scalar_pattern(
 /// `case b of { False -> …; True -> … }` is checked against the sum's
 /// constructor set by [`check_exhaustive_sum`], exactly like `Maybe`.
 fn check_exhaustive_scalar(
-    _ctx: &Ctx,
+    ctx: &Ctx,
     arms: &[MatchArm],
     _scrutinee_vty: &ValueTy,
     span: Span,
@@ -9001,13 +9001,30 @@ fn check_exhaustive_scalar(
         (!arm_is_guarded(a) || arm_ends_unconditionally(a))
             && matches!(a.pattern.strip_bang(), Pattern::Wild | Pattern::Var(_))
     });
-    if has_wild {
+    if has_wild || totality_is_dynamic(ctx.mode) {
         return Ok(());
     }
     Err(CompileError::Type {
         msg: "non-exhaustive match: a scalar match needs a `_` (or variable) arm".into(),
         span,
     })
+}
+
+/// Whether a match that no arm covers is a DEFINED result rather than a defect.
+///
+/// Haskell 2010 §3.13 states the answer outright: «If no alternative succeeds,
+/// then the result is ⊥», and §3.3 says the same for a lambda's pattern (§3.17.2
+/// lists FAIL as one of matching's three outcomes). So in the Report a partial
+/// match is well formed and its uncovered case DIVERGES — GHC 9.10.3 compiles
+/// the same program under `-XHaskell2010` and only mentions it under `-Wall`
+/// (`-Wincomplete-patterns`, a warning).
+///
+/// `Mode::Complete` is Haskell 2010 proper (see its own doc), so it takes the
+/// Report's reading. `Mode::Realtime` is the opt-in hard-real-time restriction
+/// where a thread must never reach ⊥, and there the compile error is the
+/// guarantee a program asked for — so it stays.
+fn totality_is_dynamic(mode: crate::mode::Mode) -> bool {
+    matches!(mode, crate::mode::Mode::Complete)
 }
 
 /// Compile-time totality for sums: every constructor is covered by an
@@ -9072,7 +9089,10 @@ fn check_exhaustive_sum(
         .into_iter()
         .filter(|c| !covered.contains(c.as_str()))
         .collect();
-    if missing.is_empty() {
+    // An uncovered constructor DIVERGES in Haskell 2010 (§3.13) rather than
+    // making the program ill formed; only the mode that forbids ⊥ keeps this a
+    // refusal. See [`totality_is_dynamic`].
+    if missing.is_empty() || totality_is_dynamic(ctx.mode) {
         return Ok(());
     }
     Err(CompileError::Type {
@@ -14720,12 +14740,20 @@ mod tests {
     /// measures. The entry contract has its own tests, which go through
     /// `infer_module` with no header on purpose.
     fn ty_of(src: &str) -> Result<TypedModule, CompileError> {
+        ty_of_in(src, Mode::default())
+    }
+
+    /// [`ty_of`] under an explicit mode. TOTALITY is a mode property: `Complete`
+    /// takes the Report's reading (an uncovered alternative is ⊥, §3.13) while
+    /// `Realtime` refuses it, so a test about exhaustiveness must SAY which it
+    /// means.
+    fn ty_of_in(src: &str, mode: Mode) -> Result<TypedModule, CompileError> {
         let src = format!("module Test where\n{src}");
         let mut program = parse(&tokenize(&src).unwrap(), src.as_bytes()).unwrap();
         // `Rill` is an ordinary module the source IMPORTS (§5.3); a fixture that
         // spells only its own declarations states it here.
         crate::add_catalog_import(&mut program);
-        infer_module(&program, Mode::default())
+        infer_module(&program, mode)
     }
 
     #[test]
@@ -15340,8 +15368,9 @@ mod tests {
         // as a Bool value, but a guarded arm does NOT cover its constructor for
         // exhaustiveness: without a wildcard the match must fail loudly, not
         // silently drop the guard.
-        let res = ty_of(
+        let res = ty_of_in(
             r"data Shape = Circle Double | Rect Double Double; foo = case Circle 1.0 of { Circle r | r > 0.0 -> r; };",
+            Mode::Realtime,
         );
         let err = match res {
             Err(e) => e,
@@ -15414,7 +15443,10 @@ mod tests {
             t.decl_schemes["foo"].ty.vty,
             ValueTy::double_ty(&t.type_env)
         );
-        assert!(ty_of(r"foo = case 0 of { 0 -> 1.0 }").is_err());
+        // A partial match is ⊥ in Haskell 2010 (§3.13), so `Complete` accepts
+        // it; `Realtime` forbids ⊥ and refuses.
+        assert!(ty_of(r"foo = case 0 of { 0 -> 1.0 }").is_ok());
+        assert!(ty_of_in(r"foo = case 0 of { 0 -> 1.0 }", Mode::Realtime).is_err());
         let t2 = ty_of(r"foo = case true of { true -> 1.0; false -> 2.0 }").unwrap();
         assert_eq!(
             t2.decl_schemes["foo"].ty.vty,
