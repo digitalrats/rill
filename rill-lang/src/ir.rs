@@ -184,9 +184,9 @@ pub enum ValueBuiltinOp {
     // ---- `Integral` primitives, ONE DECLARATION PER (operation, type) ----
     //
     // `quot`/`rem`/`div`/`mod` are the four division methods of §6.4.2 and
-    // `toInteger` is the widening. They are the LAST group still implemented by
-    // a `KernelId`, and they become declarations for the same reason the rest
-    // did: `Int` and `Integer` share a runtime shape, so the DECLARATION is the
+    // `toInteger` is the widening. Each is a `ValueBuiltinOp` declaration for
+    // the same reason every other one is: `Int` and `Integer` share a runtime
+    // shape, so the DECLARATION is the
     // only thing that can say whether to wrap at 64 bits or stay exact.
     //
     // `quot` and `div` differ in ROUNDING, not in kind: `quot` truncates toward

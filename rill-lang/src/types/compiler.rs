@@ -1843,8 +1843,9 @@ impl Compiler {
         }
         // ---- `Integral`, ONE DECLARATION PER (operation, type) ----
         //
-        // The last group that was still a `KernelId`. Same reason as the rest:
-        // `Int` and `Integer` are one runtime shape, so the DECLARATION states
+        // One declaration per (operation, type), like every other builtin
+        // operation: `Int` and `Integer` are one runtime shape, so the
+        // DECLARATION states
         // whether to wrap at 64 bits or stay exact, and `quot` vs `div` states
         // WHICH rounding (§6.4.2: `(-7) quot 2 = -3`, `(-7) div 2 = -4`).
         for (name, op, ty) in [

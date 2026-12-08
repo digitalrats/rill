@@ -4927,10 +4927,10 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         DivBuffer => return buffer_bin_op(ir, world, args, drops, BinArith::Div),
         // ---- The conversions the numeric instances' bodies call ----
         //
-        // They were reached only through the kernel path (`ValueFromInteger` /
-        // `ValueFromRational` instructions emitted from `KernelId`). A method
-        // with a BODY has to call a named operation instead, and the operation
-        // is the same conversion: `fromInteger n = __from_integer_int n`.
+        // A method with a BODY calls a NAMED operation rather than relying on a
+        // primitive dispatch: `fromInteger n = __from_integer_int n`. The
+        // operation is the same conversion, and the instruction that performs it
+        // is `ValueInstr::ValueFromInteger`.
         FromIntegerInt => {
             let src = alloc_from_integer(ir, world, args[0], crate::ir::ValueTyTag::Int, drops)?;
             return Some(src);

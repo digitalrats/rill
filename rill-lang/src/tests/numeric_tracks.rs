@@ -1,9 +1,9 @@
 //! `Int` and `Integer` arithmetic differ BY NATURE.
 //!
-//! One `KernelId` with a `target` tag cannot express that: the unary kernels
-//! carry no tag and read their operand untagged, so `Int`'s `abs`/`negate`
-//! silently compute as `Integer`. Every value below was measured on GHC 9.10.3
-//! (`-XHaskell2010 -O0`) and is the behaviour rill must reproduce.
+//! A single operation with a `target` tag cannot express that: the unary
+//! operations carry no tag and read their operand untagged, so `Int`'s
+//! `abs`/`negate` silently compute as `Integer`. Every value below was measured
+//! on GHC 9.10.3 (`-XHaskell2010 -O0`) and is the behaviour rill must reproduce.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
