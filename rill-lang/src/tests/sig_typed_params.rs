@@ -27,7 +27,7 @@ fn run_value(src: &str) -> Value {
     prog.arena().get(v).unwrap().clone()
 }
 
-/// The same run, read as TEXT: a `String` is `[Char]` (a cons chain of
+/// The same run, read as TEXT: a `String` is `[Char]` (a chain of
 /// `C# Char#` cells), never a host `Value::String`, so the one conversion to
 /// compare against is the same `text_of` the `write` sink uses.
 fn run_text(src: &str) -> String {

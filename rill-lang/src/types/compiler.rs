@@ -1545,14 +1545,11 @@ impl Compiler {
         // `(a -> b -> a) -> a -> [b] -> a`, which is what the entry below
         // states.
         //
-        // `cons` IS the list constructor `(:)` (§4.1.3), so its signature is
-        // `a -> List a -> List a`; `append_list`/`concat_string` are the two
-        // monomorphic spellings of `(++)` (the second over `String`).
+        // `(:)` IS the list constructor (§3.7, §4.1.3), so its declared name is
+        // the operator itself — the Report gives it no other spelling. Its
+        // signature is `a -> List a -> List a`; `append_list`/`concat_string`
+        // are the two monomorphic spellings of `(++)` (the second over `String`).
         for (name, sig) in [
-            (
-                "cons",
-                crate::ast::TypeExpr::TFunc(vec![a(), list(a())], Box::new(list(a()))),
-            ),
             // `head : List a -> Maybe a`. NOT §9.1's `[a] -> a`: this language
             // has no partial function that faults, so an empty list is the
             // `Nothing` case rather than an error. The interpreter's own arm

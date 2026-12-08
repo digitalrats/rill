@@ -3594,11 +3594,11 @@ instance Monad Maybe where {
     (>>=) m f = case m of { Nothing -> Nothing; Just x -> f x; };
 }
 instance Applicative [] where {
-    pure x = cons x [];
+    pure x = x : [];
     (<*>) fs xs = concat_map (\ g -> map g xs) fs;
 }
 instance Monad [] where {
-    return x = cons x [];
+    return x = x : [];
     (>>=) xs f = concat_map f xs;
 }
 
@@ -4480,11 +4480,11 @@ pub(crate) const PRELUDE_RECURSIVE: &str = r#"
 --  is `Double` — an extension, stated explicitly instead of inferred so it
 --  cannot pick up a `Num a` context and look class-constrained.
 from :: Double -> [Double];
-from n = cons n (from (n + 1));
+from n = n : from (n + 1);
 
 --  `take n xs` — the first `n` elements (§9.1).
 take :: Int -> [a] -> [a];
-take n xs = if n <= 0 then [] else case xs of { [] -> []; (y : ys) -> cons y (take (n - 1) ys) };
+take n xs = if n <= 0 then [] else case xs of { [] -> []; (y : ys) -> y : take (n - 1) ys };
 
 --  `drop n xs` — what remains after the first `n` (§9.1).
 drop :: Int -> [a] -> [a];
@@ -4494,7 +4494,7 @@ drop n xs = if n <= 0 then xs else case xs of { [] -> []; (_ : ys) -> drop (n - 
 --  in tail position, which is what makes it usable on a long spine.
 reverse xs = rev_go xs [];
 rev_go acc [] = acc;
-rev_go acc (y : ys) = rev_go (cons y acc) ys;
+rev_go acc (y : ys) = rev_go (y : acc) ys;
 "#;
 
 /// Inline catalog of foreign builtin declarations auto-registered into
@@ -5294,7 +5294,9 @@ const PRELUDE_REEXPORTS: &[&str] = &[
     // below in `PreludeList`, so a program sees them through the Prelude exactly
     // as it sees `length`.
     "length",
-    "cons",
+    // `cons` is NOT here: §9.1's list constructor is `:`, which the entry above
+    // already exports. A second, non-standard spelling would be a name the
+    // Report does not declare.
     "head",
     "tail",
     "map",
@@ -5303,8 +5305,13 @@ const PRELUDE_REEXPORTS: &[&str] = &[
     "concat_map",
     "append_list",
     "concat_string",
-    // §9.1's own infix spelling of list append; `append_list` above is the
-    // named form the language's `(++)` desugars to.
+    // `append_list`/`concat_string` above are the INTERNAL bodies `(++)`
+    // desugars to (`concat_string` for the `String` case, where the interpreter
+    // joins without building a spine). §9.1 gives the operation ONE name, `++`,
+    // which the operator table already carries — so they must stop being
+    // EXPORTED once the desugaring and the Prelude no longer reference them by
+    // those spellings. Listed here so the remaining work is visible, not because
+    // the spelling is standard.
 ];
 
 /// The names §9.1's Prelude export list takes from the built-in layer.

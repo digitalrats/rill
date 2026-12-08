@@ -60,7 +60,12 @@ impl InfixOp {
             InfixOp::CmpGt => ">",
             InfixOp::CmpLe => "<=",
             InfixOp::CmpGe => ">=",
-            InfixOp::Cons => "cons",
+            // THE REPORT'S NAME for this operator is `:` (§3.7: «The list
+            // constructor is :»; §9.1 marks it built-in syntax). Desugaring to
+            // the name `cons` made `a : b` a call to a NON-STANDARD function
+            // that happened to exist; `a : b` IS `(:) a b`, so the name that
+            // travels is the operator's own.
+            InfixOp::Cons => ":",
             InfixOp::Index => "!",
             InfixOp::AppendList => "++",
             InfixOp::AppendSemigroup => "<>",
@@ -3910,7 +3915,10 @@ impl<'a> Parser<'a> {
                 let mut acc =
                     Expr::Ref(crate::types::ty::LIST_TY.to_string(), self.module_id, span);
                 for elem in elems.into_iter().rev() {
-                    acc = Expr::apply_chain("cons", vec![elem, acc], self.module_id, span);
+                    // §9.1's list constructor is `:` (§3.7: «The list constructor
+                    // is :»). `cons` is not a Haskell 2010 name, so a list
+                    // literal must desugar to the operator's own spelling.
+                    acc = Expr::apply_chain(":", vec![elem, acc], self.module_id, span);
                 }
                 Ok(acc)
             }
@@ -4298,23 +4306,23 @@ mod tests {
 
     #[test]
     fn colon_is_right_associative_cons() {
-        // `1.0 : 2.0 : list` ≡ `1.0 : (2.0 : list)` — cons nests to the right.
+        // `1.0 : 2.0 : list` ≡ `1.0 : (2.0 : list)` — the operator nests to the right.
         // The name-based application curries to a chain, but `curry_head`
-        // recovers the original argument list `cons 1.0 (cons 2.0 list)`.
+        // recovers the original argument list `(:) 1.0 ((:) 2.0 list)`.
         match curry_head(&body("main = 1.0 : 2.0 : list")) {
-            Some(("cons", args)) => {
+            Some((":", args)) => {
                 assert_eq!(args.len(), 2);
                 assert!(is_fl(args[0], "1.0"));
                 match curry_head(args[1]) {
-                    Some(("cons", args)) => {
+                    Some((":", args)) => {
                         assert_eq!(args.len(), 2);
                         assert!(is_fl(args[0], "2.0"));
                         assert!(matches!(args[1], Expr::Ref(r, _, _) if r == "list"));
                     }
-                    other => panic!("expected nested cons, got {other:?}"),
+                    other => panic!("expected nested `:`, got {other:?}"),
                 }
             }
-            other => panic!("expected cons, got {other:?}"),
+            other => panic!("expected `:`, got {other:?}"),
         }
     }
 
@@ -4420,7 +4428,7 @@ mod tests {
         // `x : xs ++ ys` ≡ `x : (xs ++ ys)` — cons (right-assoc, tighter here)
         // keeps the whole append as its tail.
         match curry_head(&body("main = x : xs ++ ys")) {
-            Some(("cons", args)) => {
+            Some((":", args)) => {
                 assert_eq!(args.len(), 2);
                 assert!(matches!(args[0], Expr::Ref(r, _, _) if r == "x"));
                 match curry_head(args[1]) {
@@ -4428,7 +4436,7 @@ mod tests {
                     other => panic!("expected `++` in the cons tail, got {other:?}"),
                 }
             }
-            other => panic!("expected cons, got {other:?}"),
+            other => panic!("expected `:`, got {other:?}"),
         }
     }
 
@@ -4443,12 +4451,12 @@ mod tests {
                 assert_eq!(args.len(), 2);
                 assert!(matches!(args[0], Expr::Ref(r, _, _) if r == "xs"));
                 match curry_head(args[1]) {
-                    Some(("cons", inner)) => {
+                    Some((":", inner)) => {
                         assert_eq!(inner.len(), 2);
                         assert!(matches!(inner[0], Expr::Ref(r, _, _) if r == "ys"));
                         assert!(matches!(inner[1], Expr::Ref(r, _, _) if r == "zs"));
                     }
-                    other => panic!("expected cons as the append tail, got {other:?}"),
+                    other => panic!("expected `:` as the append tail, got {other:?}"),
                 }
             }
             other => panic!("expected `++` at the root, got {other:?}"),
@@ -4648,7 +4656,7 @@ mod tests {
             );
         };
         match curry_head(body) {
-            Some(("cons", args)) => {
+            Some((":", args)) => {
                 assert_eq!(args.len(), 2);
                 match curry_head(args[0]) {
                     Some(("ay38910", args)) => {
@@ -4660,7 +4668,7 @@ mod tests {
                 }
                 assert!(matches!(args[1], Expr::Ref(r, _, _) if r == "list"));
             }
-            other => panic!("expected cons, got {other:?}"),
+            other => panic!("expected `:`, got {other:?}"),
         }
     }
 
@@ -5527,7 +5535,7 @@ mod tests {
 
     #[test]
     fn parses_list_bool_cmp_logic() {
-        // A list literal is DESUGARED: `[1.0, 2.0]` is `cons 1.0 (cons 2.0 [])`
+        // A list literal is DESUGARED: `[1.0, 2.0]` is `(:) 1.0 ((:) 2.0 [])`
         // — the list constructors applied (Haskell 2010 §4.1.3), not a node.
         let mut chain = body("main = [1.0, 2.0]");
         for expected_elem in ["1.0", "2.0"] {
@@ -5543,8 +5551,8 @@ mod tests {
                 panic!("`cons` is applied to two arguments")
             };
             assert!(
-                matches!(head.as_ref(), Expr::Ref(n, _, _) if n.as_str() == "cons"),
-                "every link of a list literal is `cons`"
+                matches!(head.as_ref(), Expr::Ref(n, _, _) if n.as_str() == ":"),
+                "every link of a list literal is `:` (§3.7)"
             );
             let _ = (expected_elem, elem);
             chain = *arg;

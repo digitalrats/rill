@@ -418,7 +418,9 @@ impl ValueBuiltinOp {
     pub fn of_name(name: &str) -> Option<ValueBuiltinOp> {
         use ValueBuiltinOp::*;
         Some(match name {
-            "cons" => LazyCons,
+            // `:` is NOT here: it is the list CONSTRUCTOR (§3.7), declared by
+            // `Compiler` with its fields and lowered by the constructor path.
+            // `cons` used to map here, and it is not a Haskell 2010 name at all.
             "head" => Head,
             "tail" => Tail,
             "map" => Map,

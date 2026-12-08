@@ -58,7 +58,7 @@ fn run_world(src: &str) -> (WorldState<f32, 256>, Value) {
 
 /// The same run, read as TEXT.
 ///
-/// A `String` is `[Char]` — a cons chain of `C# Char#` cells — so a result that
+/// A `String` is `[Char]` — a chain of `C# Char#` cells — so a result that
 /// is a string is NOT a host `Value::String` anyone can compare against. The
 /// one conversion is [`WorldState::text_of`], the same one `write` uses.
 fn run_text(src: &str) -> String {

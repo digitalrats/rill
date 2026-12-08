@@ -347,12 +347,9 @@ mod no_silent_list_answers {
         // builds a lazy `Value::Cons` chain there. The old `length` reported 0
         // for every such chain. Strict already worked, so this test is
         // only meaningful in Complete — hence the explicit mode.
-        assert_eq!(length_of("", "length (cons 1.0 (cons 2.0 []))"), 2);
-        assert_eq!(length_of("", "length (cons 1.0 [])"), 1);
-        assert_eq!(
-            length_of("", "length (cons 1.0 (cons 2.0 (cons 3.0 [])))"),
-            3
-        );
+        assert_eq!(length_of("", "length (1.0 : (2.0 : []))"), 2);
+        assert_eq!(length_of("", "length (1.0 : [])"), 1);
+        assert_eq!(length_of("", "length (1.0 : (2.0 : (3.0 : [])))"), 3);
         // `list` (the empty lazy list) is still 0.
         assert_eq!(length_of("", "length []"), 0);
     }
@@ -361,7 +358,7 @@ mod no_silent_list_answers {
     fn length_of_a_local_cons_chain_counts() {
         // The same rule reached through a lambda parameter and a handler, so
         // the fix is in `length`, not in one call site.
-        assert_eq!(length_of("n = length (cons 4.0 (cons 5.0 []));", "n"), 2);
+        assert_eq!(length_of("n = length (4.0 : (5.0 : []));", "n"), 2);
     }
 
     #[test]
@@ -449,9 +446,7 @@ mod io_executable_path {
     #[test]
     fn length_of_a_cons_chain_prints_the_real_count() {
         assert_eq!(
-            stdout_of(
-                "main = write (Just (show ((length (cons 1.0 (cons 2.0 []))) :: Int))) stdout;"
-            ),
+            stdout_of("main = write (Just (show ((length (1.0 : (2.0 : []))) :: Int))) stdout;"),
             ["2"]
         );
     }
@@ -488,7 +483,7 @@ mod io_executable_path {
             stdout_of(
                 "{-# MODE complete #-}\n\
                  main = do { write (Just (show (((foldl (\\a -> \\x -> a + x) 0.0 \
-                 (cons 1.0 (cons 2.0 []))) * 2.0) :: Double))) stdout; return () };"
+                 (1.0 : (2.0 : []))) * 2.0) :: Double))) stdout; return () };"
             ),
             ["6.0"],
             "Complete must compute the real fold ((0+1+2) * 2.0), not a coerced 0.0"
@@ -500,7 +495,7 @@ mod io_executable_path {
         let strict_out = stdout_of(
             "{-# MODE realtime #-}\n\
              main = do { write (Just (show (((foldl (\\a -> \\x -> a + x) 0.0 \
-             (cons 1.0 (cons 2.0 []))) * 2.0) :: Double))) stdout; return () };",
+             (1.0 : (2.0 : []))) * 2.0) :: Double))) stdout; return () };",
         );
         assert!(
             !strict_out.is_empty() && strict_out.iter().all(|s| s == "6.0"),
@@ -519,7 +514,7 @@ mod io_executable_path {
             "{-# MODE complete #-}\n\
              main = do { write (Just (show (foldl (\\a -> \\x -> a + x) 0.0 \
              (fibs)))) stdout; return () };\n\
-             fibs = cons 1.0 fibs;",
+             fibs = 1.0 : fibs;",
             crate::WorldConfig {
                 ffi: Some(ForeignRegistry::new()),
                 ..Default::default()

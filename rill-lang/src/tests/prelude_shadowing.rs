@@ -26,7 +26,7 @@ fn user_recursion_is_rejected_even_when_it_shadows_a_prelude_name() {
     // definition named like a Prelude one is still a USER definition, so its
     // recursion is rejected on its own body, not excused by the Prelude.
     let src = r#"{-# MODE realtime #-}
-from n = cons n (from (n + 1.0));
+from n = n : (from (n + 1.0));
 main = do { write (Just "x") stdout; return () };"#;
     let err = compile(src, crate::mode::Mode::Complete)
         .err()
@@ -99,8 +99,8 @@ fn user_recursive_from_still_shadows_prelude_from_in_complete_mode() {
     let src = r#"{-# MODE complete #-}
 import Prelude
 import Prelude hiding (from)
-from n = cons (n + 100.0) (from (n + 1.0));
-first_two xs = cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (cons (case (head (tail xs)) of { Nothing -> 0.0; Just x -> x }) []);
+from n = (n + 100.0) : (from (n + 1.0));
+first_two xs = (case (head xs) of { Nothing -> 0.0; Just x -> x }) : ((case (head (tail xs)) of { Nothing -> 0.0; Just x -> x }) : []);
 main = do { xs <- fromList (first_two (from 10.0));
     ys <- toList xs;
     write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
@@ -169,7 +169,7 @@ fn capacity_bound_does_not_count_prelude_definition_bodies() {
 -- program redefines. A second `import Prelude` would replace this edge rather
 -- than add to it, putting `take` back and making the redefinition ambiguous
 -- (§5.6.2 requires the hiding).
-take k xs = if k == 0 then [] else cons (case (head xs) of {{ Nothing -> 0.0; Just x -> x }}) (take (k - 1) (tail xs));
+take k xs = if k == 0 then [] else (case (head xs) of {{ Nothing -> 0.0; Just x -> x }}) : (take (k - 1) (tail xs));
 main = do {{ xs <- fromList (take {n} (from 1.0)); ys <- toList xs; write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout; return () }};"#
         );
         let ir = crate::compile_eval::<f32, 256>(&src, "main", crate::mode::Mode::Complete)
@@ -188,7 +188,7 @@ main = do {{ xs <- fromList (take {n} (from 1.0)); ys <- toList xs; write (Just 
         // Same two rules as above: the user `take` needs §5.6.2's `hiding`, and
         // §9 makes `take`'s count an `Int`, so the argument is `{n}` — not
         // `{n}.0`, which GHC rejects with `No instance for Fractional Int`.
-        let decls = r#"import Prelude hiding (take); take k xs = if k == 0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1) (tail xs));"#;
+        let decls = r#"import Prelude hiding (take); take k xs = if k == 0 then [] else (case (head xs) of { Nothing -> 0.0; Just x -> x }) : (take (k - 1) (tail xs));"#;
         let expr = format!("length (take {n} (from 1.0))");
         let ir = crate::compile_eval::<f32, 256>(decls, &expr, crate::mode::Mode::Complete)
             .expect("program must compile");
@@ -252,7 +252,7 @@ main = do {{ xs <- fromList (take {n} (from 1.0)); ys <- toList xs; write (Just 
 fn benchmark_size_take_64_runs_within_the_arena_budget() {
     // The GHC-parity benchmark list size. The arena is a fixed budget, so this
     // pins that `n = 64` stays inside it (the measured wall is n = 84).
-    let src = r#"take k xs = if k == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (k - 1.0) (tail xs));
+    let src = r#"take k xs = if k == 0.0 then [] else (case (head xs) of { Nothing -> 0.0; Just x -> x }) : (take (k - 1.0) (tail xs));
 main = do { xs <- fromList (take 64.0 (from 1.0)); ys <- toList xs;
     write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout;
     return () };

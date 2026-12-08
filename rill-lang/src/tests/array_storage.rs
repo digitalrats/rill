@@ -473,7 +473,7 @@ fn array_from_list_accepts_a_cons_built_list() {
     assert_eq!(
         un_int(&prog, &len),
         Some(2),
-        "the cons chain contributes 2 elements"
+        "the chain : contributes 2 elements"
     );
     assert_eq!(un_double(&prog, &second), Some(2.0), "element 1 is 2.0");
 }

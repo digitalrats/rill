@@ -29,7 +29,7 @@ fn list_literal_length_and_head() {
 
 #[test]
 fn cons_builds_list_and_head_is_maybe() {
-    let prog = run(r"probe = case (head (cons 1.0 [])) of { Nothing -> 0.0; Just x -> x; };");
+    let prog = run(r"probe = case (head (1.0 : [])) of { Nothing -> 0.0; Just x -> x; };");
     let v = prog.result().unwrap();
     let value = prog.arena().get(v).unwrap().clone();
     assert_double(&prog, &value, 1.0);
@@ -47,7 +47,7 @@ fn map_fold_filter_over_list() {
 fn list_grows_past_literal_capacity() {
     // Open collections: a `cons` past the former strict capacity is no longer
     // a runtime error — the list grows.
-    let prog = run("xs = [1.0, 2.0]; probe = length (cons 3.0 (cons 4.0 xs));");
+    let prog = run("xs = [1.0, 2.0]; probe = length (3.0 : (4.0 : xs));");
     let v = prog.result().unwrap();
     let value = prog.arena().get(v).unwrap().clone();
     assert_int(&prog, &value, 4);
@@ -57,7 +57,7 @@ fn list_grows_past_literal_capacity() {
 fn cons_list_fold_sum() {
     // End-to-end: `list` gives an empty List; cons builds
     // 9 : 1 : [] and `foldl (+)` reduces it to 10.0.
-    let prog = run(r"probe = foldl (\a -> \b -> a + b) 0.0 (cons 9.0 (cons 1.0 []));");
+    let prog = run(r"probe = foldl (\a -> \b -> a + b) 0.0 (9.0 : (1.0 : []));");
     let v = prog.result().unwrap();
     let value = prog.arena().get(v).unwrap().clone();
     assert_double(&prog, &value, 10.0);
@@ -65,10 +65,10 @@ fn cons_list_fold_sum() {
 
 #[test]
 fn cons_prepends_new_head() {
-    // `cons x xs = x : xs` — the new element becomes the head. `head` of
-    // `cons 9.0 (cons 1.0 (list))` must be `Just 9.0`; append semantics would
+    // `x : xs = x : xs` — the new element becomes the head. `head` of
+    // `9.0 : (1.0 : (list))` must be `Just 9.0`; append semantics would
     // leave the old head 1.0 first.
-    let prog = run("probe = head (cons 9.0 (cons 1.0 []));");
+    let prog = run("probe = head (9.0 : (1.0 : []));");
     let v = prog.result().unwrap();
     // `Just` is tag 1: §6.1.8 declares `data Maybe a = Nothing | Just a`, and
     // the tag is the declaration index (§4.2.1).
@@ -82,7 +82,7 @@ fn cons_prepends_new_head() {
 
 #[test]
 fn colon_is_cons_for_list_operands() {
-    // `x : xs` — Haskell-style cons via the `:` overload. `:` is right-
+    // `x : xs` — Haskell-style via the `:` overload. `:` is right-
     // associative for a List rhs: `1.0 : 2.0 : list` ≡ `1.0 : (2.0 : list)`.
     let prog = run("probe = length (1.0 : 2.0 : []);");
     let v = prog.result().unwrap();
@@ -108,7 +108,7 @@ fn colon_cons_chains_right_associatively() {
             assert_eq!(
                 un_double(&prog, prog.arena().get(payload[0]).unwrap()),
                 Some(1.0),
-                "head of a cons chain must be the first element"
+                "head of a chain : must be the first element"
             );
         }
         other => panic!("expected Just 1.0, got {other:?}"),
@@ -234,7 +234,7 @@ fn map_result_element_type_comes_from_the_whole_expression() {
     // literal alone: `[1, 2, 3]` is a literal with no annotation, so its
     // element type is free and the closure's `Fractional` demand fixes it to
     // `Double`. MEASURED on GHC 9.10.3 with -XHaskell2010 as the ONLY flag
-    // (`-ddump-types`): `r = cons' 4.0 (map (\x -> x + 0.5) [1, 2, 3])` infers
+    // (`-ddump-types`): `r = ' : 4.0 (map (\x -> x + 0.5) [1, 2, 3])` infers
     // `r :: [Double]` and COMPILES. rill agrees: the same expression infers
     // `List Double` and compiles.
     //
@@ -244,18 +244,18 @@ fn map_result_element_type_comes_from_the_whole_expression() {
     // Int' arising from the literal '0.5'" (GHC, same flag).
     assert!(
         compile_eval::<f32, 256>(
-            r"probe = cons 4.0 (map (\x -> if x > 0 then 1.0 else 0.0) [1, 2, 3]);",
+            r"probe = 4.0 : (map (\x -> if x > 0 then 1.0 else 0.0) [1, 2, 3]);",
             "probe",
             Mode::Realtime,
         )
         .is_ok(),
-        "a type-changing map followed by a Double cons must compile"
+        "a type-changing map followed by a Double must : compile"
     );
     // An UNANNOTATED literal takes the type its context demands, so this
     // program is `List Double` in both implementations and compiles.
     assert!(
         compile_eval::<f32, 256>(
-            r"probe = cons 4.0 (map (\x -> x + 0.5) [1, 2, 3]);",
+            r"probe = 4.0 : (map (\x -> x + 0.5) [1, 2, 3]);",
             "probe",
             Mode::Realtime,
         )
@@ -267,7 +267,7 @@ fn map_result_element_type_comes_from_the_whole_expression() {
     // and `0.5` has no `Fractional Int` instance.
     assert!(
         compile_eval::<f32, 256>(
-            r"probe = cons 4.0 (map (\x -> x + 0.5) ([1, 2, 3] :: [Int]));",
+            r"probe = 4.0 : (map (\x -> x + 0.5) ([1, 2, 3] :: [Int]));",
             "probe",
             Mode::Realtime,
         )
@@ -275,11 +275,9 @@ fn map_result_element_type_comes_from_the_whole_expression() {
         "`x + 0.5` over an ANNOTATED `[Int]` element is `Fractional Int` \
          (GHC: No instance for 'Fractional Int')"
     );
-    // End-to-end length 4: the source needs spare capacity for the cons (map
-    // preserves the source cap).
-    let prog = run(
-        r"probe = length (cons 4.0 (map (\x -> x + 0.5) (cons 3.0 (cons 2.0 (cons 1.0 [])))));",
-    );
+    // End-to-end length 4: the source needs spare capacity for the (map
+    // preserves the source cap) : .
+    let prog = run(r"probe = length (4.0 : (map (\x -> x + 0.5) (3.0 : (2.0 : (1.0 : [])))));");
     let v = prog.result().unwrap();
     let value = prog.arena().get(v).unwrap().clone();
     assert_int(&prog, &value, 4);

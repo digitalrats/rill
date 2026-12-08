@@ -229,7 +229,7 @@ pub fn un_int(world: &WorldState<f32, 256>, v: &Value32) -> Option<i64> {
 
 /// The run result as HOST TEXT.
 ///
-/// `String` is `[Char]` (§6.1.2), so the value is a cons chain of `C# Char#`
+/// `String` is `[Char]` (§6.1.2), so the value is a chain of `C# Char#`
 /// cells; this is the ONE conversion a test needs. Asserting the arena VARIANT
 /// instead would pin the implementation rather than the language.
 pub fn out_text(world: &WorldState<f32, 256>) -> String {

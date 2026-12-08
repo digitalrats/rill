@@ -44,10 +44,10 @@ fn recursion_accepted_in_complete() {
 
 #[test]
 fn nonrecursive_value_func_types_as_value() {
-    // A non-recursive function returning a cons (List) must type as a VALUE
+    // A non-recursive function returning a (List) : must type as a VALUE
     // function; if this fails, `from`-style recursion fails for the same
     // rate-resolution reason even before the recursion matters.
-    let src = "{-# MODE complete #-}\nwrap n = cons n []\nprobe = wrap 0.0";
+    let src = "{-# MODE complete #-}\nwrap n = n : []\nprobe = wrap 0.0";
     match compile_eval::<f32, 256>(src, "probe", crate::mode::Mode::Complete) {
         Ok(_) => {}
         Err(e) => panic!("non-recursive value func must compile in complete, got: {e}"),
@@ -100,7 +100,7 @@ fn complete_from_infinite_cons() {
     let src = r"{-# MODE complete #-}
 import Prelude
 import Prelude hiding (from)
-from n = cons n (from (n + 1.0));
+from n = n : (from (n + 1.0));
 headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
 probe = headv (tail (tail (tail (from 10.0))));";
     let (prog, v) = eval_complete(src);
@@ -115,7 +115,7 @@ probe = headv (tail (tail (tail (from 10.0))));";
 #[test]
 fn match_maybe_syntax_works() {
     let src = r"{-# MODE complete #-}
-probe = case head (cons 1.0 []) of { Nothing -> 0.0; Just x -> x }";
+probe = case head (1.0 : []) of { Nothing -> 0.0; Just x -> x }";
     match compile_eval::<f32, 256>(src, "probe", crate::mode::Mode::Complete) {
         Ok(_) => {}
         Err(e) => panic!(r"case syntax must compile, got: {e}"),
@@ -124,7 +124,7 @@ probe = case head (cons 1.0 []) of { Nothing -> 0.0; Just x -> x }";
 
 #[test]
 fn simple_headv_def_parses() {
-    let src = "headv xs = head xs\nprobe = headv (cons 1.0 [])";
+    let src = "headv xs = head xs\nprobe = headv (1.0 : [])";
     match compile_eval::<f32, 256>(src, "probe", Mode::Realtime) {
         Ok(_) => {}
         Err(e) => panic!("simple headv def must parse, got: {e}"),
@@ -134,7 +134,7 @@ fn simple_headv_def_parses() {
 #[test]
 fn headv_match_def_parses() {
     let src = r"headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x }
-probe = headv (cons 1.0 [])";
+probe = headv (1.0 : [])";
     match compile_eval::<f32, 256>(src, "probe", Mode::Realtime) {
         Ok(_) => {}
         Err(e) => panic!(r"headv case def must parse, got: {e}"),
@@ -146,7 +146,7 @@ fn complete_from_produce_cons() {
     // A program's own `from` beside the Prelude's is `Ambiguous occurrence`
     // (GHC 9.10.3, measured), so §5.6.2's escape hatch names the module it
     // hides the name from: `import Prelude hiding (from)`.
-    let src = "{-# MODE complete #-}\nimport Prelude hiding (from)\nfrom n = cons n (from (n + 1.0));\nprobe = from 10.0;";
+    let src = "{-# MODE complete #-}\nimport Prelude hiding (from)\nfrom n = n : (from (n + 1.0));\nprobe = from 10.0;";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Cons(h, _) => {
@@ -158,7 +158,7 @@ fn complete_from_produce_cons() {
 
 #[test]
 fn complete_lazy_cons_finite() {
-    let src = "{-# MODE complete #-}\nprobe = cons 10.0 [];";
+    let src = "{-# MODE complete #-}\nprobe = 10.0 : [];";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Cons(h, _) => {
@@ -172,7 +172,7 @@ fn complete_lazy_cons_finite() {
 fn complete_from_head() {
     // See `complete_from_produce_cons`: the program's own `from` needs the
     // §5.6.2 `hiding` escape hatch.
-    let src = "{-# MODE complete #-}\nimport Prelude hiding (from)\nfrom n = cons n (from (n + 1.0));\nprobe = head (from 10.0);";
+    let src = "{-# MODE complete #-}\nimport Prelude hiding (from)\nfrom n = n : (from (n + 1.0));\nprobe = head (from 10.0);";
     let (prog, v) = eval_complete(src);
     // `Just` is tag 1 (§6.1.8 declaration order).
     match prog.arena().get(v).unwrap() {
@@ -188,7 +188,7 @@ fn complete_from_head() {
 
 #[test]
 fn complete_def_cons_no_recursion() {
-    let src = "{-# MODE complete #-}\ngen n = cons n [];\nprobe = gen 10.0;";
+    let src = "{-# MODE complete #-}\ngen n = n : [];\nprobe = gen 10.0;";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Cons(h, _) => {
@@ -204,7 +204,7 @@ fn value_track_minus_and_negative_literal() {
     // `cons` forces `sub` value-rate; `-2.0` is a negative literal, `n - 1.0`
     // infix subtraction in the value track.
     let src = r"{-# MODE complete #-}
-sub n = cons (n - 1.0) [];
+sub n = (n - 1.0) : [];
 probe = case (head (sub -2.0)) of { Nothing -> 0.0; Just x -> x };";
     let (prog, v) = eval_complete(src);
     match un_double(&prog, prog.arena().get(v).unwrap()) {
@@ -245,7 +245,7 @@ fn complete_nth_with_list_param_recursive() {
     let src = r"{-# MODE complete #-}
 import Prelude
 import Prelude hiding (from)
-from n = cons n (from (n + 1.0));
+from n = n : (from (n + 1.0));
 nth xs k = if k == 0.0 then case (head xs) of { Nothing -> 0.0; Just x -> x } else nth (tail xs) (k - 1.0);
 probe = nth (from 10.0) 2.0;";
     let (prog, v) = eval_complete(src);
@@ -264,8 +264,8 @@ fn complete_take_self_recursive_list() {
     let src = r"{-# MODE complete #-}
 import Prelude
 import Prelude hiding (from, take)
-from n = cons n (from (n + 1.0));
-take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
+from n = n : (from (n + 1.0));
+take n xs = if n == 0.0 then [] else (case (head xs) of { Nothing -> 0.0; Just x -> x }) : (take (n - 1.0) (tail xs));
 probe = take 2.0 (from 10.0);";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
@@ -283,7 +283,7 @@ fn complete_let_binding_is_lazy_thunk() {
     let src = r"{-# MODE complete #-}
 import Prelude
 import Prelude hiding (from)
-from n = cons n (from (n + 1.0));
+from n = n : (from (n + 1.0));
 headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
 probe = let xs = from 10.0 in headv (tail (tail xs));";
     let (prog, v) = eval_complete(src);
@@ -298,9 +298,9 @@ probe = let xs = from 10.0 in headv (tail (tail xs));";
 #[test]
 fn complete_fibs_self_referential_local() {
     // A self-recursive local (no λ-params) lowers as a THUNK in a shared cell:
-    // `fibs = cons 0.0 (cons 1.0 fibs)` — recursion resolves through the cell,
+    // `fibs = 0.0 : (1.0 : fibs)` — recursion resolves through the cell,
     // not inline.
-    let src = "{-# MODE complete #-}\nfibs = cons 0.0 (cons 1.0 fibs);\nprobe = fibs;";
+    let src = "{-# MODE complete #-}\nfibs = 0.0 : (1.0 : fibs);\nprobe = fibs;";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Cons(h, _) => {
@@ -316,8 +316,8 @@ fn complete_fibs_zipwith_infinite() {
     // fibs). Requires: self-referential local thunk, lazy application args
     // (`tail fibs` suspends, not forces), and shared cells for recursion.
     let src = r"{-# MODE complete #-}
-zipWith f xs ys = if case (head xs) of { Nothing -> 1.0; Just x -> x } == 999.0 then [] else cons (f (case (head xs) of { Nothing -> 0.0; Just x -> x }) (case (head ys) of { Nothing -> 0.0; Just x -> x })) (zipWith f (tail xs) (tail ys));
-fibs = cons 0.0 (cons 1.0 (zipWith (\a -> \b -> a + b) fibs (tail fibs)));
+zipWith f xs ys = if case (head xs) of { Nothing -> 1.0; Just x -> x } == 999.0 then [] else (f (case (head xs) of { Nothing -> 0.0; Just x -> x }) (case (head ys) of { Nothing -> 0.0; Just x -> x })) : (zipWith f (tail xs) (tail ys));
+fibs = 0.0 : (1.0 : (zipWith (\a -> \b -> a + b) fibs (tail fibs)));
 probe = case (head (tail (tail (tail (tail fibs))))) of { Nothing -> 0.0; Just x -> x };";
     let (prog, v) = eval_complete(src);
     match un_double(&prog, prog.arena().get(v).unwrap()) {
@@ -333,8 +333,8 @@ fn complete_repeat_take() {
     let src = r"{-# MODE complete #-}
 import Prelude
 import Prelude hiding (repeat, take)
-repeat x = cons x (repeat x);
-take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
+repeat x = x : (repeat x);
+take n xs = if n == 0.0 then [] else (case (head xs) of { Nothing -> 0.0; Just x -> x }) : (take (n - 1.0) (tail xs));
 probe = take 3.0 (repeat 42.0);";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
@@ -350,8 +350,8 @@ fn complete_iterate_take() {
     let src = r"{-# MODE complete #-}
 import Prelude
 import Prelude hiding (iterate, take)
-iterate f x = cons x (iterate f (f x));
-take n xs = if n == 0.0 then [] else cons (case (head xs) of { Nothing -> 0.0; Just x -> x }) (take (n - 1.0) (tail xs));
+iterate f x = x : (iterate f (f x));
+take n xs = if n == 0.0 then [] else (case (head xs) of { Nothing -> 0.0; Just x -> x }) : (take (n - 1.0) (tail xs));
 probe = take 4.0 (iterate (\x -> x + 1.0) 0.0);";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
@@ -367,7 +367,7 @@ fn complete_bottom_propagates_not_hang() {
     // 1 + a where a = a → Bottom (divergence detected, not a hang).
     let src = r"{-# MODE complete #-}
 a = a;
-probe = case (head (cons (1.0 + a) [])) of { Nothing -> 0.0; Just x -> x };";
+probe = case (head ((1.0 + a) : [])) of { Nothing -> 0.0; Just x -> x };";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Bottom => {}
@@ -392,7 +392,7 @@ fn complete_shared_thunk_forced_once() {
     let src = r"{-# MODE complete #-}
 import Prelude
 import Prelude hiding (from)
-from n = cons n (from (n + 1.0));
+from n = n : (from (n + 1.0));
 headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
 probe = headv (let x = from 10.0 in x);";
     let (prog, v) = eval_complete(src);
@@ -438,7 +438,7 @@ fn mutual_local_recursion_is_bottom() {
     let src = r"{-# MODE complete #-}
 a = b;
 b = a;
-probe = case (head (cons (1.0 + a) [])) of { Nothing -> 0.0; Just x -> x }";
+probe = case (head ((1.0 + a) : [])) of { Nothing -> 0.0; Just x -> x }";
     let (prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Bottom => {}

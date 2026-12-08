@@ -49,10 +49,10 @@ fn a_recursive_let_function_is_rejected_in_strict_mode() {
     strict_rejects("probe = let f x = if x == 0.0 then 1.0 else f (x - 1.0) in f 5.0");
 }
 
-/// A `let` self-referential VALUE (`let xs = cons 1.0 xs`).
+/// A `let` self-referential VALUE (`let xs = 1.0 : xs`).
 #[test]
 fn a_recursive_let_value_is_rejected_in_strict_mode() {
-    strict_rejects("probe = let xs = cons 1.0 xs in xs");
+    strict_rejects("probe = let xs = 1.0 : xs in xs");
 }
 
 /// A `where` helper that calls a sibling `where` helper back.

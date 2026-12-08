@@ -529,10 +529,16 @@ fn fragment_fingerprint(frag: &FragmentIr) -> u64 {
 /// [`Lowerer::value_builtin_ty`](crate) below that point, and their shapes
 /// (`map`, `fold`, `filter`, …) are not expressible as a simple signature.
 fn is_collection_op(name: &str) -> bool {
+    // `:` is NOT a collection OPERATION. It is the list CONSTRUCTOR (§3.7:
+    // `data [] a = [] | a : [a]`), declared with its fields in `Compiler`
+    // alongside `[]` — so its type comes from the CONSTRUCTOR path, like
+    // `Just`'s or `Left`'s. Listing it here made lowering treat a constructor as
+    // one of the legacy list primitives, which is a category error: the two
+    // answer different questions ("which fields does this constructor take?"
+    // versus "how does this operation's shape depend on its operands?").
     matches!(
         name,
-        "cons"
-            | "head"
+        "head"
             | "tail"
             | "map"
             | "foldl"
@@ -6560,7 +6566,7 @@ impl<'a> Lowerer<'a> {
     fn is_builtin_op_from(&self, name: &str, from: crate::types::ty::ModuleId) -> bool {
         let s = |lit: &str| lit.to_string();
         let collection = [
-            "cons",
+            ":",
             "head",
             "tail",
             "map",
@@ -6872,7 +6878,7 @@ impl<'a> Lowerer<'a> {
             // parameter at this position), otherwise the HEAD decides — which is
             // exactly what the `ListLit` node this replaced did when it read the
             // element type off the elements themselves.
-            "cons" => {
+            ":" => {
                 let from_tail = args
                     .get(1)
                     .and_then(|t| self.env.list_type_args(t))
@@ -13689,7 +13695,7 @@ impl<'a> Lowerer<'a> {
                     // an empty one. `map` preserves the source length; `tail` of
                     // an empty list stays empty (a non-empty source may still
                     // produce an empty tail, so that case is unknown).
-                    "cons" => Some(true),
+                    ":" => Some(true),
                     "map" => args
                         .get(1)
                         .and_then(|xs| self.static_list_nonempty(xs, visited)),
@@ -15147,7 +15153,7 @@ impl<'a> Lowerer<'a> {
         // that record's fields, in declaration order.
         //
         // A list value is `cons`/`[]` — there is no literal node — so the
-        // elements are the left spine of `cons` applications: `cons r1 (cons r2
+        // elements are the left spine of `(:)` applications: `(:) r1 ((:) r2
         // [])`, exactly what the parser emits for `[r1, r2]`. The spine must
         // bottom out at `[]`: a COMPUTED list (a variable, a call) has no
         // build-time elements, and this path exists only to flatten STATIC
@@ -15159,7 +15165,7 @@ impl<'a> Lowerer<'a> {
                     let mut cur = expr;
                     loop {
                         match cur {
-                            // `cons el tail`
+                            // `(:) el tail`
                             Expr::Apply {
                                 callee, arg: tail, ..
                             } => match callee.as_ref() {
@@ -15168,7 +15174,7 @@ impl<'a> Lowerer<'a> {
                                     arg: el,
                                     ..
                                 } if matches!(head.as_ref(),
-                                        Expr::Ref(n, _, _) if n.as_str() == "cons") =>
+                                        Expr::Ref(n, _, _) if n.as_str() == ":") =>
                                 {
                                     self.flatten_record_params(&elem_name, el, name, param_values)?;
                                     cur = tail;

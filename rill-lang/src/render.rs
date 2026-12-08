@@ -579,19 +579,13 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             // application argument (`(((+) a) b)`) — renders INFIX. There is ONE
             // AST for both spellings (Haskell 2010 §3.4; System FC has no
             // operator node), so one renderer covers it.
-            if let (Expr::Ref(name, _, _), [lhs, rhs]) = (head, spine.as_slice()) {
-                if let Some(info) = infix_spelling(name) {
-                    return render_bin(lhs, rhs, buf, outer_bp, info);
-                }
-            }
-            // A `cons` spine renders back as a LIST LITERAL. The parser turns
-            // `[a, b]` into `cons a (cons b [])` (Haskell 2010 §4.1.3: `data []
-            // a = [] | a : [a]`), so this is how that desugaring stays
-            // round-trippable: without it every list in the source would come
-            // back as `cons 1.0 (cons 2.0 ([]))`, which re-parses to the same
-            // AST but is not what anyone wrote.
+            // A LIST LITERAL IS CHECKED FIRST FOR `:`. The generic infix arm
+            // below also knows `:`, and it would print `1.0 : ([])` — the
+            // operator spelling, not the literal the reader wrote. A spine that
+            // bottoms out at `[]` IS a literal (§4.1.3), so it is rendered as
+            // one before the infix rule can claim it.
             if let (Expr::Ref(name, _, _), [elem, tail]) = (head, spine.as_slice()) {
-                if name.as_str() == "cons" {
+                if name.as_str() == ":" {
                     if let Some(elems) = cons_chain_elements(elem, tail) {
                         write!(buf, "[").ok();
                         for (i, e) in elems.iter().enumerate() {
@@ -603,6 +597,11 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
                         write!(buf, "]").ok();
                         return Ok(());
                     }
+                }
+            }
+            if let (Expr::Ref(name, _, _), [lhs, rhs]) = (head, spine.as_slice()) {
+                if let Some(info) = infix_spelling(name) {
+                    return render_bin(lhs, rhs, buf, outer_bp, info);
                 }
             }
             // A NAMED callee renders bare; any other expression is
@@ -805,7 +804,7 @@ fn cons_chain_elements<'a>(first: &'a Expr, tail: &'a Expr) -> Option<Vec<&'a Ex
                     callee: head,
                     arg: elem,
                     ..
-                } if matches!(head.as_ref(), Expr::Ref(n, _, _) if n.as_str() == "cons") => {
+                } if matches!(head.as_ref(), Expr::Ref(n, _, _) if n.as_str() == ":") => {
                     out.push(elem);
                     cur = arg;
                 }
@@ -839,7 +838,10 @@ fn infix_spelling(name: &str) -> Option<(u8, u8, u8, &'static str)> {
         // functions, so they render exactly like every other operator.
         "||" => (1, 2, 1, "||"),
         "&&" => (3, 4, 3, "&&"),
-        // `infixr 5` / `infixr 6`.
+        // `infixr 5` / `infixr 6`. §3.7 gives `:` `infixr 5` as built-in syntax
+        // ("cannot legally be given a fixity declaration; but its fixity is
+        // given by: infixr 5 :"), so it renders with the same level as `++`.
+        ":" => (7, 8, 7, ":"),
         "++" => (7, 8, 7, "++"),
         "<>" => (9, 10, 9, "<>"),
         // `infixl 6` / `infixl 7`.

@@ -24,7 +24,7 @@ fn compiles(src: &str) -> bool {
 fn a_recursive_two_arg_definition_compiles() {
     assert!(
         compiles(
-            "rep g x = cons x (rep g x);\n\
+            "rep g x = x : (rep g x);\n\
              probe = case (head (rep 0.0 42.0)) of { Nothing -> 0.0; Just x -> x };"
         ),
         "a recursive 2-arg definition must compile, not β-reduce forever"
@@ -35,7 +35,7 @@ fn a_recursive_two_arg_definition_compiles() {
 #[test]
 fn a_recursive_two_arg_definition_with_explicit_lambdas_compiles() {
     assert!(compiles(
-        "rep = \\g -> \\x -> cons x (rep g x);\n\
+        "rep = \\g -> \\x -> x : (rep g x);\n\
          probe = case (head (rep 0.0 42.0)) of { Nothing -> 0.0; Just x -> x };"
     ));
 }
