@@ -10286,6 +10286,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         plan: &crate::dicts::DictPlan,
         method: &str,
+        reserved: u32,
     ) -> Result<u32, String> {
         // A SLOT IS COMPILED ONCE PER INSTANCE.
         //
@@ -10492,7 +10493,8 @@ impl<'a> Lowerer<'a> {
             }
             map
         });
-        let frag = self.lower_fragment(
+        let frag = self.lower_fragment_into(
+            Some(reserved),
             &params,
             &body,
             &free,
@@ -10504,7 +10506,14 @@ impl<'a> Lowerer<'a> {
         self.inlining_def = saved_inlining;
         self.current_slot = saved_slot;
         self.pending_param_tys = saved_pending;
+        // The id the body ACTUALLY landed on. `lower_fragment_into` always
+        // stores into `reserved`, but returning it rather than assuming keeps
+        // the caller's view and the table's in agreement.
         let (fragment, _ret) = frag.map_err(|e| format!("method `{method}`: {e}"))?;
+        debug_assert_eq!(
+            fragment as u32, reserved,
+            "slot body must land on its reservation"
+        );
         Ok(fragment as u32)
     }
 
@@ -10709,7 +10718,7 @@ impl<'a> Lowerer<'a> {
                 let reserved = reserved_all[idx];
                 let built = match {
                     self.in_dict_slot = true;
-                    let r = self.compile_dict_method(entry, method);
+                    let r = self.compile_dict_method(entry, method, reserved);
                     self.in_dict_slot = false;
                     r
                 } {
@@ -10730,9 +10739,13 @@ impl<'a> Lowerer<'a> {
                 };
                 // The reserved id BECOMES the compiled body, so every recursive
                 // reference emitted while compiling it names this binding.
+                // The body was written INTO the reservation, so the slot keeps
+                // that index; a different id would mean the body went somewhere
+                // no reference names, which the old adopt-a-fresh-id path made
+                // possible.
                 let slot_fragment = {
                     self.adopt_reserved_fragment(reserved, fragment);
-                    reserved
+                    fragment
                 };
                 // The slot already EXISTS (reserved above); this fills it in.
                 methods[idx] = crate::arena::DictSlot::Fragment {
@@ -12449,6 +12462,53 @@ impl<'a> Lowerer<'a> {
         id
     }
 
+    /// Intern `frag` and store it AT `reserved`, keeping that id as the
+    /// fragment's identity.
+    ///
+    /// The difference from [`Self::intern_fragment`] is only the index: a caller
+    /// that has already EMITTED references to `reserved` (a dictionary slot
+    /// reserves every id before any body compiles, so a sibling body can name
+    /// it) must have the body land on that very id. Returning an interned id
+    /// elsewhere would make every such reference point at the placeholder while
+    /// the real body sat under an index nothing names — the duplicate shape
+    /// measured on `probe = 1.0 + 2.0`.
+    ///
+    /// Interning still holds: if an EQUAL fragment already exists, the
+    /// reservation's placeholder is retired and the caller gets that id instead
+    /// — nothing is stored twice.
+    fn intern_fragment_into(&mut self, reserved: u32, frag: FragmentIr) -> u32 {
+        // THE RESERVATION MUST HOLD A REAL BODY, because references to it were
+        // already emitted (a sibling slot, or the slot itself).
+        //
+        // So this NEVER returns a different id: if an equal body already sits
+        // elsewhere, its `Arc` is SHARED here too. Ids stay distinct — a slot's
+        // identity is its index, and two slots may legitimately hold one body —
+        // while the body is stored once.
+        //
+        // MEASURED: returning the other id instead left the reservation as its
+        // `ValueArrayHoleFault` placeholder, so `Num@T`'s `+`, `-`, `*` and
+        // `negate` slots pointed at an empty body and every program using them
+        // died with "value-track resource exhausted".
+        let key = fragment_fingerprint(&frag);
+        if let Some(candidates) = self.fragment_intern.get(&key) {
+            for &id in candidates {
+                if id == reserved {
+                    continue;
+                }
+                if self.fragments[id as usize].as_ref() == &frag {
+                    // Share the existing `Arc`; the reservation keeps its index.
+                    self.fragments[reserved as usize] = self.fragments[id as usize].clone();
+                    return reserved;
+                }
+            }
+        }
+        self.fragments[reserved as usize] = std::sync::Arc::new(frag);
+        let ids = self.fragment_intern.entry(key).or_default();
+        ids.retain(|id| *id != reserved);
+        ids.push(reserved);
+        reserved
+    }
+
     /// Reserve a fragment id whose body is not known yet, returning it.
     ///
     /// The table is indexed by id, so a reservation must occupy its position
@@ -12479,21 +12539,70 @@ impl<'a> Lowerer<'a> {
 
     /// Give a reserved fragment id its real body: `reserved` keeps its INDEX
     /// (every reference already emitted names it) and takes `body`'s content.
+    ///
+    /// When `body` was a NEWLY interned fragment, adopting leaves it behind as
+    /// an orphan: nothing references it (the slot names `reserved`) and nothing
+    /// can be handed it again if the index is retired from the intern table. So
+    /// the adoption RETIRES it, and the table no longer offers an id whose body
+    /// a later, equal dictionary would then duplicate a second time.
+    ///
+    /// MEASURED on `probe = 1.0 + 2.0` before this: `Num@Double`'s seven slots
+    /// each compiled to a fresh `interned=8..16` and then adopted it into the
+    /// reservation `0..6`, so the IR held SEVENTEEN fragments of which five
+    /// pairs were `PartialEq`-identical (`0 == 8`, `1 == 10`, `3 == 13`,
+    /// `4 == 14`, `6 == 16`) and thirteen were referenced by nothing at all.
     fn adopt_reserved_fragment(&mut self, reserved: u32, body: u32) {
         if reserved == body {
             return;
         }
         let real = self.fragments[body as usize].clone();
         self.fragments[reserved as usize] = real;
-        // The intern table must agree: the adopted id now holds a body that is
-        // reachable through BOTH indices, so the duplicate is recorded under
-        // the same fingerprint and the reservation is not handed out again.
+        // The adopted id now holds this body, so the intern table must offer
+        // `reserved` for it — and must stop offering `body`, which is about to
+        // become unreachable.
         let key = fragment_fingerprint(&self.fragments[reserved as usize]);
-        self.fragment_intern.entry(key).or_default().push(reserved);
+        let ids = self.fragment_intern.entry(key).or_default();
+        ids.retain(|id| *id != body);
+        ids.push(reserved);
+        // An orphan left in place would be a body no reference names. Retire it
+        // so `Ir::fragments` counts fragments that can actually be dispatched.
+        self.fragments[body as usize] = std::sync::Arc::new(FragmentIr::blocks(
+            Vec::new(),
+            crate::types::ty::ValueTy::Bottom,
+            0,
+            0,
+        ));
+        self.fragment_intern.retain(|_, ids| !ids.is_empty());
     }
 
     fn lower_fragment(
         &mut self,
+        params: &[Param],
+        body: &Expr,
+        free: &[String],
+        capture_tys: &[ValueTy],
+        param_tys: &[ValueTy],
+        expected_body: Option<&ValueTy>,
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        self.lower_fragment_into(
+            None,
+            params,
+            body,
+            free,
+            capture_tys,
+            param_tys,
+            expected_body,
+            span,
+        )
+    }
+
+    /// [`Self::lower_fragment`] with the fragment id the caller has ALREADY
+    /// emitted references to (a dictionary slot's reservation).
+    #[allow(clippy::too_many_arguments)]
+    fn lower_fragment_into(
+        &mut self,
+        into: Option<u32>,
         params: &[Param],
         body: &Expr,
         free: &[String],
@@ -12574,7 +12683,18 @@ impl<'a> Lowerer<'a> {
             if !tail_tys.is_empty() {
                 self.pending_param_tys = Some(tail_tys);
             }
-            let out = self.lower_fragment(
+            // THE RESERVATION TRAVELS THROUGH THE NEST.
+            //
+            // A caller that reserved an id (a dictionary slot) emitted
+            // references to it BEFORE the body compiled, so the normalized
+            // head must land THERE. Dropping `into` here made the body go to a
+            // fresh id while the slot kept its `ValueArrayHoleFault`
+            // placeholder — MEASURED on `instance Num T`, where `a + b = T`
+            // produced a two-parameter body: `Num@T`'s slots pointed at ids
+            // 0/1/3/4 holding `Bottom` with zero registers, and every program
+            // using them died with "value-track resource exhausted".
+            let out = self.lower_fragment_into(
+                into,
                 &params[..1],
                 &rest,
                 &head_free,
@@ -12732,7 +12852,20 @@ impl<'a> Lowerer<'a> {
             self.next_value_reg,
             free.len(),
         );
-        let id = self.intern_fragment(frag) as usize;
+        // A FRAGMENT BUILT INTO A RESERVATION LANDS ON THAT ID.
+        //
+        // A dictionary slot reserves its id before any body compiles, so a
+        // sibling body can name it; compiling into a FRESH id and adopting it
+        // afterwards left the fresh one behind as an unreachable clone.
+        // MEASURED on `probe = 1.0 + 2.0`: `Num@Double`'s seven slots each
+        // produced `interned=8..16` and adopted it into `0..6`, so five pairs
+        // were `PartialEq`-identical duplicates (`0 == 8`, `1 == 10`,
+        // `3 == 13`, `4 == 14`, `6 == 16`) and thirteen of seventeen fragments
+        // were referenced by nothing.
+        let id = match into {
+            Some(reserved) => self.intern_fragment_into(reserved, frag) as usize,
+            None => self.intern_fragment(frag) as usize,
+        };
 
         self.value_blocks = saved_blocks;
         self.cur_value_block = saved_cur;

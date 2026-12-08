@@ -40,20 +40,40 @@ fn a_recursive_two_arg_definition_with_explicit_lambdas_compiles() {
     ));
 }
 
+/// The fragment TYPES a program compiles to, sorted, for set comparison.
+fn fragment_types(decls: &str, expr: &str) -> Vec<String> {
+    let ir = crate::compile_eval::<f32, 256>(decls, expr, Mode::Complete)
+        .unwrap_or_else(|e| panic!("must compile: {decls}probe = {expr}\n{e}"));
+    let mut tys: Vec<String> = ir.fragments.iter().map(|f| format!("{:?}", f.ty)).collect();
+    tys.sort();
+    tys
+}
+
 /// A NON-recursive two-argument definition must still β-reduce (the guard must
 /// not turn into "never inline").
+///
+/// The bar is NOT "zero fragments": a program's fragment table holds the
+/// BASELINE bodies every program carries, so `probe = 1.0 + 2.0` alone already
+/// compiles to 17 of them (measured). Counting to zero therefore failed for a
+/// reason that had nothing to do with `add2`, and read as "β-reduction broke"
+/// when it had not.
+///
+/// The property that DOES isolate the reduction is that the definition leaves no
+/// trace: `add2 1.0 2.0` must compile to exactly the same fragment table as the
+/// same expression with `add2` never written, which is `1.0 + 2.0`. That is what
+/// GHC's desugarer answers too — measured on 9.10.3, `-ddump-ds` gives
+/// `main = print $fShowDouble (+ $fNumDouble (D# 1.0##) (D# 2.0##))`, with no
+/// residual binding for `add2`.
 #[test]
 fn a_non_recursive_two_arg_definition_still_reduces() {
-    let (decls, expr) = "add2 g x = g + x;\nprobe = add2 1.0 2.0;"
-        .rsplit_once("probe = ")
-        .expect("bind probe");
-    let expr = expr.trim().trim_end_matches(';').trim();
-    let ir = crate::compile_eval::<f32, 256>(decls, expr, Mode::Complete)
-        .expect("non-recursive must compile");
-    // β-reduction inlines `add2`, so no closure fragment survives for it.
+    let with_def = fragment_types("add2 g x = g + x;\n", "add2 1.0 2.0");
+    // The SAME expression with the definition inlined by hand: if β-reduction
+    // happened the two programs are indistinguishable, and if `add2` became a
+    // closure the definitions' fragment would show up as an extra entry.
+    let reduced = fragment_types("", "1.0 + 2.0");
     assert_eq!(
-        ir.fragments.len(),
-        0,
-        "a non-recursive call must still be inlined by β-reduction"
+        with_def, reduced,
+        "a non-recursive call must leave no trace: `add2 1.0 2.0` has to compile \
+         to the same fragments as `1.0 + 2.0`"
     );
 }
