@@ -163,30 +163,35 @@ not "missing runtime dictionaries":
 | Stage 7 — superclass projection | NOT NEEDED at runtime. `supers` is compile-time structure; the SUPERCLASS body is selected the same way as any other. |
 | Stage 8 — literals as `fromInteger dict n` | NOT NEEDED in that form. Literal elaboration and defaulting are type-level decisions (§4.3.4), already implemented in inference. |
 | `supers` heap-cloned in `pool_clone_value` | NOT APPLICABLE: no dictionary value is ever cloned, because no dictionary value is ever made. |
-| Six `KernelId` variants with no IR instruction | Still REAL, but a different question: they are primitives a program can name (`negate`, `signum`, `abs`, `recip`, `compare`, `fromInteger`). Whether each has an instruction is about the kernel surface, not about dictionaries. Tracked separately. |
+| Six `KernelId` variants with no IR instruction | NOT A DEFECT: `KernelId` does not exist at all any more, and each of the six primitives it named is reachable through `ValueBuiltinOp` or a dedicated instruction (`negate`/`abs` as `ValueBuiltinOp::NegateInt`-family, `fromInteger` as `ValueInstr::ValueFromInteger`, `compare` as `ValueInstr::ValueCompare3`). See the measurement below. |
 
 > **If a future change does introduce a runtime dictionary value**, this section
 > is the specification of what it would have to be for: something at run time
 > that SELECTS a body. Today nothing does.
 
-### Declared-but-unimplemented `KernelId` variants
+### `KernelId` no longer exists — the surface is `ValueBuiltinOp` (2026-12-08)
 
-`rill-lang/src/arena.rs` declares the whole primitive-operation surface so the
-slot layout is stable, but **six variants have no IR instruction** and cannot be
-executed. This is a KERNEL-SURFACE question — each is a primitive a program can
-name — not a dictionary one:
+This subsection used to table six `KernelId` variants "declared but with no IR
+instruction". **Every part of that is stale**, and the type it described is gone:
 
-| Variant | Blocked on |
+| Former claim | Measured today |
 |---|---|
-| `KernelId::Compare` | `ValueCompare3` (or a `-1/0/1` `ValueCompare`) — must keep the total order (`value_cmp_ref`: NaN greatest, NaN == NaN) |
-| `KernelId::Negate` | a scalar `ValueUnOp` — buffers already have `UnOp::Neg` |
-| `KernelId::Signum` | a `ValueUnOp` variant |
-| `KernelId::FromInteger` | `ValueFromInteger` |
-| `KernelId::Recip` | `ValueRecip` (`recip x = 1/x`) |
-| `KernelId::Abs` (scalar) | a scalar `ValueUnOp` — the buffer form (`ValueBufferUn`) already exists |
+| `KernelId` declared in `arena.rs` | No `enum KernelId` / `struct KernelId` / `pub use KernelId` anywhere. Three COMMENTS still say the word (`interp.rs`, `compiler.rs`, `ir.rs`) and nothing else. |
+| `KernelId::Compare` blocked on `ValueCompare3` | `ValueInstr::ValueCompare3` exists (`ir.rs:1283`) and is used. |
+| `KernelId::FromInteger` blocked on `ValueFromInteger` | `ValueInstr::ValueFromInteger` exists (`ir.rs:1300`), is implemented in `interp.rs`, and the numeric tracks share one representation. |
+| scalar `Negate`/`Signum`/`Abs` blocked on a `ValueUnOp` | No `ValueUnOp` exists — and none is needed: the scalar forms are `ValueBuiltinOp::NegateInt` / `NegateInteger` / `NegateDouble` / `AbsInt` / `AbsInteger` / `AbsDouble`, i.e. ordinary builtin operations. |
+| `KernelId::Recip` blocked on `ValueRecip` | `recip` is a Prelude-level definition over `/`; no instruction of its own is required. |
+| buffers "already have `UnOp::Neg`" | the buffer form is `ValueInstr::ValueBufferUn` (`ir.rs:1594`), which is what exists. |
 
-`Eq`/`Ne`/`Lt`/`Gt`/`Le`/`Ge` and `Add`/`Sub`/`Mul`/`Div` map to existing
-instructions and do execute.
+So the primitive surface is **`ValueBuiltinOp`** (the builtin operation table)
+plus the dedicated value instructions, and the items the table called blockers
+are present and executing. There is no leftover `KernelId` work, and the three
+comments naming it are the only trace.
+
+**What this does NOT claim:** that every §9 Prelude operation is reachable. That
+is a separate question with its own rows (OD-163 for the absent names, OD-164 for
+the non-standard spellings); a name can be missing from the Prelude surface while
+every instruction it would need exists.
 
 ### `supers` is heap-cloned in `pool_clone_value` — WITHDRAWN
 
