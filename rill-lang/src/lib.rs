@@ -29,6 +29,7 @@ pub mod desugar;
 pub mod error;
 /// FFI factory registry: foreign-declared builtins' Rust implementations.
 pub mod ffi;
+pub mod fixity;
 pub mod ir;
 pub mod layout;
 pub mod lexer;

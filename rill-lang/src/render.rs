@@ -772,7 +772,7 @@ fn render_bin(
     rhs: &Expr,
     buf: &mut String,
     outer_bp: u8,
-    (prec, l_bp, r_bp, sym): (u8, u8, u8, &'static str),
+    (prec, l_bp, r_bp, sym): (u8, u8, u8, &str),
 ) -> Result<(), CompileError> {
     if outer_bp > prec {
         write!(buf, "(").ok();
@@ -817,41 +817,49 @@ fn cons_chain_elements<'a>(first: &'a Expr, tail: &'a Expr) -> Option<Vec<&'a Ex
 
 /// The infix spelling and binding powers `(prec, l_bp, r_bp, symbol)` of an
 /// application NAME that denotes an infix operator, or `None` for every other
-/// function. `prec` is the node's own level; a child is parenthesized when the
-/// level it inherits (`l_bp` on the left, `r_bp` on the right) is above its own.
+/// function.
 ///
-/// The numbers are the parser's (§4.4.2, scaled): a left-associative operator
-/// yields the same type on its left (`r_bp = prec + 1` parenthesizes it on the
-/// right), a right-associative one the mirror image, and the non-associative
-/// comparisons parenthesize a comparison on EITHER side (`l_bp = r_bp = prec + 1`)
-/// so `(a == b) == c` — legal only parenthesized — round-trips as written.
-fn infix_spelling(name: &str) -> Option<(u8, u8, u8, &'static str)> {
-    Some(match name {
-        // `infix 4`, non-associative.
-        "==" => (5, 6, 6, "=="),
-        "/=" => (5, 6, 6, "/="),
-        "<" => (5, 6, 6, "<"),
-        ">" => (5, 6, 6, ">"),
-        "<=" => (5, 6, 6, "<="),
-        ">=" => (5, 6, 6, ">="),
-        // `infixr 2` / `infixr 3`: `&&` and `||` are ordinary Prelude
-        // functions, so they render exactly like every other operator.
-        "||" => (1, 2, 1, "||"),
-        "&&" => (3, 4, 3, "&&"),
-        // `infixr 5` / `infixr 6`. §3.7 gives `:` `infixr 5` as built-in syntax
-        // ("cannot legally be given a fixity declaration; but its fixity is
-        // given by: infixr 5 :"), so it renders with the same level as `++`.
-        ":" => (7, 8, 7, ":"),
-        "++" => (7, 8, 7, "++"),
-        "<>" => (9, 10, 9, "<>"),
-        // `infixl 6` / `infixl 7`.
-        "+" => (11, 11, 12, "+"),
-        "-" => (11, 11, 12, "-"),
-        "*" => (13, 13, 14, "*"),
-        "/" => (13, 13, 14, "/"),
-        "%" => (13, 13, 14, "%"),
-        _ => return None,
-    })
+/// THE FIXITY COMES FROM THE ONE TABLE (`crate::fixity`), the same one the
+/// parser reads. A second hand-written table here could drift from the parser's
+/// and then a program would render into text that re-parses to a DIFFERENT
+/// tree — exactly the class of bug a round-trip test exists to catch.
+///
+/// `None` means "not an operator": `crate::fixity::fixity_of` answers for every
+/// spelling (its default is `infixl 9`), so this function decides by asking
+/// whether the name really is a symbol run.
+/// The node's own binding power on the scale [`crate::fixity::Fixity::binding_powers`]
+/// uses: the LOWER of the pair, i.e. the value a parent compares against.
+///
+/// This is §4.4.2's precedence scaled by two (`2p+1`), NOT the raw digit: the
+/// raw digit (0–9) is below `outer_bp = 20` for every level, so an application
+/// argument and a binary operand would both look "looser than me" and neither
+/// would ever be parenthesized.
+const fn l_bp_of(f: crate::fixity::Fixity) -> u8 {
+    // The pair's lower bound MINUS ONE. The scaling is `2p+1` (non-assoc,
+    // right) or `2p+2` (left), and a node's own level must sit BELOW both so
+    // that `outer_bp > prec` fires for an application argument (`outer_bp` 20)
+    // and for a tighter operator. Using the pair's lower bound made `prec` 20
+    // for a level-9 `infixl` operator, so `20 > 20` was false and
+    // `write (Just (x %% y))` lost its parentheses.
+    f.binding_powers().0.saturating_sub(1)
+}
+
+fn infix_spelling<'a>(name: &'a str) -> Option<(u8, u8, u8, &'a str)> {
+    if name.is_empty() || !name.bytes().all(crate::lexer::is_symbol_byte_pub) {
+        return None;
+    }
+    // A name made only of symbols is an operator. `.` is special-cased by the
+    // caller (projection vs composition), and `:` is the list constructor.
+    let f = crate::fixity::fixity_of(name);
+    let (l, r) = f.binding_powers();
+    // The node's OWN level, on the same scale as the Pratt pair: it is the
+    // pair's LOWER bound for every associativity, so an application argument
+    // (rendered at `outer_bp = 20`) sees `20 > prec` and is parenthesized —
+    // which is what keeps `(1.0 %% 2.0)` inside a call. MEASURED: using the
+    // upper bound made `write (Just (show (1.0 %% 2.0)))` render as
+    // `write Just show 1.0 %% 2.0`, which does not re-parse.
+    let prec = l_bp_of(f);
+    Some((prec, l, r, name))
 }
 
 /// Whether the expression on the LEFT of `::` needs parentheses to stay a

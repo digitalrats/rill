@@ -5,107 +5,6 @@ use crate::error::{CompileError, Span};
 use crate::lexer::{Tok, Token};
 use crate::mode::Mode;
 
-/// An infix operator: cons (`:`), tuple (`,`), or an arithmetic/logic/comparison
-/// operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InfixOp {
-    Cons,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Percent,
-    Hash,
-    CmpEq,
-    CmpNe,
-    CmpLt,
-    CmpGt,
-    CmpLe,
-    CmpGe,
-    Bind,
-    Then,
-    StarGt,
-    LtStar,
-    Ap,
-    LtPlusGt,
-    LogicAnd,
-    LogicOr,
-    Index,
-    AppendList,
-    AppendSemigroup,
-    Backtick,
-}
-
-impl InfixOp {
-    /// The NAME this operator denotes as an ordinary application — the class
-    /// method for every operator that is one (System FC: `a + b` ≡ `(+) a b`),
-    /// or the Prelude function behind `:`, `++`, `!`, `&&`, `||` and `,`.
-    ///
-    /// `None` only for a backtick application (already desugared before the
-    /// right operand is parsed). `&&`/`||` are ordinary Prelude FUNCTIONS
-    /// (their short-circuit falls out of the Report's constructor-pattern
-    /// equations and rill's existing laziness), so they desugar like every
-    /// other operator — there is no operator node in the core.
-    fn method_name(self) -> Option<&'static str> {
-        Some(match self {
-            InfixOp::Add => "+",
-            InfixOp::Sub => "-",
-            InfixOp::Mul => "*",
-            InfixOp::Div => "/",
-            InfixOp::Percent => "%",
-            InfixOp::Hash => "#",
-            InfixOp::CmpEq => "==",
-            InfixOp::CmpNe => "/=",
-            InfixOp::CmpLt => "<",
-            InfixOp::CmpGt => ">",
-            InfixOp::CmpLe => "<=",
-            InfixOp::CmpGe => ">=",
-            // THE REPORT'S NAME for this operator is `:` (§3.7: «The list
-            // constructor is :»; §9.1 marks it built-in syntax). Desugaring to
-            // the name `cons` made `a : b` a call to a NON-STANDARD function
-            // that happened to exist; `a : b` IS `(:) a b`, so the name that
-            // travels is the operator's own.
-            InfixOp::Cons => ":",
-            InfixOp::Index => "!",
-            InfixOp::AppendList => "++",
-            InfixOp::AppendSemigroup => "<>",
-            // The INFIX spelling is the method's own name applied to two
-            // arguments — exactly how `+` is `(+)`. Measured on GHC 9.10.3, the
-            // `Monad` method IS `(>>=)`; `bind` is not in the standard.
-            InfixOp::Bind => ">>=",
-            // `>>` is a FUNCTION, not a class method: Haskell 2010 §6.3.6
-            // declares only `(>>=)` and `return` in `Monad`, and gives `>>` the
-            // default `m >> k = m >>= \_ -> k`. Declaring it in the Prelude
-            // lets an instance override it, which a hard-coded desugaring to
-            // `>>=` would prevent.
-            InfixOp::Then => ">>",
-            InfixOp::StarGt => "*>",
-            InfixOp::LtStar => "<*",
-            InfixOp::Ap => "<*>",
-            InfixOp::LtPlusGt => "<+>",
-            InfixOp::LogicAnd => "&&",
-            InfixOp::LogicOr => "||",
-            InfixOp::Backtick => return None,
-        })
-    }
-
-    /// Whether this is a comparison operator (`infix 4`, non-associative in
-    /// Haskell 2010 §4.4.2). The Pratt loop uses this only for the
-    /// non-associativity check; the operator itself desugars like every other
-    /// class method.
-    fn is_cmp(self) -> bool {
-        matches!(
-            self,
-            InfixOp::CmpEq
-                | InfixOp::CmpNe
-                | InfixOp::CmpLt
-                | InfixOp::CmpGt
-                | InfixOp::CmpLe
-                | InfixOp::CmpGe
-        )
-    }
-}
-
 /// The sentinel spelling `peek_infix` reports for a BACKTICK infix application.
 ///
 /// A backtick has no operator spelling of its own — the name sits BETWEEN the
@@ -130,249 +29,6 @@ struct Parser<'a> {
     brace_atom_licensed: bool,
 }
 
-/// Binding powers. Higher = binds tighter. Returns (op, left_bp, right_bp).
-///
-/// The RELATIVE order and each operator's associativity follow Haskell 2010
-/// §4.4.2 exactly; the numbers themselves are internal (they are a scaled
-/// transcription of the report's 1–9 precedence levels). Left-associative
-/// operators use `r_bp == l_bp + 1`; right-associative ones use
-/// `r_bp == l_bp` (the Pratt loop's `l_bp < min_bp` test then lets an equal
-/// level continue, which is what makes the operator recurse to the right).
-///
-/// §4.4.2 mapping:
-///
-/// | report | operators | here |
-/// |---|---|---|
-/// | `infixr 2` | `\|\|` | `(1, 1)` |
-/// | `infixr 3` | `&&` | `(3, 3)` |
-/// | `infix 4` | `== != < > <= >=` | `(5, 6)`, non-associative (see the loop) |
-/// | `infixr 5` | `:`, `++` | `(7, 7)` both — SAME level |
-/// | `infixl 6` | `+`, `-` | `(11, 12)` |
-/// | `infixl 7` | `*`, `/`, `%` | `(13, 14)` |
-/// | `infixl 9` | `!` (the `!!` analog), backtick operators | `(15, 16)` both |
-///
-/// `,` is not an infix operator in Haskell 2010 (it is tuple syntax); its
-/// `(9, 10)` level is retained and keeps it looser than all arithmetic, as
-/// before.
-fn infix_binding_power(t: &Tok) -> Option<(InfixOp, u8, u8)> {
-    Some(match t {
-        // `>>=` and `>>` — `infixl 1` (Haskell 2010 §4.4.2): the loosest
-        // operators in the language, left-associative. `do` desugars to `>>=`
-        // chains, so the sugar and the written operator MUST be the same
-        // application.
-        Tok::Bind => (InfixOp::Bind, 0, 1),
-        // `*>`, `<*` — `infixl 4` (GHC 9.10.3), the same level as `*`.
-        Tok::StarGt => (InfixOp::StarGt, 10, 11),
-        Tok::LtStar => (InfixOp::LtStar, 10, 11),
-        Tok::LtStarGt => (InfixOp::Ap, 10, 11),
-        Tok::LtPlusGt => (InfixOp::LtPlusGt, 11, 12),
-        Tok::Then => (InfixOp::Then, 0, 1),
-        // `||` — `infixr 2`.
-        Tok::OrOr => (InfixOp::LogicOr, 1, 1),
-        // `&&` — `infixr 3`.
-        Tok::AndAnd => (InfixOp::LogicAnd, 3, 3),
-        // `:` and `++` — both `infixr 5`, the SAME level (`a : b ++ c` is
-        // `a : (b ++ c)`, `a ++ b : c` is `a ++ (b : c)`).
-        Tok::Colon => (InfixOp::Cons, 7, 7),
-        Tok::PlusPlus => (InfixOp::AppendList, 7, 7),
-        // `<>` — `infixr 6` in Haskell 2010 (Semigroup): looser than `:`/`++`,
-        // tighter than comparison.
-        Tok::Diamond => (InfixOp::AppendSemigroup, 9, 9),
-        // Comparisons — `infix 4` and NON-associative: `a == b == c` is a parse
-        // error. The binding powers only position the operators; the
-        // non-associativity check lives in the Pratt loop (a same-level
-        // comparison after the right operand is rejected).
-        Tok::EqEq => (InfixOp::CmpEq, 5, 6),
-        Tok::NotEq => (InfixOp::CmpNe, 5, 6),
-        Tok::Lt => (InfixOp::CmpLt, 5, 6),
-        Tok::Gt => (InfixOp::CmpGt, 5, 6),
-        Tok::Le => (InfixOp::CmpLe, 5, 6),
-        Tok::Ge => (InfixOp::CmpGe, 5, 6),
-        // `,` is deliberately ABSENT: it is NOT an operator in Haskell 2010.
-        // GHC 9.10.3 answers `parse error on input ','` for `x = 1, 2`
-        // (measured), so a comma may appear only inside tuple syntax, where the
-        // enclosing parenthesis is visible. Treating it as an operator is what
-        // collapsed `((0, 0), (2, 2))` into one `Tuple3`: the operator loop
-        // cannot see the `)` that ended the inner group.
-        // `+ -` — `infixl 6`.
-        Tok::Plus => (InfixOp::Add, 11, 12),
-        Tok::Minus => (InfixOp::Sub, 11, 12),
-        // `* /` — `infixl 7`. (`%` is NOT an operator here: Haskell 2010 has no
-        // `(%)` in the Prelude — `Data.Ratio.%` is a constructor — and the
-        // remainder operations are the ordinary functions `mod` / `rem` /
-        // `div` / `quot`. rill spelled `rem` as `%`, which took a name that
-        // means something else in Haskell, so `%` was removed.)
-        Tok::Star => (InfixOp::Mul, 13, 14),
-        Tok::Slash => (InfixOp::Div, 13, 14),
-        // `%` — `Data.Ratio.%`, `infixl 7` (the same level as `* /`, as the
-        // Report's `Data.Ratio` fixes it, so `2 * 3 % 4` is `2 * (3 % 4)`).
-        // Not the remainder operator: that meaning was removed because it took
-        // a name Haskell gives to a different function.
-        Tok::Percent => (InfixOp::Percent, 13, 14),
-        // `#` has no `fixity` declaration in the Prelude, so it takes the
-        // default `infixl 9` (§4.4.2) — the same level as `!` and a backtick.
-        Tok::Hash => (InfixOp::Hash, 15, 16),
-        // `!` — rill's infix array access, the analog of Haskell's `!!` but
-        // spelled `!` and bound to the `Ix` accessor `(!)`.
-        // `infixl 9`: `a ! i + 1` ≡ `(a ! i) + 1`, `a ! b ! c` ≡ `(a ! b) ! c`.
-        // `!` is the index operator in expression position regardless of
-        // whitespace (`a!1` ≡ `a ! 1`); bang markers (`!x`, `!pat`) exist only
-        // in pattern positions, parsed through separate paths.
-        Tok::Bang => (InfixOp::Index, 15, 16),
-        // `` `f` `` — a function used infix has the DEFAULT fixity `infixl 9`
-        // (§4.4.2), i.e. the same level as `!`: `f x `g` y` ≡ `(f x) `g` y`.
-        Tok::Backtick => (InfixOp::Backtick, 15, 16),
-        _ => return None,
-    })
-}
-
-/// The `InfixOp` a bare operator NAME denotes (`"+"` → [`InfixOp::Add`]).
-///
-/// Used by operator sections, which the parser desugars from a name into the
-/// same AST shape as the infix spelling, so `(+ 1.0)` and `\x -> x + 1.0`
-/// produce identical trees.
-///
-/// THIS TABLE IS TEMPORARY. The operator's identity is its SPELLING (Haskell
-/// 2010 §2.4: an operator is a run of symbol characters, and `(%%)` is a name
-/// like any other), so the destination is to delete `InfixOp` entirely and
-/// carry the spelling through `desugar_infix_op`. Until the Pratt loop is
-/// converted, an operator this table does not know is an ORDINARY symbol with
-/// the default fixity `infixl 9` (§4.4.2), which is what `symbol_op` returns
-/// `None` for.
-fn infix_op_from_name(name: &str) -> Option<InfixOp> {
-    Some(match name {
-        "+" => InfixOp::Add,
-        "-" => InfixOp::Sub,
-        "*" => InfixOp::Mul,
-        "/" => InfixOp::Div,
-        // `%` — `Data.Ratio.%`. Absent from this table once meant `(% 2)` and
-        // `(2 %)` PANICKED (`a bare operator name always maps to an InfixOp`):
-        // `bare_operator_name` knew the token while the name table did not, so
-        // a valid Haskell 2010 section reached an `expect` it could not
-        // satisfy. Both forms are ordinary sections — `(% 2) x` is `x % 2`.
-        "%" => InfixOp::Percent,
-        "==" => InfixOp::CmpEq,
-        // `/=` is the spelling `bare_operator_name` returns for `Tok::NotEq`
-        // (Haskell 2010's spelling), so it MUST be here: `(/= 2)` and `(1 /=)`
-        // are ordinary sections, and their absence from this table reached an
-        // `expect` — the same panic `%` had. `!=` stays as the legacy lexer
-        // alias for the same token.
-        "/=" => InfixOp::CmpNe,
-        "!=" => InfixOp::CmpNe,
-        "<" => InfixOp::CmpLt,
-        ">" => InfixOp::CmpGt,
-        "<=" => InfixOp::CmpLe,
-        ">=" => InfixOp::CmpGe,
-        ">>=" => InfixOp::Bind,
-        ">>" => InfixOp::Then,
-        // The `Applicative`/`Arrow` vocabulary. Every name `bare_operator_name`
-        // can return MUST appear here too: a name the token table knows and this
-        // one does not reaches an `expect` that panics on a legal section (the
-        // same defect `%` and `/=` had).
-        "*>" => InfixOp::StarGt,
-        "<*" => InfixOp::LtStar,
-        "<*>" => InfixOp::Ap,
-        "<+>" => InfixOp::LtPlusGt,
-        "&&" => InfixOp::LogicAnd,
-        "||" => InfixOp::LogicOr,
-        ":" => InfixOp::Cons,
-        "++" => InfixOp::AppendList,
-        "<>" => InfixOp::AppendSemigroup,
-        "!" => InfixOp::Index,
-        _ => return None,
-    })
-}
-
-/// The FIXITY of an operator SPELLING — Haskell 2010 §4.4.2 Table 4.1, plus the
-/// default for anything the Prelude does not declare.
-/// `(left_bp, right_bp)` are the usual Pratt pair: a LEFT-associative operator
-/// at precedence `p` is `(2p+2, 2p+3)`, a RIGHT-associative one `(2p+1, 2p+2)`,
-/// and a NON-associative one is `(2p+1, 2p+1)` so that a second operator at the
-/// same level stops the loop (the non-associativity check then reports it).
-///
-/// §4.4.2: "Any operator lacking a fixity declaration is assumed to be
-/// `infixl 9`". `:` is `infixr 5` BY THE REPORT'S OWN RULE (§3.7: it "cannot
-/// legally be given a fixity declaration; but its fixity is given by:
-/// infixr 5 :"), and `%`/`<>` follow `Data.Ratio`/`Semigroup`.
-/// Whether this SPELLING is one of §4.4.2's `infix 4` non-associative operators.
-///
-/// Kept as a name test rather than a flag because the fixity pair already
-/// encodes it (`l_bp == r_bp`); this only decides whether the error MESSAGE may
-/// name the rule, so an ordinary user operator at level 4 is not mislabelled.
-fn symbol_is_non_assoc(op: &str) -> bool {
-    matches!(
-        op,
-        "==" | "/=" | "<" | "<=" | ">" | ">=" | "!=" | "elem" | "notElem"
-    )
-}
-
-fn symbol_fixity(op: &str) -> (u8, u8) {
-    /// `infixl p` — left associative.
-    ///
-    /// `r_bp > l_bp`, so the recursive right operand STOPS at another operator
-    /// of the same level (`l_bp < min_bp`) and the OUTER loop folds it — a left
-    /// fold, which is what `infixl` means.
-    const fn l(p: u8) -> (u8, u8) {
-        (2 * p + 2, 2 * p + 3)
-    }
-    /// `infixr p` — right associative.
-    ///
-    /// `r_bp <= l_bp`, so the recursive right operand ACCEPTS the next operator
-    /// of the same level and absorbs the rest of the chain — a right fold.
-    /// MEASURED: with `r_bp > l_bp` (the pair this replaced) `xs ++ ys ++ zs`
-    /// folded LEFT, which reverses `infixr 5` and changes list-append order.
-    const fn r(p: u8) -> (u8, u8) {
-        (2 * p + 1, 2 * p + 1)
-    }
-    /// `infix p` — NON-associative (§4.4.2 gives the comparisons `infix 4`).
-    ///
-    /// `r_bp` is STRICTLY greater than `l_bp` so the recursive right operand
-    /// STOPS at another operator of the same level instead of consuming it: with
-    /// `r_bp == l_bp` the inner `parse_expr(r_bp)` accepted the next `==` (its
-    /// `l_bp < min_bp` was false) and `a == b == c` parsed as a left fold —
-    /// MEASURED, the old pair made the non-associativity check unreachable. The
-    /// outer loop then sees the same-level operator and reports the error.
-    const fn n(p: u8) -> (u8, u8) {
-        (2 * p + 1, 2 * p + 2)
-    }
-    match op {
-        // 9  infixl  !!
-        "!!" => l(9),
-        // 9  infixr  .   (§4.4.2 Table 4.1)
-        "." => r(9),
-        // 8  infixr  ^ ^^ **
-        "^" | "^^" | "**" => r(8),
-        // 7  infixl  * / `div` `mod` `rem` `quot`
-        "*" | "/" => l(7),
-        // 6  infixl  + -
-        "+" | "-" => l(6),
-        // 5  infixr  : ++
-        ":" | "++" => r(5),
-        // 4  infix   == /= < <= > >= `elem` `notElem`
-        "==" | "/=" | "<" | "<=" | ">" | ">=" | "!=" => n(4),
-        // 3  infixr  &&
-        "&&" => r(3),
-        // 2  infixr  ||
-        "||" => r(2),
-        // 1  infixl  >> >>=
-        ">>" | ">>=" => l(1),
-        // 0  infixr  $ $! `seq`
-        "$" | "$!" => r(0),
-        // `<>` — `infixr 6` (Semigroup, §11 / Data.Semigroup).
-        "<>" => r(6),
-        // `%` — `Data.Ratio.%`, `infixl 7` (the same level as `* /`).
-        "%" => l(7),
-        // `*>`, `<*`, `<*>` — `infixl 4`; `<+>` — `infixl 4` as well.
-        "*>" | "<*" | "<*>" | "<+>" => l(4),
-        // `!` — rill's infix array accessor, `infixl 9` like `!!`.
-        "!" => l(9),
-        // §4.4.2: "Any operator lacking a fixity declaration is assumed to be
-        // infixl 9". This is the case that makes a USER operator work: `%%`
-        // needs no declaration to parse, and gets level 9 left.
-        _ => l(9),
-    }
-}
-
 /// The infix operator a token denotes, as a NAME plus its fixity.
 ///
 /// THIS IS THE RULE THE PRATT LOOP SHOULD USE (Haskell 2010 §2.4, §4.4.2): an
@@ -387,7 +43,7 @@ fn symbol_fixity(op: &str) -> (u8, u8) {
 fn symbol_op(t: &Tok) -> Option<(&str, u8, u8)> {
     match t {
         Tok::Symbol(s) => {
-            let (l, r) = symbol_fixity(s);
+            let (l, r) = crate::fixity::fixity_of(s).binding_powers();
             Some((s.as_str(), l, r))
         }
         // The structural spellings keep their tokens (`=`, `->`, `::`, `<-`,
@@ -399,25 +55,15 @@ fn symbol_op(t: &Tok) -> Option<(&str, u8, u8)> {
     }
 }
 
-/// Desugar one infix application `lhs op rhs` into the call the operator names:
-/// a class method, or a Prelude function (`&&`/`||`/`++`/`:`/`!`).
+/// Desugar one infix application `lhs op rhs` into the call the operator names.
 ///
-/// Shared by the Pratt loop and by operator sections (Haskell 2010 §3.5), so a
-/// section's body is byte-identical to the parenthesized infix spelling.
-fn desugar_infix_op(op: InfixOp, lhs: Expr, rhs: Expr, owner: crate::types::ty::ModuleId) -> Expr {
+/// THE OPERATOR'S IDENTITY IS ITS SPELLING (Haskell 2010 §2.4, §3.4): `a + b`
+/// is `(+) a b`, and `a %% b` is `(%%) a b`, for every operator alike. There is
+/// no operator node in the core and no per-operator arm — the spelling IS the
+/// function name, which is also why a user operator needs no registration.
+fn desugar_infix_op(op: &str, lhs: Expr, rhs: Expr, owner: crate::types::ty::ModuleId) -> Expr {
     let span = lhs.span().merge(rhs.span());
-    // Every remaining operand-taking operator is a NAME applied to both
-    // operands — `a + b` IS `(+) a b` (System FC: there is no operator node in
-    // the core). `+ - * /` are the `Num`/`Fractional` methods and `== /= < <=
-    // > >=` the `Eq`/`Ord` ones, so the infix form and the first-class `(+)`
-    // form resolve through the same binding — including a user definition that
-    // shadows the class method — and inference's existing method dispatch
-    // records the dictionary selection for both. `:`, `++` and `!` are the
-    // Prelude functions behind them, resolved exactly the same way.
-    let name = op
-        .method_name()
-        .expect("every remaining infix operator is a named application");
-    Expr::apply_chain(name.to_string(), vec![lhs, rhs], owner, span)
+    Expr::apply_chain(op.to_string(), vec![lhs, rhs], owner, span)
 }
 
 /// The parameter name a section lambda binds.
@@ -443,40 +89,19 @@ fn bare_operator_name(tok: &Tok) -> Option<String> {
     if let Tok::Symbol(s) = tok {
         return Some(s.clone());
     }
+    // The STRUCTURAL tokens that survive the closed-set removal. Every operator
+    // spelling now arrives as `Tok::Symbol` and answers itself above, so this
+    // table holds only the reserved/wiring forms the parser still tokenizes:
+    // `:` (§3.7 list constructor), `!` (rill's index/bang), `.` (projection vs
+    // `(.)`), and rill's own `<->`.
     Some(match tok {
-        Tok::PlusPlus => "++".to_string(),
-        Tok::Diamond => "<>".to_string(),
-        Tok::Plus => "+".to_string(),
-        Tok::Minus => "-".to_string(),
-        Tok::Star => "*".to_string(),
-        Tok::Slash => "/".to_string(),
-        Tok::Percent => "%".to_string(),
-        Tok::Hash => "#".to_string(),
-        Tok::EqEq => "==".to_string(),
-        Tok::NotEq => "/=".to_string(),
-        Tok::Lt => "<".to_string(),
-        Tok::Gt => ">".to_string(),
-        Tok::Le => "<=".to_string(),
-        Tok::Ge => ">=".to_string(),
-        Tok::AndAnd => "&&".to_string(),
-        Tok::OrOr => "||".to_string(),
-        // `>>=` is the `Monad` METHOD (GHC 9.10.3: `class Applicative m => Monad
-        // m where { (>>=) :: m a -> (a -> m b) -> m b; … }`); `bind` does not
-        // exist in the standard at all. Both are listed so the parenthesized
-        // form `(>>=)` is a first-class name, like `(+)`.
-        Tok::Bind => ">>=".to_string(),
-        Tok::Then => ">>".to_string(),
-        Tok::StarGt => "*>".to_string(),
-        Tok::LArrowGt => "<->".to_string(),
-        Tok::LtPlusGt => "<+>".to_string(),
-        Tok::LtStar => "<*".to_string(),
-        Tok::LtStarGt => "<*>".to_string(),
         Tok::Colon => ":".to_string(),
         Tok::Bang => "!".to_string(),
         // `.` is `(.)` — functional composition, `infixr 9` (§4.4.2). The same
         // token also spells a field projection, and ADJACENCY separates them
         // (`p.x` vs `f . g`); as a parenthesized NAME it is always `(.)`.
         Tok::Dot => ".".to_string(),
+        Tok::LArrowGt => "<->".to_string(),
         _ => return None,
     })
 }
@@ -493,7 +118,6 @@ fn is_atom_start(tok: &Tok) -> bool {
             | Tok::LParen
             | Tok::LBrace
             | Tok::LBracket
-            | Tok::Minus
             | Tok::Question
     ) || matches!(tok, Tok::Symbol(s) if s == "-")
 }
@@ -505,7 +129,7 @@ fn is_atom_start(tok: &Tok) -> bool {
 /// is positional (a `-` with no left operand is negation), so every place that
 /// asks "is this a minus?" must ask the SPELLING, never a token variant.
 fn is_minus_tok(t: &Tok) -> bool {
-    matches!(t, Tok::Minus) || matches!(t, Tok::Symbol(s) if s == "-")
+    matches!(t, Tok::Symbol(s) if s == "-")
 }
 
 /// Whether the token at `pos + 1` is a number directly attached to the
@@ -713,7 +337,7 @@ impl<'a> Parser<'a> {
             // table as `!` is what keeps the two on one level; a hand-written
             // pair put the backtick one step tighter and `xs `f` ys ! 0`
             // grouped the wrong way (MEASURED).
-            let (l, r) = symbol_fixity("!");
+            let (l, r) = crate::fixity::fixity_of("!").binding_powers();
             return Some((BACKTICK_OP.to_string(), l, r));
         }
         // `.` IS TWO THINGS, decided by ADJACENCY exactly as GHC decides it:
@@ -737,7 +361,7 @@ impl<'a> Parser<'a> {
             let touches_left = left_end == Some(dot.start);
             let touches_right = right_start == Some(dot.end);
             if !(touches_left && touches_right) {
-                let (l, r) = symbol_fixity(".");
+                let (l, r) = crate::fixity::fixity_of(".").binding_powers();
                 return Some((".".to_string(), l, r));
             }
         }
@@ -751,7 +375,7 @@ impl<'a> Parser<'a> {
             Tok::Symbol(s) => s.clone(),
             other => bare_operator_name(other)?,
         };
-        let (l, r) = symbol_fixity(&spelling);
+        let (l, r) = crate::fixity::fixity_of(&spelling).binding_powers();
         Some((spelling, l, r))
     }
 
@@ -3276,7 +2900,7 @@ impl<'a> Parser<'a> {
             // left-fold. The fixity table expresses it as `l_bp == r_bp`, so a
             // second operator at the same level stops the loop; this reports
             // WHY rather than silently terminating.
-            if symbol_is_non_assoc(&op_name) {
+            if crate::fixity::is_non_associative(&op_name) {
                 if let Some((next_name, next_l_bp, _)) = self.peek_infix() {
                     if next_l_bp == l_bp {
                         let p = self.peek();
@@ -3290,8 +2914,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            let span = lhs.span().merge(rhs.span());
-            lhs = Expr::apply_chain(op_name, vec![lhs, rhs], self.module_id, span);
+            lhs = desugar_infix_op(&op_name, lhs, rhs, self.module_id);
         }
         // `e :: T` — an expression type annotation (Haskell 2010 §3.12:
         // `exp → infixexp :: [context =>] type`). The annotated side is an
@@ -3822,51 +3445,12 @@ impl<'a> Parser<'a> {
                     span: self.span_from(start),
                 })
             }
-            Tok::Plus => Ok(Expr::Ref("+".into(), self.module_id, t.span)),
             // AN OPERATOR SYMBOL IN PREFIX POSITION IS ITS OWN NAME (§2.4, §3.4).
             // `(` is where the parenthesized form starts, but a bare `-` (unary
             // negation) and a section's `-` reach here too. `(op)` is handled by
             // the parenthesis arm; this arm is a symbol used as an EXPRESSION,
             // which only `-` and a few wiring operators do.
             Tok::Symbol(name) => Ok(Expr::Ref(name.clone(), self.module_id, t.span)),
-            Tok::Minus => {
-                // A `-` directly attached to a number is a negative literal
-                // (applying unary minus to the literal); a separated `-` is the
-                // unary minus function reference (infix subtraction is handled
-                // by the operator loop).
-                // `t` is the `-` we just bumped; `self.pos` now points at the
-                // next token. A number directly attached (no whitespace) is a
-                // negative literal.
-                let Some(next) = self.toks.get(self.pos) else {
-                    return Ok(Expr::Ref("-".into(), self.module_id, t.span));
-                };
-                if matches!(next.tok, Tok::Int(_) | Tok::FractionalLit(..))
-                    && next.span.start == t.span.end
-                {
-                    self.bump(); // the number
-                    match &next.tok {
-                        Tok::FractionalLit(v, text) => Ok(Expr::Neg(
-                            Box::new(Expr::FractionalLit(
-                                Box::new(v.clone()),
-                                text.clone(),
-                                next.span,
-                            )),
-                            t.span,
-                        )),
-                        Tok::Int(v) => Ok(Expr::Neg(
-                            Box::new(Expr::IntegerLit(v.clone(), next.span)),
-                            t.span,
-                        )),
-                        _ => Ok(Expr::Ref("-".into(), self.module_id, t.span)),
-                    }
-                } else {
-                    Ok(Expr::Ref("-".into(), self.module_id, t.span))
-                }
-            }
-            Tok::Star => Ok(Expr::Ref("*".into(), self.module_id, t.span)),
-            Tok::Slash => Ok(Expr::Ref("/".into(), self.module_id, t.span)),
-            Tok::Percent => Ok(Expr::Ref("%".into(), self.module_id, t.span)),
-            Tok::Hash => Ok(Expr::Ref("#".into(), self.module_id, t.span)),
             Tok::Ident(name) => {
                 // `true` / `false` resolve to the constructors `True` /
                 // `False` they name (the Report's spelling is canonical).

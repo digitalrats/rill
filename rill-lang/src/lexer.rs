@@ -42,27 +42,6 @@ pub enum Tok {
     At,
     /// `,`
     Comma,
-    /// `+`
-    Plus,
-    /// `++` — list append (Prelude, `infixr 5`).
-    PlusPlus,
-    /// `<>` — the "diamond" operator: Semigroup append in Haskell 2010
-    /// (`infixr 6`). Named for its shape, which is how it reads in source; the
-    /// token also spells the `<>` class METHOD reference.
-    Diamond,
-    /// `-`
-    Minus,
-    /// `*`
-    Star,
-    /// `/`
-    Slash,
-    /// `%`
-    Percent,
-    /// `#` — an ordinary SYMBOL character (report §2.2 `ascSymbol`). It is not
-    /// part of any literal: `42#` is `42` followed by this operator, and `(#)`
-    /// is a definable operator name, both measured on GHC 9.10.3 without
-    /// `MagicHash`.
-    Hash,
     /// `(`
     LParen,
     /// `)`
@@ -124,38 +103,10 @@ pub enum Tok {
     LBracket,
     /// `]`
     RBracket,
-    /// `==`
-    EqEq,
-    /// `!=`
-    NotEq,
-    /// `<`
-    Lt,
-    /// `>`
-    Gt,
-    /// `<=`
-    Le,
-    /// `>=`
-    Ge,
-    /// `*>` — `Applicative`, `infixl 4` (GHC 9.10.3: `(*>) :: f a -> f b -> f b`).
-    StarGt,
-    /// `<*>` — the `Applicative` application method (GHC 9.10.3).
-    LtStarGt,
-    /// `<*` — `Applicative`, `infixl 4` (GHC 9.10.3: `(<*) :: f a -> f b -> f a`).
-    LtStar,
-    /// `>>=` — Monad bind, `infixl 1` (Haskell 2010 §4.4.2).
-    Bind,
-    /// `>>` — Monad sequence, `infixl 1` (Haskell 2010 §4.4.2).
-    Then,
-    /// `&&`
-    AndAnd,
-    /// `||`
-    OrOr,
     /// `do` keyword — monadic sequencing block.
     KwDo,
     /// `<->` — a user operator whose spelling begins with `<-`.
     LArrowGt,
-    /// `<+>` — the `Arrow`-vocabulary operator, checked before `<*>`.
-    LtPlusGt,
     /// `<-` — do-block monadic binding.
     LArrow,
     /// `\` — lambda literal `\x -> body`.
@@ -196,6 +147,40 @@ pub struct Token {
     pub tok: Tok,
     /// Where it came from.
     pub span: Span,
+}
+
+/// Whether a byte is a `symbol` character (Haskell 2010 §2.2 `ascSymbol`), i.e.
+/// whether an operator NAME may contain it.
+///
+/// §2.2: `ascSymbol → ! # $ % & * + . / < = > ? @ \ ^ | - ~ :`. `#` is EXCLUDED
+/// by this crate's deliberate deviation (see the tokenizer): rill primitive type
+/// names are spelled `Int#`, so admitting `#` would let a program name one.
+///
+/// Public because the RENDERER asks the same question when it decides whether an
+/// application name is an operator and must print it infix.
+#[must_use]
+pub fn is_symbol_byte_pub(c: u8) -> bool {
+    matches!(
+        c,
+        b'!' | b'$'
+            | b'%'
+            | b'&'
+            | b'*'
+            | b'+'
+            | b'.'
+            | b'/'
+            | b'<'
+            | b'='
+            | b'>'
+            | b'?'
+            | b'@'
+            | b'\\'
+            | b'^'
+            | b'|'
+            | b'-'
+            | b'~'
+            | b':'
+    )
 }
 
 /// Allocation budget for the EXACT payload, in DECIMAL digits.
@@ -926,32 +911,22 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
             });
             continue;
         }
+        // Only the `special` characters (§2.2: `( ) , ; [ ] ` { }`) and the
+        // backtick reach here, because every `symbol` byte is consumed by the
+        // maximal-munch block above. The operator arms this match used to carry
+        // (`+`, `-`, `*`, `/`, `%`, `<`, `>`, `:`, `~`, `@`, `=`, `|`, `.`) are
+        // gone with the closed token set: those characters ARE symbols, so they
+        // never arrive as a single character.
         let single = match c {
-            b'\\' => Tok::Backslash,
             b'`' => Tok::Backtick,
-            b':' => Tok::Colon,
-            b'~' => Tok::Tilde,
-            b'@' => Tok::At,
             b',' => Tok::Comma,
-            b'+' => Tok::Plus,
-            b'-' => Tok::Minus,
-            b'*' => Tok::Star,
-            b'/' => Tok::Slash,
-            b'%' => Tok::Percent,
-            b'!' => Tok::Bang,
-            b'?' => Tok::Question,
             b'(' => Tok::LParen,
             b')' => Tok::RParen,
             b'{' => Tok::LBrace,
             b'}' => Tok::RBrace,
             b'[' => Tok::LBracket,
             b']' => Tok::RBracket,
-            b'<' => Tok::Lt,
-            b'>' => Tok::Gt,
-            b'=' => Tok::Eq,
             b';' => Tok::Semi,
-            b'|' => Tok::Pipe,
-            b'.' => Tok::Dot,
             other => {
                 return Err(CompileError::Lex {
                     msg: format!("unexpected character `{}`", other as char),
