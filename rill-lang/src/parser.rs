@@ -106,6 +106,14 @@ impl InfixOp {
     }
 }
 
+/// The sentinel spelling `peek_infix` reports for a BACKTICK infix application.
+///
+/// A backtick has no operator spelling of its own — the name sits BETWEEN the
+/// backticks (`` x `f` y `` ≡ `f x y`, §3.4) — so the loop reads it after
+/// consuming the opening backtick. The sentinel is a name no source can write
+/// (`$` is not a symbol character in a `varid`).
+const BACKTICK_OP: &'static str = "$backtick";
+
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
@@ -223,6 +231,14 @@ fn infix_binding_power(t: &Tok) -> Option<(InfixOp, u8, u8)> {
 /// Used by operator sections, which the parser desugars from a name into the
 /// same AST shape as the infix spelling, so `(+ 1.0)` and `\x -> x + 1.0`
 /// produce identical trees.
+///
+/// THIS TABLE IS TEMPORARY. The operator's identity is its SPELLING (Haskell
+/// 2010 §2.4: an operator is a run of symbol characters, and `(%%)` is a name
+/// like any other), so the destination is to delete `InfixOp` entirely and
+/// carry the spelling through `desugar_infix_op`. Until the Pratt loop is
+/// converted, an operator this table does not know is an ORDINARY symbol with
+/// the default fixity `infixl 9` (§4.4.2), which is what `symbol_op` returns
+/// `None` for.
 fn infix_op_from_name(name: &str) -> Option<InfixOp> {
     Some(match name {
         "+" => InfixOp::Add,
@@ -267,6 +283,122 @@ fn infix_op_from_name(name: &str) -> Option<InfixOp> {
     })
 }
 
+/// The FIXITY of an operator SPELLING — Haskell 2010 §4.4.2 Table 4.1, plus the
+/// default for anything the Prelude does not declare.
+/// `(left_bp, right_bp)` are the usual Pratt pair: a LEFT-associative operator
+/// at precedence `p` is `(2p+2, 2p+3)`, a RIGHT-associative one `(2p+1, 2p+2)`,
+/// and a NON-associative one is `(2p+1, 2p+1)` so that a second operator at the
+/// same level stops the loop (the non-associativity check then reports it).
+///
+/// §4.4.2: "Any operator lacking a fixity declaration is assumed to be
+/// `infixl 9`". `:` is `infixr 5` BY THE REPORT'S OWN RULE (§3.7: it "cannot
+/// legally be given a fixity declaration; but its fixity is given by:
+/// infixr 5 :"), and `%`/`<>` follow `Data.Ratio`/`Semigroup`.
+/// Whether this SPELLING is one of §4.4.2's `infix 4` non-associative operators.
+///
+/// Kept as a name test rather than a flag because the fixity pair already
+/// encodes it (`l_bp == r_bp`); this only decides whether the error MESSAGE may
+/// name the rule, so an ordinary user operator at level 4 is not mislabelled.
+fn symbol_is_non_assoc(op: &str) -> bool {
+    matches!(
+        op,
+        "==" | "/=" | "<" | "<=" | ">" | ">=" | "!=" | "elem" | "notElem"
+    )
+}
+
+fn symbol_fixity(op: &str) -> (u8, u8) {
+    /// `infixl p` — left associative.
+    ///
+    /// `r_bp > l_bp`, so the recursive right operand STOPS at another operator
+    /// of the same level (`l_bp < min_bp`) and the OUTER loop folds it — a left
+    /// fold, which is what `infixl` means.
+    const fn l(p: u8) -> (u8, u8) {
+        (2 * p + 2, 2 * p + 3)
+    }
+    /// `infixr p` — right associative.
+    ///
+    /// `r_bp <= l_bp`, so the recursive right operand ACCEPTS the next operator
+    /// of the same level and absorbs the rest of the chain — a right fold.
+    /// MEASURED: with `r_bp > l_bp` (the pair this replaced) `xs ++ ys ++ zs`
+    /// folded LEFT, which reverses `infixr 5` and changes list-append order.
+    const fn r(p: u8) -> (u8, u8) {
+        (2 * p + 1, 2 * p + 1)
+    }
+    /// `infix p` — NON-associative (§4.4.2 gives the comparisons `infix 4`).
+    ///
+    /// `r_bp` is STRICTLY greater than `l_bp` so the recursive right operand
+    /// STOPS at another operator of the same level instead of consuming it: with
+    /// `r_bp == l_bp` the inner `parse_expr(r_bp)` accepted the next `==` (its
+    /// `l_bp < min_bp` was false) and `a == b == c` parsed as a left fold —
+    /// MEASURED, the old pair made the non-associativity check unreachable. The
+    /// outer loop then sees the same-level operator and reports the error.
+    const fn n(p: u8) -> (u8, u8) {
+        (2 * p + 1, 2 * p + 2)
+    }
+    match op {
+        // 9  infixl  !!
+        "!!" => l(9),
+        // 9  infixr  .   (§4.4.2 Table 4.1)
+        "." => r(9),
+        // 8  infixr  ^ ^^ **
+        "^" | "^^" | "**" => r(8),
+        // 7  infixl  * / `div` `mod` `rem` `quot`
+        "*" | "/" => l(7),
+        // 6  infixl  + -
+        "+" | "-" => l(6),
+        // 5  infixr  : ++
+        ":" | "++" => r(5),
+        // 4  infix   == /= < <= > >= `elem` `notElem`
+        "==" | "/=" | "<" | "<=" | ">" | ">=" | "!=" => n(4),
+        // 3  infixr  &&
+        "&&" => r(3),
+        // 2  infixr  ||
+        "||" => r(2),
+        // 1  infixl  >> >>=
+        ">>" | ">>=" => l(1),
+        // 0  infixr  $ $! `seq`
+        "$" | "$!" => r(0),
+        // `<>` — `infixr 6` (Semigroup, §11 / Data.Semigroup).
+        "<>" => r(6),
+        // `%` — `Data.Ratio.%`, `infixl 7` (the same level as `* /`).
+        "%" => l(7),
+        // `*>`, `<*`, `<*>` — `infixl 4`; `<+>` — `infixl 4` as well.
+        "*>" | "<*" | "<*>" | "<+>" => l(4),
+        // `!` — rill's infix array accessor, `infixl 9` like `!!`.
+        "!" => l(9),
+        // §4.4.2: "Any operator lacking a fixity declaration is assumed to be
+        // infixl 9". This is the case that makes a USER operator work: `%%`
+        // needs no declaration to parse, and gets level 9 left.
+        _ => l(9),
+    }
+}
+
+/// The infix operator a token denotes, as a NAME plus its fixity.
+///
+/// THIS IS THE RULE THE PRATT LOOP SHOULD USE (Haskell 2010 §2.4, §4.4.2): an
+/// operator is a SPELLING — a maximal run of symbol characters — and its fixity
+/// is a property of that spelling, not of a pre-declared token. `a %% b` is
+/// `(%%) a b` because `%%` is a name like any other, and `%%` binds `infixl 9`
+/// because §4.4.2 gives that to any operator without a declaration.
+///
+/// `#[allow(dead_code)]` marks the migration: `ADD_NEW_SYMBOL_TABLE` is switched
+/// on below once the old per-token cascade is deleted, and both paths must
+/// answer the same fixity until then.
+fn symbol_op(t: &Tok) -> Option<(&str, u8, u8)> {
+    match t {
+        Tok::Symbol(s) => {
+            let (l, r) = symbol_fixity(s);
+            Some((s.as_str(), l, r))
+        }
+        // The structural spellings keep their tokens (`=`, `->`, `::`, `<-`,
+        // `\`, `|`), so they never reach the operator loop as names. A `Symbol`
+        // that HAPPENS to spell a reserved operator (`..`, `@`, `~`) is refused
+        // by the parser when it is used as a NAME, not here — §2.4's exclusion
+        // is about binding names, and the loop only sees infix positions.
+        _ => None,
+    }
+}
+
 /// Desugar one infix application `lhs op rhs` into the call the operator names:
 /// a class method, or a Prelude function (`&&`/`||`/`++`/`:`/`!`).
 ///
@@ -304,37 +436,47 @@ fn implicit_section_param() -> String {
 ///
 /// Only the BARE form is supported: `(++)` is a `Ref("++")`. Operator
 /// sections (`(+ 1.0)`, `(1.0 +)`) are a separate construct.
-fn bare_operator_name(tok: &Tok) -> Option<&'static str> {
+fn bare_operator_name(tok: &Tok) -> Option<String> {
+    // A `Tok::Symbol` CARRIES its spelling (Haskell 2010 §2.4), so it answers
+    // itself: `(%%)`, `(.)`, `(^)` and every other symbol run are ordinary
+    // names, and a parenthesized one is a first-class operator reference.
+    if let Tok::Symbol(s) = tok {
+        return Some(s.clone());
+    }
     Some(match tok {
-        Tok::PlusPlus => "++",
-        Tok::Diamond => "<>",
-        Tok::Plus => "+",
-        Tok::Minus => "-",
-        Tok::Star => "*",
-        Tok::Slash => "/",
-        Tok::Percent => "%",
-        Tok::Hash => "#",
-        Tok::EqEq => "==",
-        Tok::NotEq => "/=",
-        Tok::Lt => "<",
-        Tok::Gt => ">",
-        Tok::Le => "<=",
-        Tok::Ge => ">=",
-        Tok::AndAnd => "&&",
-        Tok::OrOr => "||",
+        Tok::PlusPlus => "++".to_string(),
+        Tok::Diamond => "<>".to_string(),
+        Tok::Plus => "+".to_string(),
+        Tok::Minus => "-".to_string(),
+        Tok::Star => "*".to_string(),
+        Tok::Slash => "/".to_string(),
+        Tok::Percent => "%".to_string(),
+        Tok::Hash => "#".to_string(),
+        Tok::EqEq => "==".to_string(),
+        Tok::NotEq => "/=".to_string(),
+        Tok::Lt => "<".to_string(),
+        Tok::Gt => ">".to_string(),
+        Tok::Le => "<=".to_string(),
+        Tok::Ge => ">=".to_string(),
+        Tok::AndAnd => "&&".to_string(),
+        Tok::OrOr => "||".to_string(),
         // `>>=` is the `Monad` METHOD (GHC 9.10.3: `class Applicative m => Monad
         // m where { (>>=) :: m a -> (a -> m b) -> m b; … }`); `bind` does not
         // exist in the standard at all. Both are listed so the parenthesized
         // form `(>>=)` is a first-class name, like `(+)`.
-        Tok::Bind => ">>=",
-        Tok::Then => ">>",
-        Tok::StarGt => "*>",
-        Tok::LArrowGt => "<->",
-        Tok::LtPlusGt => "<+>",
-        Tok::LtStar => "<*",
-        Tok::LtStarGt => "<*>",
-        Tok::Colon => ":",
-        Tok::Bang => "!",
+        Tok::Bind => ">>=".to_string(),
+        Tok::Then => ">>".to_string(),
+        Tok::StarGt => "*>".to_string(),
+        Tok::LArrowGt => "<->".to_string(),
+        Tok::LtPlusGt => "<+>".to_string(),
+        Tok::LtStar => "<*".to_string(),
+        Tok::LtStarGt => "<*>".to_string(),
+        Tok::Colon => ":".to_string(),
+        Tok::Bang => "!".to_string(),
+        // `.` is `(.)` — functional composition, `infixr 9` (§4.4.2). The same
+        // token also spells a field projection, and ADJACENCY separates them
+        // (`p.x` vs `f . g`); as a parenthesized NAME it is always `(.)`.
+        Tok::Dot => ".".to_string(),
         _ => return None,
     })
 }
@@ -353,13 +495,23 @@ fn is_atom_start(tok: &Tok) -> bool {
             | Tok::LBracket
             | Tok::Minus
             | Tok::Question
-    )
+    ) || matches!(tok, Tok::Symbol(s) if s == "-")
+}
+
+/// Whether a token SPELLS `-`.
+///
+/// `-` is an ordinary `varsym` (Haskell 2010 §2.4 — it is NOT in `reservedop`),
+/// so the lexer may report it as a `Tok::Symbol`. The prefix/`infix` distinction
+/// is positional (a `-` with no left operand is negation), so every place that
+/// asks "is this a minus?" must ask the SPELLING, never a token variant.
+fn is_minus_tok(t: &Tok) -> bool {
+    matches!(t, Tok::Minus) || matches!(t, Tok::Symbol(s) if s == "-")
 }
 
 /// Whether the token at `pos + 1` is a number directly attached to the
 /// current `-` (a negative literal: `-1.0`, no whitespace).
 fn peek_is_negative_literal(toks: &[Token], pos: usize) -> bool {
-    if !matches!(toks[pos].tok, Tok::Minus) {
+    if !is_minus_tok(&toks[pos].tok) {
         return false;
     }
     let Some(next) = toks.get(pos + 1) else {
@@ -384,10 +536,17 @@ fn is_attached_bang(toks: &[Token], pos: usize) -> bool {
     is_pattern_start(&next.tok) && next.span.start == toks[pos].span.end
 }
 
-/// Whether a juxtaposed application argument may start here. `-` is included
-/// ONLY when it begins a negative literal (`-1.0`); a standalone `-` is infix
-/// subtraction and must reach the operator loop instead of being consumed as a
-/// juxtaposed argument.
+/// Whether a juxtaposed application argument may start here.
+///
+/// `-` is NEVER such an argument. Haskell 2010 §3.4: prefix negation is
+/// "the special syntax for prefix negation", and GHC 9.10.3 measures
+/// `g x 5 -3` as `(g x 5) - 3` — the `-` is INFIX even when it is directly
+/// attached to the numeral. Treating the attached form as an argument made
+/// `smooth (square 0 1 0) 5.0 -48000.0` pass `-48000.0` as a fourth argument
+/// (MEASURED: `cannot unify a -> a -> a with Double`).
+///
+/// The one place an attached `-` IS negation is a PREFIX position (no left
+/// operand), which `parse_prefix` handles by spelling, not this predicate.
 fn is_juxtaposition_arg_start(toks: &[Token], pos: usize, in_group: bool) -> bool {
     // A `Newline` may precede the argument. Haskell 2010 §3 makes the offside
     // rule govern LAYOUT STRUCTURES (`do`/`where`/`let`/`of`); inside a bracket
@@ -412,8 +571,11 @@ fn is_juxtaposition_arg_start(toks: &[Token], pos: usize, in_group: bool) -> boo
     let Some(t) = toks.get(i) else {
         return false;
     };
-    if matches!(t.tok, Tok::Minus) {
-        return peek_is_negative_literal(toks, i);
+    // A `-` here is INFIX (§3.4, measured on GHC): `g x 5 -3` is `(g x 5) - 3`.
+    // Prefix negation is recognised in `parse_prefix` by SPELLING, where there
+    // is no left operand to be infix against.
+    if is_minus_tok(&t.tok) {
+        return false;
     }
     is_atom_start(&t.tok)
 }
@@ -534,6 +696,65 @@ impl<'a> Parser<'a> {
             &self.toks[self.toks.len() - 1]
         }
     }
+    /// The infix operator at the cursor, as `(spelling, left_bp, right_bp)`.
+    ///
+    /// ONE answer for both token worlds while the migration runs: a
+    /// `Tok::Symbol` carries its own spelling (Haskell 2010 §2.4), and the
+    /// remaining structural tokens (`+`, `::`-style pairs that still have a
+    /// variant) map to their spelling. The fixity comes from the SPELLING in
+    /// both cases, so the two paths cannot disagree about precedence.
+    fn peek_infix(&self) -> Option<(String, u8, u8)> {
+        // A BACKTICK is an infix application whose NAME is read after the
+        // opening backtick (§3.4: ``x `f` y`` ≡ `f x y`). It has no spelling of
+        // its own, so it answers a sentinel that the loop recognises.
+        if self.peek().tok == Tok::Backtick {
+            // §4.4.2: a backtick operator has the DEFAULT fixity `infixl 9`, the
+            // same level as `!!`/rill's `!`. Reading the level from the SAME
+            // table as `!` is what keeps the two on one level; a hand-written
+            // pair put the backtick one step tighter and `xs `f` ys ! 0`
+            // grouped the wrong way (MEASURED).
+            let (l, r) = symbol_fixity("!");
+            return Some((BACKTICK_OP.to_string(), l, r));
+        }
+        // `.` IS TWO THINGS, decided by ADJACENCY exactly as GHC decides it:
+        // `p.x` (touching) is a field projection, while `f . g` (spaced) is the
+        // functional-composition operator `(.)` at `infixr 9` (§4.4.2). The
+        // Report's `.` is qualified-name punctuation, so whitespace is the only
+        // signal and both readings must exist.
+        if self.peek().tok == Tok::Dot {
+            let dot = self.peek().span;
+            // The neighbours are read from the RAW stream at `self.pos`, which is
+            // where `peek` starts (any skipped `Newline`s are between here and
+            // the `Dot`, and a `Newline` is what makes the dot SPACED, so
+            // `f\n. g` is composition). Walking back past newlines is wrong: a
+            // newline IS the separation. So the LEFT neighbour is taken from the
+            // tokens BEFORE the dot, and the RIGHT one from after it.
+            let left_end = self
+                .toks
+                .get(self.pos.saturating_sub(1))
+                .map(|t| t.span.end);
+            let right_start = self.toks.get(self.pos + 1).map(|t| t.span.start);
+            let touches_left = left_end == Some(dot.start);
+            let touches_right = right_start == Some(dot.end);
+            if !(touches_left && touches_right) {
+                let (l, r) = symbol_fixity(".");
+                return Some((".".to_string(), l, r));
+            }
+        }
+        // ONE FIXITY SCALE. A `Tok::Symbol` carries its spelling; the structural
+        // tokens that still exist (`:`, `!`) map to the same spelling. BOTH then
+        // read `symbol_fixity`, because the old per-token table used a DIFFERENT
+        // numbering (a bare `l_bp`/`r_bp`), and mixing the two made `:` (7) bind
+        // LOOSER than `++` (11) even though §4.4.2 puts both at `infixr 5` —
+        // MEASURED: `xs ++ ys : zs` parsed as `(xs ++ ys) : zs`.
+        let spelling = match &self.peek().tok {
+            Tok::Symbol(s) => s.clone(),
+            other => bare_operator_name(other)?,
+        };
+        let (l, r) = symbol_fixity(&spelling);
+        Some((spelling, l, r))
+    }
+
     fn bump(&mut self) -> Token {
         // Return the current non-newline token, then advance past it and any
         // following layout newlines.
@@ -602,7 +823,7 @@ impl<'a> Parser<'a> {
     /// The caller has already consumed the `(`, so the cursor is on the
     /// operator itself: the operator is `toks[cur]` and the `)` is `toks[cur +
     /// 1]`.
-    fn bare_operator_ref(&self) -> Option<&'static str> {
+    fn bare_operator_ref(&self) -> Option<String> {
         let cur = self.cur();
         let close = self.toks.get(cur + 1).map(|t| &t.tok)?;
         if *close != Tok::RParen {
@@ -618,7 +839,7 @@ impl<'a> Parser<'a> {
     /// `-` is excluded: `(- e)` is unary negation in Haskell (§3.5), never a
     /// subtraction section, so it falls through to the ordinary expression
     /// parser.
-    fn right_section_operator(&self) -> Option<&'static str> {
+    fn right_section_operator(&self) -> Option<String> {
         let cur = self.cur();
         let op = bare_operator_name(&self.toks.get(cur)?.tok)?;
         if op == "-" {
@@ -642,7 +863,7 @@ impl<'a> Parser<'a> {
     /// The scan is necessary because the operator has no right operand, so no
     /// expression parser can consume the group; it also means the section is
     /// recognised before `e` is parsed, never after a failed parse.
-    fn left_section_shape(&self) -> Option<(&'static str, usize)> {
+    fn left_section_shape(&self) -> Option<(String, usize)> {
         let mut i = self.cur();
         let mut depth = 0usize;
         loop {
@@ -3021,7 +3242,12 @@ impl<'a> Parser<'a> {
         let licensed = std::mem::take(&mut self.brace_value_ok);
         self.brace_atom_licensed = licensed;
         let mut lhs = self.parse_prefix(no_comma)?;
-        while let Some((op, l_bp, r_bp)) = infix_binding_power(&self.peek().tok) {
+        loop {
+            // The spelling is OWNED: the rest of the loop mutates `self`, so a
+            // borrow of the token stream cannot survive it.
+            let Some((op_name, l_bp, r_bp)) = self.peek_infix() else {
+                break;
+            };
             if l_bp < min_bp {
                 break;
             }
@@ -3030,12 +3256,13 @@ impl<'a> Parser<'a> {
             if self.section_stop == Some(self.cur()) {
                 break;
             }
+            let is_backtick = op_name == BACKTICK_OP;
             self.bump();
             // `` e1 `f` e2 `` ≡ `f e1 e2`. The function name sits BETWEEN the
             // backticks, so it and the closing backtick are consumed before the
             // right operand is parsed. A non-identifier between the backticks
             // (`` x `+` y ``, `` x `` y ``) is a clean parse error.
-            if op == InfixOp::Backtick {
+            if is_backtick {
                 let (name, _) = self.expect_ident()?;
                 self.eat(&Tok::Backtick)?;
                 let rhs = self.parse_expr(r_bp, no_comma)?;
@@ -3044,30 +3271,27 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let rhs = self.parse_expr(r_bp, no_comma)?;
-            // Haskell 2010 §4.4.2 gives the comparisons `infix 4`:
-            // NON-associative, so `a == b == c` (and any other chain or mix at
-            // that level, e.g. `a < b == c`) is a precedence error rather than
-            // a left-fold. Checked by looking at what follows the right
-            // operand: a comparison that no parenthesis stopped must not
-            // chain. Parenthesizing restores it — `(a == b) == c` returns from
-            // the inner `parse_expr` before this loop sees the second operator.
-            if op.is_cmp() {
-                if let Some((next, _, _)) = infix_binding_power(&self.peek().tok) {
-                    if next.is_cmp() {
+            // Haskell 2010 §4.4.2: the `infix 4` operators are
+            // NON-associative, so `a == b == c` is an error rather than a
+            // left-fold. The fixity table expresses it as `l_bp == r_bp`, so a
+            // second operator at the same level stops the loop; this reports
+            // WHY rather than silently terminating.
+            if symbol_is_non_assoc(&op_name) {
+                if let Some((next_name, next_l_bp, _)) = self.peek_infix() {
+                    if next_l_bp == l_bp {
                         let p = self.peek();
                         return Err(CompileError::Parse {
                             msg: format!(
-                                "comparison operators are non-associative (Haskell 2010 \
-                                 §4.4.2, `infix 4`): `{:?}` cannot be chained here; \
-                                 add parentheses",
-                                p.tok
+                                "operator `{next_name}` is non-associative with `{op_name}` \
+                                 (Haskell 2010 §4.4.2): add parentheses"
                             ),
                             span: p.span,
                         });
                     }
                 }
             }
-            lhs = desugar_infix_op(op, lhs, rhs, self.module_id);
+            let span = lhs.span().merge(rhs.span());
+            lhs = Expr::apply_chain(op_name, vec![lhs, rhs], self.module_id, span);
         }
         // `e :: T` — an expression type annotation (Haskell 2010 §3.12:
         // `exp → infixexp :: [context =>] type`). The annotated side is an
@@ -3118,7 +3342,10 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
-            Tok::Minus => {
+            // UNARY MINUS (§3.4: "the special syntax for prefix negation").
+            // Positional, not lexical: a `-` in PREFIX position is negation, so
+            // the SPELLING decides, not the token variant.
+            _ if is_minus_tok(&t.tok) => {
                 self.bump();
                 let inner = self.parse_expr(15, no_comma)?;
                 let span = t.span.merge(inner.span());
@@ -3596,6 +3823,12 @@ impl<'a> Parser<'a> {
                 })
             }
             Tok::Plus => Ok(Expr::Ref("+".into(), self.module_id, t.span)),
+            // AN OPERATOR SYMBOL IN PREFIX POSITION IS ITS OWN NAME (§2.4, §3.4).
+            // `(` is where the parenthesized form starts, but a bare `-` (unary
+            // negation) and a section's `-` reach here too. `(op)` is handled by
+            // the parenthesis arm; this arm is a symbol used as an EXPRESSION,
+            // which only `-` and a few wiring operators do.
+            Tok::Symbol(name) => Ok(Expr::Ref(name.clone(), self.module_id, t.span)),
             Tok::Minus => {
                 // A `-` directly attached to a number is a negative literal
                 // (applying unary minus to the literal); a separated `-` is the
@@ -3737,13 +3970,16 @@ impl<'a> Parser<'a> {
                     if self.peek().tok == Tok::RParen {
                         self.eat(&Tok::RParen)?;
                         let param = implicit_section_param();
-                        let op = infix_op_from_name(op_name)
-                            .expect("a bare operator name always maps to an InfixOp");
-                        let body = desugar_infix_op(
-                            op,
-                            Expr::Ref(param.clone(), self.module_id, t.span),
-                            operand,
+                        // A right section is `\x -> x <op> operand`, and
+                        // `<op> operand` is the operator's OWN NAME applied to
+                        // the operand — no enum lookup, so `(%%)` works (§3.5
+                        // defines sections for every infix operator).
+                        let span = t.span.merge(operand.span());
+                        let body = Expr::apply_chain(
+                            op_name,
+                            vec![Expr::Ref(param.clone(), self.module_id, t.span), operand],
                             self.module_id,
+                            span,
                         );
                         return self.finish_section(start, param, body, arg_list);
                     }
@@ -3775,13 +4011,14 @@ impl<'a> Parser<'a> {
                     self.bump(); // the operator token
                     self.bump(); // the `)`
                     let param = implicit_section_param();
-                    let op = infix_op_from_name(op_name)
-                        .expect("a bare operator name always maps to an InfixOp");
-                    let body = desugar_infix_op(
-                        op,
-                        inner,
-                        Expr::Ref(param.clone(), self.module_id, t.span),
+                    // A left section is `\x -> inner <op> x`, i.e. the
+                    // operator's own NAME applied to both operands (§3.5).
+                    let span = inner.span().merge(t.span);
+                    let body = Expr::apply_chain(
+                        op_name,
+                        vec![inner, Expr::Ref(param.clone(), self.module_id, t.span)],
                         self.module_id,
+                        span,
                     );
                     return self.finish_section(start, param, body, arg_list);
                 }

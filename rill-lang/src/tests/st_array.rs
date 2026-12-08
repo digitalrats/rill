@@ -324,7 +324,7 @@ fn starray_negative_flat_size_is_a_clean_fault() {
     // instead of an allocation attempt. The region binds the handle (so the
     // result is a plain element, not an array escaping its region) and the
     // allocation is what faults.
-    let src = "{-# MODE complete #-}\nprobe = runST (do { a <- newArrayFlat ((0, 0)) -1 1.0; readArrayFlat a 0 });";
+    let src = "{-# MODE complete #-}\nprobe = runST (do { a <- newArrayFlat ((0, 0)) (-1) 1.0; readArrayFlat a 0 });";
     let msg = fault(src);
     assert!(
         msg.contains("newArrayFlat") && msg.contains("negative"),

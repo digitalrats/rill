@@ -246,7 +246,7 @@ fn smooth_with_a_negative_sample_rate_is_identity() {
     // sequence: `max((ms/1000)·sr, 0)`, which degenerates both cases to `a = 1`.
     let input = block_of(&eval_block("square 0.0 1.0 0.0", -48_000.0));
     let got = block_of(&eval_block(
-        "smooth (square 0.0 1.0 0.0) 5.0 -48000.0",
+        "smooth (square 0.0 1.0 0.0) 5.0 (-48000.0)",
         -48_000.0,
     ));
 

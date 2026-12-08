@@ -317,7 +317,8 @@ fn transpose_is_an_involution_checked_with_structural_equality() {
         run_bool(&format!("main = {twice} == {};", m3())),
         "double transpose must reconstruct the original matrix"
     );
-    assert!(!run_bool(&format!("main = {twice} != {};", m3())));
+    // `/=` is §9's spelling of the `Eq` method; `!=` is not a Haskell name.
+    assert!(!run_bool(&format!("main = {twice} /= {};", m3())));
     // A single transpose is NOT the original.
     assert!(!run_bool(&format!(
         "main = {} == {};",

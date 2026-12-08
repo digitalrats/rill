@@ -200,12 +200,16 @@ fn complete_def_cons_no_recursion() {
 
 #[test]
 fn value_track_minus_and_negative_literal() {
-    // `n - 1.0` is infix subtraction; `-2.0` is a negative literal.
-    // `cons` forces `sub` value-rate; `-2.0` is a negative literal, `n - 1.0`
-    // infix subtraction in the value track.
+    // `n - 1.0` is infix subtraction; `(-2.0)` is a negative literal.
+    //
+    // THE ARGUMENT NEEDS ITS PARENTHESES. Haskell 2010 §3.4 makes `-` the
+    // ordinary infix operator with no whitespace sensitivity, and GHC 9.10.3
+    // measures `f -2.0` as `f - 2.0` (it reports `Show (Double -> Double)`,
+    // i.e. the expression is a subtraction whose left operand is `f`). Prefix
+    // negation is only the PARENTHESIZED (or leading) form here.
     let src = r"{-# MODE complete #-}
 sub n = (n - 1.0) : [];
-probe = case (head (sub -2.0)) of { Nothing -> 0.0; Just x -> x };";
+probe = case (head (sub (-2.0))) of { Nothing -> 0.0; Just x -> x };";
     let (prog, v) = eval_complete(src);
     match un_double(&prog, prog.arena().get(v).unwrap()) {
         Some(x) => assert_eq!(x, -3.0, "-2.0 - 1.0 = -3.0"),

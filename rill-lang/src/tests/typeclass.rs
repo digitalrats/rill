@@ -698,15 +698,23 @@ fn integral_division_satisfies_the_report_sign_laws() {
     }
     // The Report law holds on both pairs.
     for (a, b) in [(7i64, 2i64), (-7, 2), (7, -2), (-7, -2)] {
-        let q = run_num(&format!("probe = quot ({a} :: Int) {b};"));
-        let r = run_num(&format!("probe = rem ({a} :: Int) {b};"));
+        // A NEGATIVE ARGUMENT TAKES PARENTHESES (Haskell 2010 §3.4): `-` is the
+        // ordinary infix operator, and GHC 9.10.3 measures `quot x -2` as
+        // `quot x - 2` (`Show (Int -> Int)`), not as an application to `-2`.
+        let b_arg = if b < 0 {
+            format!("({b})")
+        } else {
+            b.to_string()
+        };
+        let q = run_num(&format!("probe = quot ({a} :: Int) {b_arg};"));
+        let r = run_num(&format!("probe = rem ({a} :: Int) {b_arg};"));
         assert_eq!(
             q * b + r,
             a,
             "`({a} quot {b}) * {b} + ({a} rem {b}) == {a}`"
         );
-        let d = run_num(&format!("probe = div ({a} :: Int) {b};"));
-        let m = run_num(&format!("probe = mod ({a} :: Int) {b};"));
+        let d = run_num(&format!("probe = div ({a} :: Int) {b_arg};"));
+        let m = run_num(&format!("probe = mod ({a} :: Int) {b_arg};"));
         assert_eq!(d * b + m, a, "`({a} div {b}) * {b} + ({a} mod {b}) == {a}`");
     }
     // `Integral` is a real class, and `Double` is NOT in it (Report Table 6.1).

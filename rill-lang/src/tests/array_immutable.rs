@@ -244,7 +244,10 @@ fn the_prefix_accessor_faults_out_of_range_like_bang() {
     // `(!) a i` is the SAME function as `a ! i` (System FC: an infix operator
     // is its function form), so it must reject the same offsets.
     let arr = "(listArray ((0, 2)) [10.0, 20.0, 30.0])";
-    for i in ["3", "-1"] {
+    // The negative index is PARENTHESIZED (Haskell 2010 §3.4): `(!) arr -1` is
+    // `(!) arr - 1` on GHC 9.10.3 — a subtraction off a partially applied
+    // accessor, NOT an application to `-1`.
+    for i in ["3", "(-1)"] {
         let msg = fault(&format!("main = (!) {arr} {i};"));
         assert!(
             msg.contains("out of range"),

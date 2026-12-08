@@ -267,7 +267,16 @@ fn ix_int_index_is_the_offset_from_the_lower_bound() {
 fn ix_int_in_range_includes_both_endpoints() {
     let b = bounds(-2, 2);
     for (i, want) in [(-2, true), (2, true), (0, true), (-3, false), (3, false)] {
-        let src = format!("main = inRange {b} {i};");
+        // A NEGATIVE ARGUMENT TAKES PARENTHESES (Haskell 2010 §3.4): `-` is the
+        // ordinary infix operator, and GHC 9.10.3 measures `inR b -2` as
+        // `inR b - 2` (`Show (Int -> Bool)`, i.e. a subtraction off the
+        // function `inR b`). Writing `(-2)` is the standard spelling.
+        let arg = if i < 0 {
+            format!("({i})")
+        } else {
+            i.to_string()
+        };
+        let src = format!("main = inRange {b} {arg};");
         assert_eq!(run(&src).1, Value::bool(want), "inRange {b} {i}");
     }
 }

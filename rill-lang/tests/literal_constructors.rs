@@ -61,8 +61,13 @@ fn the_primitive_type_names_are_not_part_of_the_language() {
             "f :: {ty} -> Int;\nf x = 1;\nmain = do {{ write (Just \"ok\") stdout; return () }};"
         );
         let err = check(&src).unwrap_err();
+        // A LEX error, not a parse error: rill rejects `#` in source text
+        // outright (see `lexer_primitive_literals.rs`), so `Int#` fails before
+        // the parser ever sees it. Both outcomes close the same hole — the
+        // primitive spelling is unreachable from a program — and the lexer is
+        // the earlier and stronger of the two.
         assert!(
-            err.contains("parse error"),
+            err.contains("lex error") || err.contains("parse error"),
             "`{ty}` must not be spellable in a program: {err}"
         );
     }

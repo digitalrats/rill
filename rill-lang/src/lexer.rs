@@ -172,6 +172,14 @@ pub enum Tok {
     Eof,
     /// Imaginary literal, e.g. `3i`, `2.5i`.
     Imag(f64),
+    /// An ORDINARY operator symbol — the maximal run of `symbol` characters
+    /// (Haskell 2010 §2.2) with its own spelling.
+    ///
+    /// This is the general case, not a fallback: §2.4 makes every operator a
+    /// RUN of symbol characters (`varsym → symbol⟨:⟩ {symbol}`), so `+`, `%%`,
+    /// `>>=` and `^^` are one lexeme each. Each spelling is a NAME like any
+    /// other, which is why `(%%) a b` defines a function and `a %% b` applies it.
+    Symbol(String),
     /// `{-# name value #-}` pragma directive.
     Pragma {
         /// Pragma name, e.g. `MODE`.
@@ -387,6 +395,48 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
 
     let is_ident_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
     let is_ident_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // Haskell 2010 §2.2: `ascSymbol → ! # $ % & * + . / < = > ? @ \ ^ | - ~ :`
+    // (the report's `⋆` glyph is `*`). `uniSymbol` extends this to any Unicode
+    // symbol or punctuation MINUS `special`, `_`, `"` and `'`; the ASCII set
+    // below is the part this lexer admits today, and `is_symbol_byte` is the one
+    // place to widen when Unicode symbols are accepted.
+    //
+    // `#` IS DELIBERATELY ABSENT although §2.2 lists it in `ascSymbol`.
+    //
+    // rill's primitive type names are written with `#` (`Int#`, `Double#`,
+    // `ByteArray#`), and the language has no `MagicHash` mode to gate them. If
+    // `#` lexed as an ordinary symbol then `Int#` would be `Int` followed by the
+    // operator `#`, and a user could write a program that names a primitive
+    // directly — the exact hole `no_module_can_spell_a_primitive_name` exists to
+    // close. So `#` is NOT a symbol this lexer admits: every occurrence in
+    // source is a lex error, which is a NARROWER surface than §2.2 and is the
+    // one deviation this file records on purpose.
+    //
+    // The `special` characters (`( ) , ; [ ] ` { }`) are NOT symbol bytes: §2.2
+    // lists them separately and §2.4 excludes them from `varsym`/`consym`.
+    let is_symbol_byte = |c: u8| {
+        matches!(
+            c,
+            b'!' | b'$'
+                | b'%'
+                | b'&'
+                | b'*'
+                | b'+'
+                | b'.'
+                | b'/'
+                | b'<'
+                | b'='
+                | b'>'
+                | b'?'
+                | b'@'
+                | b'\\'
+                | b'^'
+                | b'|'
+                | b'-'
+                | b'~'
+                | b':'
+        )
+    };
 
     // Whitespace (except newline) is skipped. `--` starts a line comment. A
     // newline is emitted as `Tok::Newline` so the parser can implement the
@@ -504,212 +554,90 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
             }
             continue;
         }
-        if c == b'+' && i + 1 < bytes.len() && bytes[i + 1] == b'+' {
-            // `++` — list append. Must precede the single-character `+` so the
-            // operator is one token, not two.
-            i += 2;
+        // ONE RULE FOR SYMBOL RUNS (Haskell 2010 §2.2, §2.4).
+        //
+        // `varsym → ( symbol⟨:⟩ {symbol} )⟨reservedop | dashes⟩` — an operator is
+        // the LONGEST run of `symbol` characters, not a table of hand-listed
+        // pairs. The cascade this replaces tested ~20 specific pairs
+        // (`++`, `<>`, `::`, `->`, `>>=`, `<*>`, …) in a hand-maintained order,
+        // so every operator the table did not mention was unlexable: measured,
+        // `a ^ b` was `unexpected character '^'` and `a %% b` became TWO tokens
+        // (`Percent Percent`), although §2.4 reads one maximal `varsym`.
+        //
+        // The run stops at a `special` character (§2.2: `( ) , ; [ ] ` { }`),
+        // at whitespace, and at anything outside `symbol`. Reserved operators
+        // (§2.4: `.. : :: = \ | <- -> @ ~ =>`) are NOT excluded here: the lexer
+        // reports the run and the PARSER decides whether that spelling is legal
+        // in that position, because the same spelling is syntax in one place
+        // (`=`, `->`, `::`) and illegal as a NAME everywhere.
+        // `\` is a `reservedop` (§2.4) and the only way to write a lambda, so it
+        // can never be part of a `varsym`: `\!` is TWO lexemes, the lambda and
+        // the bang marker, not the operator `\!`. MEASURED: maximal munch made
+        // `main = \!x -> x` lex the whole `\!` as one `Symbol`, so the rendered
+        // form of a bang lambda could not be re-parsed.
+        //
+        // The run therefore STOPS before a `\` and never starts with one.
+        if c == b'\\' {
+            i += 1;
             out.push(Token {
-                tok: Tok::PlusPlus,
+                tok: Tok::Backslash,
                 span: Span::new(start, i),
             });
             continue;
         }
-        if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            // `<>` — Semigroup append. Two characters, so it must be matched
-            // before the single-character comparison operators.
-            i += 2;
+        if is_symbol_byte(c) {
+            while i < bytes.len() && bytes[i] != b'\\' && is_symbol_byte(bytes[i]) {
+                i += 1;
+            }
+            let text = &src[start..i];
+            let tok = match text {
+                // §2.4 `reservedop → .. | : | :: | = | \ | | | <- | -> | @ | ~ | =>`.
+                // These are NOT operator names: the Report reserves them, so the
+                // parser's structural rules (`=` in a binding, `->` in an arrow,
+                // `::` in a signature, `:` as the list constructor) read a token
+                // of their own. Every other run is an ordinary symbol.
+                "=" => Tok::Eq,
+                "->" => Tok::ThinArrow,
+                "=>" => Tok::FatArrow,
+                "::" => Tok::DoubleColon,
+                "<-" => Tok::LArrow,
+                "|" => Tok::Pipe,
+                ":" => Tok::Colon,
+                // `:=` — the FIELD UPDATE assignment (§3.15 is the record form;
+                // rill spells the update `r { f := v }`). Structural, so it keeps
+                // a token like the other `reservedop`-shaped spellings.
+                ":=" => Tok::ColonEq,
+                "@" => Tok::At,
+                "~" => Tok::Tilde,
+                // `.` is field access in rill's surface (§3.10 in the Report is
+                // a synonym/selector form; rill spells projection `p.x`). Map it
+                // to the token the projection parser reads.
+                "." => Tok::Dot,
+                // rill's own wiring vocabulary; kept as tokens because their
+                // parser arms are structural, not operator applications.
+                "<:" => Tok::Split,
+                ":>" => Tok::Merge,
+                "<->" => Tok::LArrowGt,
+                // `?name` opens an ACTOR PARAMETER (rill's own effect syntax),
+                // so `?` is structural here, not an operator.
+                "?" => Tok::Question,
+                // `!` is the PatternSynonym/bang marker in rill's surface: a
+                // bang in a pattern or before a parameter is structural, so the
+                // token stays. Infix `a ! i` reaches the operator loop through
+                // the same token.
+                "!" => Tok::Bang,
+                "," | ";" | "(" | ")" | "{" | "}" | "[" | "]" => {
+                    unreachable!("a special character is not a symbol byte")
+                }
+                _ => Tok::Symbol(text.to_string()),
+            };
             out.push(Token {
-                tok: Tok::Diamond,
+                tok,
                 span: Span::new(start, i),
             });
             continue;
         }
-        if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::Split,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b':' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::Merge,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::DoubleColon,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b':' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::ColonEq,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::FatArrow,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::ThinArrow,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::EqEq,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        // `/=` — Haskell 2010's not-equal. Must be matched before the
-        // single-character `/`, and `/=` (not `!=`) is the standard spelling.
-        if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::NotEq,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::NotEq,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        // LONGEST MATCH FIRST: `>>=` before `>>` before `>=` before `>`. A
-        // shorter operator tested first would consume a prefix and leave the
-        // rest for the next iteration — `>` then `>` then `=` is three tokens
-        // that never form `>>=`, and a rule that consumes nothing loops.
-        if c == b'>' && i + 2 < bytes.len() && bytes[i + 1] == b'>' && bytes[i + 2] == b'=' {
-            i += 3;
-            out.push(Token {
-                tok: Tok::Bind,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'>' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::Then,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'>' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::Ge,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        // `*>` and `<*` — the `Applicative` sequencing operators. They must be
-        // tested BEFORE the single-character `*` / `<` rules, or the prefix is
-        // consumed and the pair never forms.
-        if c == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::StarGt,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        // `<*>` before `<*`: the longer operator must win, or `(<*>)` lexes as
-        // `<*` followed by `>` and never parses.
-        if c == b'<' && i + 2 < bytes.len() && bytes[i + 1] == b'*' && bytes[i + 2] == b'>' {
-            i += 3;
-            out.push(Token {
-                tok: Tok::LtStarGt,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::LtStar,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::Le,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::AndAnd,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        // `<+>` before `<*>` and `<*`: the LONGEST operator wins, else `(<+>)`
-        // lexes as `<` `+` `>` and can never be a method name.
-        if c == b'<' && i + 2 < bytes.len() && bytes[i + 1] == b'+' && bytes[i + 2] == b'>' {
-            i += 3;
-            out.push(Token {
-                tok: Tok::LtPlusGt,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        // `<->` before `<-`: a user operator whose name STARTS with `<-` must
-        // lex as one token, or `( <-> )` splits into `<-` and `>` and can never
-        // be a method name. The do-block binding `<-` is unaffected: a statement
-        // writes `x <- m`, never `x <-> m`.
-        if c == b'<' && i + 2 < bytes.len() && bytes[i + 1] == b'-' && bytes[i + 2] == b'>' {
-            i += 3;
-            out.push(Token {
-                tok: Tok::LArrowGt,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            // `<-` — do-block monadic binding (disjoint from `<:` and `<=`).
-            i += 2;
-            out.push(Token {
-                tok: Tok::LArrow,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
-        if c == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
-            i += 2;
-            out.push(Token {
-                tok: Tok::OrOr,
-                span: Span::new(start, i),
-            });
-            continue;
-        }
+
         if c.is_ascii_digit() {
             let mut is_float = false;
             while i < bytes.len()
@@ -1010,7 +938,6 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
             b'*' => Tok::Star,
             b'/' => Tok::Slash,
             b'%' => Tok::Percent,
-            b'#' => Tok::Hash,
             b'!' => Tok::Bang,
             b'?' => Tok::Question,
             b'(' => Tok::LParen,
@@ -1065,15 +992,15 @@ mod tests {
             vec![
                 Tok::Wire,
                 Tok::Colon,
-                Tok::Plus,
+                Tok::Symbol("+".into()),
                 Tok::Split,
                 Tok::Merge,
                 Tok::Tilde,
                 Tok::At,
                 Tok::Comma,
-                Tok::Star,
-                Tok::Slash,
-                Tok::Percent,
+                Tok::Symbol("*".into()),
+                Tok::Symbol("/".into()),
+                Tok::Symbol("%".into()),
                 Tok::Bang,
                 Tok::Question,
                 Tok::LParen,
@@ -1230,7 +1157,18 @@ mod tests {
 
     #[test]
     fn rejects_unknown_char() {
-        assert!(tokenize("$").is_err());
+        // `$` is an ordinary `ascSymbol` (Haskell 2010 §2.2), so it LEXES now:
+        // it is `($)`, the function-application operator. What must still be
+        // rejected is a character outside `ANY` — a control byte that no lexeme
+        // admits.
+        assert!(tokenize("$").is_ok(), "`$` is ascSymbol, so it lexes");
+        assert!(
+            tokenize("\u{1}").is_err(),
+            "a control character is not in ANY"
+        );
+        // `#` is rill's ONE deliberate deviation: it is rejected everywhere, so
+        // a primitive type name can never be spelled in source.
+        assert!(tokenize("#").is_err(), "`#` is rejected by design");
     }
 
     #[test]
@@ -1473,19 +1411,23 @@ mod tests {
 
     #[test]
     fn lexes_collection_and_comparison_tokens() {
+        // `!=` is NOT the Haskell spelling. §2.4 makes an operator a run of
+        // symbol characters, so `!=` is a NAME of its own; `/=` is the `Eq`
+        // method (§9). The lexer no longer rewrites one into the other — that
+        // alias made a user's `(!=)` unreachable.
         assert_eq!(
             kinds("[ ] == != < > <= >= && || true false"),
             vec![
                 Tok::LBracket,
                 Tok::RBracket,
-                Tok::EqEq,
-                Tok::NotEq,
-                Tok::Lt,
-                Tok::Gt,
-                Tok::Le,
-                Tok::Ge,
-                Tok::AndAnd,
-                Tok::OrOr,
+                Tok::Symbol("==".into()),
+                Tok::Symbol("!=".into()),
+                Tok::Symbol("<".into()),
+                Tok::Symbol(">".into()),
+                Tok::Symbol("<=".into()),
+                Tok::Symbol(">=".into()),
+                Tok::Symbol("&&".into()),
+                Tok::Symbol("||".into()),
                 // `true` / `false` are ordinary IDENTIFIERS: they name the
                 // Prelude constructors `True` / `False` (via the parser's
                 // alias), not keywords.
@@ -1521,7 +1463,7 @@ mod tests {
                 Tok::Ident("x".into()),
                 Tok::ThinArrow,
                 Tok::Ident("x".into()),
-                Tok::Plus,
+                Tok::Symbol("+".into()),
                 fl("1.0"),
                 Tok::Eof,
             ]
@@ -1532,7 +1474,13 @@ mod tests {
     fn lexes_dash_dash_comment() {
         assert_eq!(
             kinds("1.0 -- a comment\n + 2.0"),
-            vec![fl("1.0"), Tok::Newline, Tok::Plus, fl("2.0"), Tok::Eof]
+            vec![
+                fl("1.0"),
+                Tok::Newline,
+                Tok::Symbol("+".into()),
+                fl("2.0"),
+                Tok::Eof
+            ]
         );
     }
 
@@ -1601,12 +1549,12 @@ mod tests {
 
     #[test]
     fn lexes_plusplus_as_one_token() {
-        // `++` must not degrade into two `Tok::Plus`, and `+` must still work.
+        // `++` must not degrade into two `Tok::Symbol("+".into())`, and `+` must still work.
         assert_eq!(
             kinds("a ++ b"),
             vec![
                 Tok::Ident("a".into()),
-                Tok::PlusPlus,
+                Tok::Symbol("++".into()),
                 Tok::Ident("b".into()),
                 Tok::Eof,
             ]
@@ -1615,7 +1563,7 @@ mod tests {
             kinds("a + b"),
             vec![
                 Tok::Ident("a".into()),
-                Tok::Plus,
+                Tok::Symbol("+".into()),
                 Tok::Ident("b".into()),
                 Tok::Eof,
             ]
@@ -1626,7 +1574,7 @@ mod tests {
     fn lexes_nested_block_comment_as_whitespace() {
         assert_eq!(
             kinds("1.0 {- a {- b -} c -} + 2.0"),
-            vec![fl("1.0"), Tok::Plus, fl("2.0"), Tok::Eof]
+            vec![fl("1.0"), Tok::Symbol("+".into()), fl("2.0"), Tok::Eof]
         );
     }
 
