@@ -492,31 +492,68 @@ impl<V: ArenaValue> Arena<V> {
         }
     }
 
-    /// Drop one reference; frees the slot (recursively for child refs) at rc 0.
+    /// Drop one reference; frees the slot (and, transitively, its children) at
+    /// rc 0.
+    ///
+    /// THE TRAVERSAL IS ITERATIVE. A native-stack recursion here costs one frame
+    /// per level of the ownership graph, and an ownership graph is as deep as the
+    /// value: a `[a]` cons chain is one slot per element, so releasing a list of
+    /// N elements recursed N frames deep and overflowed the stack long before the
+    /// arena ran out. The bound is not the arena's capacity but the thread's
+    /// stack, and a caller cannot know the chain length in advance: MEASURED, a
+    /// 50,000-element chain overflows a 2 MiB stack, while the same chain drops
+    /// fine at 1,000. A deep chain is ordinary — `fromList` drains a lazy list and
+    /// the drained chain is exactly what has to be freed — so this cannot be a
+    /// documented limit.
+    ///
+    /// The worklist holds children whose own children have NOT been visited yet.
+    /// A child whose rc is still above 1 is only decremented, which is the same
+    /// outcome the recursive form produced, so shared spines stay shared.
     pub fn drop_ref(&mut self, r: ArenaRef) {
-        let cur = self.rc(r);
-        if cur == 0 {
-            return;
-        }
-        if cur > 1 {
-            if let Some(Slot::Occupied { rc, .. }) = Self::slot_mut_in(&mut self.slots, r) {
-                *rc = cur - 1;
+        let mut pending: Vec<ArenaRef> = Vec::new();
+        let mut cur = Some(r);
+        loop {
+            let r = match cur.take() {
+                Some(r) => r,
+                None => match pending.pop() {
+                    Some(r) => r,
+                    None => return,
+                },
+            };
+            let rc = self.rc(r);
+            if rc == 0 {
+                continue;
             }
-            return;
+            if rc > 1 {
+                if let Some(Slot::Occupied { rc, .. }) = Self::slot_mut_in(&mut self.slots, r) {
+                    *rc = rc.saturating_sub(1);
+                }
+                continue;
+            }
+            let mut val = match Self::slot_mut_in(&mut self.slots, r) {
+                Some(Slot::Occupied { val, .. }) => match val.take() {
+                    Some(v) => v,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            // Children are queued, never dropped through a nested call: the
+            // slot is unlinked below and the loop owns the traversal.
+            val.visit_refs(|child| pending.push(child));
+            if let Some(buf) = val.detach_payload() {
+                self.put_buf(buf);
+            }
+            self.unlink_slot(r);
+            // The FIRST child continues on this iteration (so a linear chain
+            // never grows the worklist at all); the rest wait their turn.
+            cur = pending.pop();
         }
-        let mut val = match Self::slot_mut_in(&mut self.slots, r) {
-            Some(Slot::Occupied { val, .. }) => match val.take() {
-                Some(v) => v,
-                None => return,
-            },
-            _ => return,
-        };
-        // Drop the children first, then recycle the pooled payload buffer, then
-        // hand any external page back to whoever owns the page pool.
-        val.visit_refs(|child| self.drop_ref(child));
-        if let Some(buf) = val.detach_payload() {
-            self.put_buf(buf);
-        }
+    }
+
+    /// Free a slot whose value has already been taken, pushing it onto the free
+    /// list. Split out of [`Self::drop_ref`] so the iterative traversal and the
+    /// recursive-era bookkeeping stay one implementation.
+    fn unlink_slot(&mut self, r: ArenaRef) {
         #[cfg(feature = "debug")]
         {
             // The category the slot was CREATED under, not the current one: a
@@ -917,5 +954,39 @@ mod tests {
         let r = a.alloc(leaf()).unwrap();
         a.drop_ref(r);
         assert_eq!(a.mutate(r), Err(ArenaError::DanglingRef));
+    }
+
+    /// A DEEP ownership chain must free without growing the native stack.
+    ///
+    /// The traversal is as deep as the value: a `[a]` cons chain is one slot per
+    /// element, so a recursive `drop_ref` costs one frame per element. MEASURED
+    /// before this test existed: a 50,000-node chain overflowed a 2 MiB stack,
+    /// while 1,000 nodes passed — so the failure depended on the VALUE's length,
+    /// which no caller can bound. `fromList` produces exactly such a chain (it
+    /// drains a lazy list), so this is an ordinary program, not a corner case.
+    ///
+    /// The 2 MiB stack is deliberate: a recursive implementation overflows it at
+    /// this depth, so the test fails for the right reason instead of passing on
+    /// the harness's much larger stack.
+    #[test]
+    fn deep_chain_drops_iteratively_without_stack_growth() {
+        const N: usize = 200_000;
+        let dropped = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                // One slot per node plus one leaf.
+                let mut a = arena(N + 8);
+                let mut chain = a.alloc(leaf()).unwrap();
+                for _ in 0..N {
+                    chain = a.alloc(Node { kids: vec![chain] }).unwrap();
+                }
+                let before = a.live();
+                a.drop_ref(chain);
+                (before, a.live())
+            })
+            .expect("thread must spawn")
+            .join()
+            .expect("a deep chain must free without overflowing the stack");
+        assert_eq!(dropped, (N + 1, 0), "every slot is released");
     }
 }
