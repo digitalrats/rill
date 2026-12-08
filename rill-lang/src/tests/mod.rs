@@ -69,6 +69,7 @@ mod collections_maybe_either;
 mod compile_errors;
 #[path = "conformance_gaps.rs"]
 mod conformance_gaps;
+mod conformance_open;
 #[path = "constant_expression_is_a_value.rs"]
 mod constant_expression_is_a_value;
 #[path = "constrained_bodies.rs"]

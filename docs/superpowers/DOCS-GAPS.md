@@ -496,6 +496,51 @@ representation.
 > Closed since the previous note: `arrow::constraint_instance_resolves`,
 > `curried_recursion::a_non_recursive_two_arg_definition_still_reduces`.
 
+## Conformance pins written (2026-12-08)
+
+Every open row without a test now HAS one: `src/tests/conformance_open.rs`, one
+test per row, each stating the behaviour the Report requires (or that GHC
+measures on the same source). The direction is deliberate — a failing pin is a
+live defect, a passing pin means the row must be deleted, and nothing is
+`#[ignore]`d because **any divergence from the standard is a defect**.
+
+Two limits were applied while writing them, both supplied by the user and both
+load-bearing:
+
+* **A different FORMULATION with the same MEANING is not a defect.** `OD-70`'s
+  row recorded that the diagnostic "names the wrong problem" while the verdict
+  (`f 1` at a `String` parameter is refused) already matched GHC. The pin now
+  asserts the VERDICT; the wording debt is not counted as a conformance defect.
+* **GHC itself may not follow the standard exactly.** So the pin's authority is
+  the Report where it speaks, and GHC only as a measurement of what the standard
+  permits — and every GHC probe was re-run with the flags the two implementations
+  agree on. That caught four of my own mistakes: `OD-118`, `OD-134`, `OD-138` and
+  `OD-159` were initially pinned on programs GHC refused for reasons unrelated to
+  the row (an unannotated ambiguity, an illegal instance head, and importing
+  rill's `write`/`stdout` from the Prelude). Corrected against re-measured
+  verdicts, and `OD-134`'s premise REVERSED: GHC rejects `instance C (Int, Int)`
+  under `-XHaskell2010`, so rill refusing it is CONFORMANT and the row's claim
+  that the head is legal was wrong.
+
+**Nine pins are RED, and each is a live defect confirmed by GHC accepting the
+same source** (`-XHaskell2010`):
+
+```text
+od115  length (Just 3.0)          GHC 1        rill cannot unify Maybe with []
+od124  f :: C Int => Int          GHC reject   rill ACCEPTS  (reverse direction)
+od137  g :: (->) Double Double    GHC accept   rill parse error
+od159  import Prelude (head)      GHC accept   rill unknown identifier
+od163  null                       GHC accept   rill unknown identifier
+od164  concatMap                  GHC accept   rill unknown identifier
+od170  toRational (1 % 2)         GHC accept   rill cannot resolve
+od177  deriving Show              GHC accept   rill no instance
+od182  e' (a prime)               GHC accept   rill lex error
+```
+
+Nine further pins are GREEN and are kept as guards, each annotated with the
+aspect of its row that is STILL open — a green verdict does not close a row whose
+defect is a different claim in the same row.
+
 ## GHC 9.10.3 baseline, measured on every row's own program (2026-12-08)
 
 Every remaining row's reproduction was written to a `.hs` file and compiled with
