@@ -150,6 +150,19 @@ pub struct TypedModule {
     /// unification settled its class variable (see `record_literal_instance`).
     /// Lowering reads it to convert the exact payload to the right type.
     pub literal_instances: HashMap<(usize, usize), ValueTy>,
+    /// The constraints STILL OPEN when inference finished, as
+    /// `(class, variable, span)`.
+    ///
+    /// Section 4.3.4's defaulting runs at the end of inference and answers for
+    /// everything it CAN default. What it cannot default (no numeric class, a
+    /// user class, an empty candidate intersection) is exactly what LOWERING
+    /// must not invent an answer for: `lower.rs`'s result-directed branch used
+    /// to substitute `Integer` unconditionally, which is a numeric default
+    /// applied to `Monad` — a class with no such instance.
+    ///
+    /// Recorded here so lowering consumes the checker's rule instead of
+    /// keeping a second, weaker implementation of it.
+    pub open_constraints: Vec<(String, TypeVarId, Span)>,
 }
 
 /// Inference context: fresh var supply, definition schemes, local bindings,
@@ -5838,6 +5851,18 @@ fn infer_module_in(
         // `Var(15)`"). A demand is a property of the module that MAKES it.
         literal_tys,
         literal_instances: ctx.literal_instances.clone(),
+        // Whatever defaulting could NOT settle. Inference has already tried
+        // section 4.3.4's rule at the group's close and at the program's, so
+        // every entry here is a variable no candidate satisfies — which is
+        // exactly the case lowering must report instead of inventing a type.
+        open_constraints: ctx
+            .residual
+            .iter()
+            .filter_map(|r| match ctx.subst.resolve_value(&ValueTy::Var(r.var)) {
+                ValueTy::Var(v) | ValueTy::TyConVar(v) => Some((r.class.clone(), v, r.span)),
+                _ => None,
+            })
+            .collect(),
     })
 }
 

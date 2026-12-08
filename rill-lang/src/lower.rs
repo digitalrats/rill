@@ -785,6 +785,14 @@ struct Lowerer<'a> {
     /// than as an identity (see
     /// [`TypedModule::dict_selections`](crate::types::infer::TypedModule::dict_selections)).
     dict_selections: Vec<crate::types::infer::DictSelection>,
+    /// The constraints inference could NOT default, as `(class, variable,
+    /// span)`.
+    ///
+    /// Section 4.3.4 runs at the close of inference, so anything here is a
+    /// variable no candidate settles. Lowering must report that — the
+    /// result-directed branch used to substitute `Integer`, which is a numeric
+    /// default applied to classes like `Monad` that have no such instance.
+    open_constraints: Vec<(String, crate::types::TypeVarId, Span)>,
     /// Span-keyed types produced by typing an INLINED BODY during lowering.
     ///
     /// Some bodies reach lowering without their subexpressions having an entry
@@ -4488,9 +4496,122 @@ impl<'a> Lowerer<'a> {
                             // The fallback is §4.3.4's FIRST candidate, which is
                             // the same one `default_residuals` picks for a lone
                             // standard numeric constraint.
+                            // A NUMERIC DEFAULT IS NOT A GENERAL DEFAULT.
+                            //
+                            // Inference has already run section 4.3.4 at the
+                            // close of its group, so the ONLY constraints still
+                            // open here are ones no candidate settles. Falling
+                            // back to `Integer` regardless applied a numeric
+                            // default to `Monad` — measured:
+                            //
+                            //   data Box m a = Box (a -> m a)
+                            //   probe = case (Box (\x -> return x)) of { … }
+                            //     -> "no instance of `Monad` for `Integer`"
+                            //        where GHC 9.10.3 says "Ambiguous type
+                            //        variable `m0`"
+                            //
+                            // A numeric default is legal only when the class SET
+                            // admits one: at least one numeric class and every
+                            // class standard (§4.3.4 conditions 2 and 3). The
+                            // candidates are the same list inference uses.
                             let exp = match expected.cloned().or(recorded) {
                                 Some(t) => t,
-                                None => ValueTy::Con(self.env.intern("Integer"), Vec::new()),
+                                None => {
+                                    let classes: Vec<&str> = self
+                                        .open_constraints
+                                        .iter()
+                                        .filter(|(_, _, sp)| sp.start == span.start)
+                                        .map(|(c, _, _)| c.as_str())
+                                        .collect();
+                                    let numeric = classes.iter().any(|c| {
+                                        matches!(
+                                            *c,
+                                            "Num"
+                                                | "Real"
+                                                | "Integral"
+                                                | "Fractional"
+                                                | "RealFrac"
+                                                | "Floating"
+                                                | "RealFloat"
+                                        )
+                                    });
+                                    let standard = classes.iter().all(|c| {
+                                        matches!(
+                                            *c,
+                                            "Num"
+                                                | "Fractional"
+                                                | "Eq"
+                                                | "Ord"
+                                                | "Show"
+                                                | "Enum"
+                                                | "Real"
+                                                | "Integral"
+                                                | "Ix"
+                                                | "RealFrac"
+                                                | "Floating"
+                                                | "RealFloat"
+                                        )
+                                    });
+                                    // AN EMPTY RECORD IS NOT A VERDICT.
+                                    //
+                                    // The constraints recorded here are the ones
+                                    // inference could NOT settle. An empty set
+                                    // therefore means "the checker had nothing
+                                    // outstanding for this span" — which is the
+                                    // normal case for a call it already
+                                    // resolved (the whole `Ratio` family
+                                    // measures this way, and refusing there
+                                    // broke 7 tests). So the numeric fallback
+                                    // stays for an empty record.
+                                    //
+                                    // What it must NOT do is stand in for a
+                                    // class that CANNOT default: a recorded set
+                                    // with no numeric class, or with a
+                                    // non-standard one, is section 4.3.4's
+                                    // refusal and must be reported. MEASURED:
+                                    // `Monad` with no record reaches here too —
+                                    // inference never typed the lambda — so
+                                    // the class's OWN name decides when the
+                                    // record is silent.
+                                    let class_cannot_default = {
+                                        let own = class_name.as_str();
+                                        !matches!(
+                                            own,
+                                            "Num"
+                                                | "Fractional"
+                                                | "Eq"
+                                                | "Ord"
+                                                | "Show"
+                                                | "Enum"
+                                                | "Real"
+                                                | "Integral"
+                                                | "Ix"
+                                                | "RealFrac"
+                                                | "Floating"
+                                                | "RealFloat"
+                                        )
+                                    };
+                                    if (!numeric || !standard)
+                                        && (classes.is_empty() && class_cannot_default
+                                            || !classes.is_empty())
+                                    {
+                                        return Err(CompileError::Type {
+                                            msg: format!(
+                                                "Ambiguous type variable: `{class_name}`'s variable is \
+                                                 constrained by `{}` and no default applies — \
+                                                 nothing here fixes it, so apply the definition where \
+                                                 its class variable can be solved",
+                                                if classes.is_empty() {
+                                                    "unknown".to_string()
+                                                } else {
+                                                    classes.join("`, `")
+                                                }
+                                            ),
+                                            span: *span,
+                                        });
+                                    }
+                                    ValueTy::Con(self.env.intern("Integer"), Vec::new())
+                                }
                             };
                             let cv_var = self.next_tyvar;
                             self.next_tyvar += 1;
@@ -15943,6 +16064,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         next_value_reg: 0,
         next_tyvar: 0,
         dict_selections: tp.dict_selections.clone(),
+        open_constraints: tp.open_constraints.clone(),
         body_value_tys: HashMap::new(),
         dict_index: HashMap::new(),
         pending_dicts: Vec::new(),
@@ -16621,6 +16743,7 @@ mod tests {
             // without progress.
             module: typed.module,
             literal_instances: HashMap::new(),
+            open_constraints: Vec::new(),
             ast: reduced,
             main_decls: typed.main_decls.clone(),
             decl_schemes: typed.decl_schemes.clone(),
@@ -16670,6 +16793,7 @@ mod tests {
             module: 0,
             body_value_tys: HashMap::new(),
             literal_instances: HashMap::new(),
+            open_constraints: Vec::new(),
             decls: HashMap::new(),
             decl_schemes: &no_schemes,
             fragment_intern: HashMap::new(),
@@ -16981,6 +17105,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
+            open_constraints: Vec::new(),
             ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
             type_env: typed.type_env.clone(),
@@ -17009,6 +17134,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
+            open_constraints: Vec::new(),
             ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
             type_env: typed.type_env.clone(),
@@ -17045,6 +17171,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
+            open_constraints: Vec::new(),
             ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
             type_env: typed.type_env.clone(),
@@ -17085,6 +17212,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             module: 0,
             main_decls: Vec::new(),
             literal_instances: HashMap::new(),
+            open_constraints: Vec::new(),
             ast: reduced,
             decl_schemes: typed.decl_schemes.clone(),
             type_env: typed.type_env.clone(),
