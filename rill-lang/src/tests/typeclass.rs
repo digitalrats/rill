@@ -1059,11 +1059,6 @@ fn a_constructor_class_method_section_is_a_curried_value() {
 }
 
 #[test]
-#[ignore = "open defect: `g = fmap (+ 1.0)` leaves the CONTAINER variable unresolved \
-            (extended defaulting of a constructor variable), not a dispatch gap — \
-            measured: it compiles in a one-statement `do` but not in a two-statement one, \
-            and `g xs = fmap (+ 1.0) xs` fails too. The runtime dictionary this row used \
-            to blame is now built and used; see OD-85."]
 fn a_method_binding_works_after_the_first_do_statement() {
     // GHC 9.10.3 accepts all of these. rill reaches the rewrite only when the
     // binding is not a fragment capture, i.e. a single-expression use or the

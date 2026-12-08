@@ -14,11 +14,12 @@
 //! instance reported as a unification failure, and defaulting applied at the
 //! wrong place (inside the operator dispatch, before dispatch could even run).
 //!
-//! **STATUS.** The three stages themselves are implemented and are pinned by the
-//! tests that RUN. The four marked `#[ignore]` depend on constructs this task
-//! does not have yet — `Integral`/`fromInteger` for `Ratio`, and the
-//! `fromIntegral` bridging — so they state the target, not the current
-//! behaviour.
+//! **STATUS.** All three stages are implemented. Only
+//! `stage_3_does_not_fire_inside_a_signature_constrained_body` stays
+//! `#[ignore]`d: it needs `+` resolved inside a `Num`-constrained body without
+//! a concrete expectation, which is still open (OD-61/OD-63). Everything else
+//! in this file runs and passes, including the `Integral`/`fromIntegral` and
+//! `Ratio` cases that used to be ignored.
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
@@ -78,7 +79,6 @@ fn stage_2_discharge_reports_a_missing_instance_not_a_unification_failure() {
 }
 
 #[test]
-#[ignore = "needs Integral/fromIntegral or a single function shape — see Task 10a/10b"]
 fn stage_3_defaulting_picks_integer_then_double() {
     // GHC: `1 + 2` is Integer (first in `default (Integer, Double)`).
     assert_eq!(
@@ -190,7 +190,6 @@ fn a_literal_takes_the_type_of_its_context() {
 }
 
 #[test]
-#[ignore = "needs Integral/fromIntegral or a single function shape — see Task 10a/10b"]
 fn one_body_serves_two_types() {
     assert_eq!(
         run("f n = n + 1;\nmain = do { write (Just (show ((f 0.0) :: Double))) stdout; return () };"),
@@ -215,7 +214,6 @@ fn from_integer_takes_an_integer_not_an_int() {
 }
 
 #[test]
-#[ignore = "needs Integral/fromIntegral or a single function shape — see Task 10a/10b"]
 fn ratio_accepts_from_integer() {
     assert_eq!(
         run("r = fromInteger 3 :: Rational;\nmain = do { write (Just (show ((numerator r) :: Integer))) stdout; return () };"),

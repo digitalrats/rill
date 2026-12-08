@@ -154,10 +154,6 @@ fn a_class_demand_survives_a_let_group() {
 }
 
 #[test]
-#[ignore = "OD-46: a parameter ANNOTATED `Int` is not checked against a fractional \
-            literal at the call site — `myBind 1.5` compiles, GHC rejects it with \
-            `Fractional Int`. Un-ignore when argument checking applies to a user \
-            definition's declared parameter type."]
 fn a_user_chain_checks_the_argument_type_its_signature_declares() {
     // GHC 9.10.3 measures `No instance for 'Fractional Int' arising from the
     // literal '1.5'` for `myBind :: Int -> (Int -> Int) -> Int` applied to

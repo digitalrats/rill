@@ -19,11 +19,6 @@ main = (\t -> runST ([t, s])) 1.0;";
 }
 
 #[test]
-#[ignore = "open defect: `runST` accepts an argument of ANY type — `s = 2.0; main = runST s` \
-            compiles where GHC 9.10.3 rejects it (`Couldn't match expected type 'ST s a0' with \
-            actual type 'Double'`). The rank-2 argument check keys on the lambda spelling, so the \
-            direct (GHC) spelling is not checked. Remove when the argument is required to be \
-            `ST s a` in both spellings."]
 fn phantom_shadows_outer_value_binder() {
     // An outer value named `s` must NOT satisfy `runST`'s argument: in GHC the
     // quantifier binds `s` INSIDE the argument (`(forall s. ST s a) -> a`), so

@@ -48,7 +48,6 @@ fn integer_is_a_type_whose_constructors_are_matchable() {
 /// the one the LANGUAGE builds for a literal, which is the only path that can
 /// produce `IP`/`IN` at all.
 #[test]
-#[ignore = "deferred: unreachability of hidden-module names is OD-159's module-scoping work"]
 fn the_three_constructors_take_the_primitive_payloads() {
     use crate::arena::Value32 as Value;
 

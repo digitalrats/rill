@@ -549,7 +549,48 @@ representation.
 > --no-fail-fast --tests`, `grep -cE '^\s+Running '` == `grep -cE '^test result:'`).
 > Closed since the previous note: `arrow::constraint_instance_resolves`,
 > `curried_recursion::a_non_recursive_two_arg_definition_still_reduces`.
-> Full suite: 1399 passed, 0 failed, 30 ignored.
+
+## Stale `#[ignore]`s removed (2026-12-08)
+
+Fifteen tests were still marked `#[ignore]` for reasons that had long stopped
+being true — most said "`Integral`/`fromIntegral`/`fromInteger` not
+implemented", and those constructs exist and work. Each was RUN under
+`--ignored` first, so the removal is a measurement, not a guess: 15 passed,
+which is the audit the header of this file prescribes ("A row whose repro test
+now PASSES is the other half of the audit").
+
+Removed from: `integral.rs` (5), `literal_polymorphism.rs` (3),
+`literal_constructors.rs`, `declaration_groups.rs`, `rank2_poly.rs`,
+`module_surface.rs` (2), `integer_constructors.rs`, `typeclass.rs`.
+Two module-level STATUS blocks that still described the files as fully ignored
+were rewritten to state what actually runs.
+
+MEASURED after the removal, twice in a row (no flakes): 56/56 binaries,
+**1722 passed, 0 failed, 27 ignored**.
+
+WHAT THE REMAINING 27 IGNORES ARE, split by what they can be blamed on — this
+matters because `Buffer`/`FixedBuffer`, `sine`, `lowpass`, `param` and
+`fromList` are rill EXTENSIONS and have no Haskell 2010 counterpart, so their
+failures are not conformance defects and must not be counted as such:
+
+* **19 are `FixedBuffer` arithmetic.** `Num`/`Fractional` for a buffer were
+  removed deliberately (a block of samples is a value, not a number), so these
+  tests assert an API that no longer exists: `no instance of `Num` for type
+  `FixedBuffer``. Owner decision needed — either reinstate a buffer algebra or
+  delete the tests; neither is a standard question.
+* **5 are rill-API surface** that has no Report counterpart: `sine`/`lowpass`
+  generators (`ir_tests::closed_caf_compiles`, `lower::tests::
+  non_folding_caf_in_builtin_param_is_error`), `from`/`fromList` with an arena
+  budget (`prelude_shadowing::benchmark_size_take_64_…`), and a CAF capture
+  through `bufferFromDouble` (`caf_free_variables::…`).
+* **1 is a conformance defect and is named here**: `literal_polymorphism::
+  stage_3_does_not_fire_inside_a_signature_constrained_body`
+  (`f :: Num a => a; f = 1 + 2` → `cannot resolve method `+` of `Num`: the
+  argument type is not concrete`) — OD-61/OD-63.
+* **2 others**: `types::infer::tests::a_reserved_primitive_is_not_reachable_
+  from_a_program` (`__gcd 4 6` is reachable — OD-152) and the `Buffer`-mutation
+  half of `numeric_kernels::compare_distinguishes_two_distinct_buffers`
+  (`value_cmp_ref` has no `(Buffer, Buffer)` arm — OD-3).
 
 | OD-135 | **A method whose class variable sits INSIDE a constructor was dispatched by the argument's HEAD, so a program whose input type the signature states outright was rejected.** `require_context_witness` (the signed-body check that a use of a class method is either granted by the context or true of a concrete type) was handed the SELECTOR ARGUMENT's type instead of the SOLVED CLASS VARIABLE. For `pair : (i, i) -> Int` the argument is `Tuple2 Int Int`, so the check asked the registry for `T Tuple2` — a type the program never mentions and no instance can ever declare — found nothing, and reported ``no instance of `T` for type `Tuple2` ``. What it had to ask is `T Int`, because `i` is what the class is over. Nothing about the program is under-determined: `f i :: Int -> Int = pair ((i, i))` fixes `i` to `Int` in the SIGNATURE, before any inference runs. GHC 9.10.3 compiles it and answers 1, its Core taking the dictionary straight from the signature (`pair $dT (x, x)`) with no lookup in the body at all. Two neighbouring shapes worked and misled the diagnosis: the same body WITHOUT a signature (`f i = pair ((i, i))`, where the type arrives from the call) and a direct `pair ((5::Int, 7::Int))`. The difference between them is only WHEN `i` becomes known, and Haskell 2010 §4.3.4 makes the answer independent of that. | `typeclass T i where { pair: (i, i) -> Int; } instance T Int where { pair b = 1; } instance T Bool where { pair b = 2; } f i :: Int -> Int = pair ((i, i)); main = f 5;` → REJECT ``no instance of `T` for type `Tuple2` `` at the body (GHC: `1`). Control: the same body without the signature compiles and answers `1`; `pair ((5::Int, 7::Int))` compiles. | **CLOSED 2026-11-15** — the witness check now solves the class variable from the selector through the method's own class-var pattern (`class_var_solved_ty`) and asks the registry about THAT, falling back to the argument's type only when the variable does not solve (an abstract one under a context, or an open structure before defaulting — the two cases the existing `open_structure` guard already judges). Pinned by `tests/dictionaries.rs::a_class_variable_inside_a_constructor_is_solved_from_the_signature`, which asserts all five shapes (signed `Int`, signed `Bool`, unsigned, and both direct calls) against GHC's answers; reverting the fix makes the two signed shapes fail while the other three keep passing, so the pin is on the fix and not on the prose. |
 > **Gate after OD-136: 1696/53** (`cargo test -r -p rill-lang --features dsp --no-fail-fast`,

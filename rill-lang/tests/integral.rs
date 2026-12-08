@@ -14,11 +14,11 @@
 //! The Report's equation is `fromIntegral = fromInteger . toInteger`, so this
 //! file also pins `toInteger`, the `Integral` method the composition needs.
 //!
-//! **STATUS: IGNORED.** `Integral`/`fromIntegral`/`toInteger` do not exist yet —
-//! this file is the specification of the task that adds them. Every test here
-//! fails with `unknown identifier`, which is the honest state, so they are
-//! marked `#[ignore]` rather than left red (a permanently red suite hides a real
-//! failure among them). Un-ignore each one as its construct lands.
+//! **STATUS: RUNNING.** `Integral`, `fromIntegral`, `fromInteger` and
+//! `toInteger` exist, and every test in this file passes. The file was once
+//! fully `#[ignore]`d while it served as the specification of the task that
+//! added them; the ignores are gone, so the tests now guard the behaviour
+//! instead of describing it.
 
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
@@ -44,7 +44,6 @@ fn err(src: &str) -> String {
 }
 
 #[test]
-#[ignore = "Integral/fromIntegral/fromInteger: not implemented — see the module note"]
 fn from_integral_bridges_two_numeric_types() {
     // GHC: `fromIntegral (1 :: Int) + (2.0 :: Double)` is `3.0`.
     assert_eq!(
@@ -64,7 +63,6 @@ fn from_integral_bridges_two_numeric_types() {
 }
 
 #[test]
-#[ignore = "Integral/fromIntegral/fromInteger: not implemented — see the module note"]
 fn a_direct_int_and_double_sum_is_still_rejected() {
     // The contrast the file exists for: no implicit coercion, so `fromIntegral`
     // is the ONLY way. A language that accepted this would make the test above
@@ -77,7 +75,6 @@ fn a_direct_int_and_double_sum_is_still_rejected() {
 }
 
 #[test]
-#[ignore = "Integral/fromIntegral/fromInteger: not implemented — see the module note"]
 fn from_integral_converts_between_the_integral_types() {
     // GHC: `fromIntegral (3 :: Int) :: Integer` widens exactly.
     assert_eq!(
@@ -98,7 +95,6 @@ fn from_integral_converts_between_the_integral_types() {
 }
 
 #[test]
-#[ignore = "Integral/fromIntegral/fromInteger: not implemented — see the module note"]
 fn to_integer_is_the_integral_method() {
     // GHC: `toInteger (3 :: Int)` is `3 :: Integer`; on `Integer` it is the
     // identity, which is what makes `fromIntegral = fromInteger . toInteger`
@@ -119,7 +115,6 @@ fn to_integer_is_the_integral_method() {
 }
 
 #[test]
-#[ignore = "Integral/fromIntegral/fromInteger: not implemented — see the module note"]
 fn from_integral_rejects_a_non_integral_argument() {
     // `Integral String` has no instance, so the constraint is unsatisfiable —
     // the error must be about the missing instance, not a silent conversion.
