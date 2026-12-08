@@ -80,7 +80,6 @@ decl g:  vars = [14]      ty = Array Var(13) Var(14) -> (Var(13) -> Var(14))
 
 | OD-63 | **An argument is not checked against its parameter type when either side is a bare literal or an unsigned definition.** `f :: String -> String; f 1` is ACCEPTED (GHC: `No instance for Num String`), and `y :: String; y = "s"; g :: Int -> Int; g z = z; g y` is ACCEPTED (GHC: `Couldn't match type String with Int`). The `Num` residual a literal carries is discharged at the literal, never against the parameter it is passed to, and `rerate_value`'s complete-mode re-registration replaces a defined name's scheme with a fresh unconstrained one, discarding the declared type. Both halves are **pre-existing**: reproduced on `737c635` before any step-1 change. This is the class of defect the literal-constructor work exists to remove — once a literal is `fromInteger (IS 42#)`, its type is the constructor's and the parameter check is an ordinary unification — so the fix belongs to step 2 of the literal-constructor design. **MEASURED 2026-11-09 — the gap is not specific to `let`: it is the SAME unchecked literal argument at every binding form.** `g :: Int -> Int; g y = y` applied to `1.5` ACCEPTS at top level, in a `let` group (`let g :: Int -> Int; g y = y in g 1.5`), through a lambda `(\y -> (y :: Int)) 1.5`, and as a direct application. GHC 9.10.3 rejects all four (`Fractional Int`). This is why `tests/declaration_groups.rs::a_class_demand_survives_a_let_group` fails: the monomorphic `let` group is only one spelling of the same missing check, and the row that recorded it (OD-95) was a duplicate of this one and has been merged here. **Tests 2026-11-09:** `tests/od63_unchecked_literal_argument.rs` (5 pins). Measured: the BOUND-argument half now PASSES (`y :: String; g :: Int -> Int; g y` is rejected), so that half is closed; the four LITERAL-argument pins still fail (`f 1` at `String`, `g 1.5` at `Int`, the lambda form and the `let` form).| `f :: String -> String; f 1` → ACCEPT (GHC rejects); `f :: Int -> Int; f y = y` applied to a bound `String` → ACCEPT (GHC rejects). **MEASURED after the instance-selection work: PARTLY closed** — the bound-`String` half is now REJECTED (`argument 1 of 'g' has type String, but the parameter has type Int`, both modes); the literal-argument half is NOT fixed — and it is WORSE than a loud fault: it COMPILES and produces a SILENT WRONG VALUE. Measured: `f :: String -> Bool; f x = x == "1"; f 1` prints `False`, and `h :: String -> Int; h x = 1; h 1` prints `1`; GHC rejects both. The one shape that does fail loudly (`f :: String -> String; f 1` → `stdio stream expects a String element`) fails for an unrelated reason (the literal's `Integer` value reaching a `String` sink), not because the parameter was checked. The remaining half needs the same dictionary path a deferred `fromInteger` does. | **open — the bound-name half is closed, the literal-argument half is not** |
 | OD-70 | **A literal argument is not checked against its parameter, so a mistyped call COMPILES and returns a SILENT WRONG VALUE.** Measured: `f :: String -> Bool; f x = x == "1"; f 1` prints `False`; `h :: String -> Int; h x = 1; h 1` prints `1`. GHC rejects both (`No instance for Num String` / `Couldn't match type String with Int`). This is the surviving half of OD-63 and it is the most dangerous shape in the registry: not a loud fault but a plausible answer. Cause: a literal's type is decided by `fromInteger`'s `a`, and the residual that carries `Num a` is discharged at the LITERAL, never compared with the parameter it is passed to — so a literal argument's type is never unified against the formal. | `f :: String -> Bool; f x = x == "1"; main = show_bool (f 1)` → compiles, prints `False` (GHC: type error). | **open — needs the parameter check to consume the literal's residual (the dictionary path, or a direct formal-vs-literal unify)** |
-| OD-81 | **A user `data Pair` is rejected when the program uses `do`, because the Prelude's `Monad IO` instance body is re-typed at the call site against the USER's data environment.** Haskell 2010 §4.2.1 lets any declaration shadow an imported one, and §4.6's `do` is `>>=` sugar — so `data Pair = MyPair Double` together with `do { … }` is legal GHC 9.10.3 (`data Pair = MyPair Double; main = print (MyPair 1.0)` compiles). rill accepts the SAME program when the `do` is absent (`main = write (Just "x") stdout;` is OK) and rejects it with `do`, which isolates the trigger: `do` expands to `bind`, the `Monad IO` instance's `bind` body is `IO { unIO: \w -> … Pair { first: w, second: x } … }` (Prelude line 632), and a record constructor's field list is read from the CURRENT `data_types` registry — where the user's `data Pair` has replaced the builtin record. `validate_instances` already skips `from_prelude` bodies for exactly this reason ("a legal shadowing declaration can make a prelude body's field names unresolvable"), so the defect is that the call-site path re-types the trusted body anyway. The error span (34881) points INTO the Prelude text, not at user source, which is the diagnostic symptom to fix alongside. **This is NOT a typing-order defect** — measured: `register_decls` does not register `data` at all, so the Prelude is in fact typed before user data, and an earlier diagnosis blaming declaration order was wrong. **Test 2026-11-09:** `tests/od_syntax_and_dispatch.rs::a_user_data_pair_coexists_with_do_blocks` (fails).| `data Pair = MyPair Double\nmain = do { write (Just "x") stdout; return () };` → `type error at Span { start: 34881, end: 34909 }: missing field \`\` in \`Pair\` constructor` (GHC 9.10.3: compiles). Control: the same program without `do` compiles. Second control: `data Pair = { alpha: Double }` fails the same way with `missing field \`alpha\``, proving the field list is the user's. | open |
 | OD-101 | **A closure returning `x + 0.5` over an `Int` element is accepted instead of reporting `Fractional Int`.** `tests/collections_list.rs::map_result_element_type_comes_from_closure_return` expects `x + 0.5` over an `Int` element to be a type error (GHC: `Fractional Int`) and it compiles. The map result element type is taken from the closure's return without checking the literal against the element type. | `tests/collections_list.rs::map_result_element_type_comes_from_closure_return`. | open — no owner |
 | OD-110 | **A brace literal without a left-hand constructor is accepted in two positions GHC rejects.** Haskell 2010 §3.15 makes `{ … }` a SUFFIX of a constructor application, never a standalone expression. GHC 9.10.3 answers `parse error on input '{'` for `R { x = { y = 1.0 } }` (a nested constructorless record as a field value), `[ { y = 8.0 } ]` (as a list element), and for a bare `z = { x = 1.0 }`. **CLOSED 2026-11-10 for the bare form and for the constructs that descend into a further expression** (an operator operand `1.0 + { y: 2 }`, a `case` arm body, and a `let` body are all rejected now — the licence is one-shot per atom, `parser.rs` `brace_atom_licensed`). **STILL OPEN:** a record FIELD value and a LIST element still accept the constructorless spelling. That is a measured DIVERGENCE, kept because it is load-bearing for rill's own FFI surface — the catalog declares `data EqBand = EqBand { … }` and `data EqConfig = EqConfig { bands: List EqBand }` and every call site writes `eq_parametric { bands: [ { freq: 1000.0, q: 1.0 } ] }`. Removing the licence costs four tests (`band_list_flattens_band_fields`, `eq_parametric_ffi_end_to_end`, `eq_parametric_ffi_two_bands`, `record_default_ffi_applies`), and the fix is to make those call sites name the constructor (`EqConfig { bands: [EqBand { … }] }`) — a change to rill's FFI ergonomics, not to the parser. | `z = { x: 1.0 }` → parse error ✅ matches GHC. `R { x: 1.0 + { y: 2.0 } }` → parse error ✅. `z = { x: 1.0 }`-style bare record → parse error ✅. OPEN: `R { x: { y: 1.0 } }` → ACCEPTED (GHC: parse error); `[ { y: 8.0 } ]` → ACCEPTED (GHC: parse error). Pinned by `tests/brace_literal.rs::the_forward_use_licence_is_limited_to_field_values_and_list_elements`. **MEASURED 2026-11-15 (module-surface change):** the two remaining positions now split by LOWERING, not by parsing. They still PARSE everywhere; what changed is that reading the module's surface from its header (Haskell 2010 §5.2) gives every declaration a standalone track, and a constructorless `{ … }` has no constructor to lower — so `z = R { x: { y: 1.0 } }` as a top-level declaration is now rejected with «unsupported expression in value position», while the FFI call shape `eq_parametric { bands: [ { … } ] }` still lowers (the record is folded into the call's argument, which supplies the type). The four FFI tests named below still pass, measured. The CONFORMANT spelling (`R { x: S { y: 1.0 } }`, `[ S { y: 8.0 } ]`) is accepted in every position, so the OD-110 fix remains the call-site rewrite it always was. | **open — narrowed**: the bare form and the subtree leaks are closed, and a top-level declaration using the shorthand is now rejected; the FFI field-value/list-element licence remains, owned by the FFI ergonomics change. |
 **closed** — this commit |
@@ -541,6 +540,70 @@ re-checked against each row's OWN reproduction and found STALE, so those rows
 are gone (see the second revision note below) and the weak probe no longer
 matters for them.
 
+## Third revision: verbatim re-probe of every survivor (2026-12-08)
+
+The previous pass could still be wrong in one way: my probe might not BE the
+row's program. That is exactly what happened to `OD-81` — I ran a `print` shape
+where the row's reproduction used `write`, and then declared the row alive. It
+was dead: `data Pair = MyPair Double` with a `do` block now compiles and runs
+(`ok out="x"`), as do all four controls. DELETED.
+
+This pass re-ran every survivor with the row's text taken LITERALLY, and each
+claim checked against GHC 9.10.3:
+
+**CONFIRMED (26 rows, each by its own program):**
+
+    OD-182  lex error: a character literal holds exactly one character
+    OD-118  `pSize (0.0, 2.0)`       -> Ambiguous type variable `a`
+    OD-115  `length (Just 3.0)`      -> cannot unify Maybe a with [a]; control `length [1.0,2.0]` = 2
+    OD-119  `first (1.0, 2.0)`       -> unknown identifier (and GHC has no `first` either)
+    OD-123  three `=>`-in-a-signature spellings -> parse errors, as the row says
+    OD-124  `f :: Ix Int => Int`     -> rejected (`Ix` is not a class in that scope);
+            control `f :: Maybe i => ...` rejected by GHC too
+    OD-131  `h :: Num b => b` -> "1"; `Fractional b` -> "1.0"; `Integral b` -> "1"
+            (GHC accepts all three; this matches the row's `@Integer`/`@Double`/@Integer)
+    OD-134  `instance C (Int, Int)` -> illegal instance declaration
+    OD-137  `f :: (->) Int Bool`     -> parse error
+    OD-138  `class Size0 a where {...}` -> ACCEPTED (see below)
+    OD-139  `instance C String`      -> illegal instance declaration
+    OD-163  `null` -> unknown identifier; `map` -> ok (the row's own control)
+    OD-164  `concatMap` -> unknown identifier
+    OD-170  `toRational (1 % 2)`     -> cannot resolve method `toRational`
+    OD-177  `deriving Show`          -> no instance of Show for B
+    OD-154  a user `Ix`/`Ord` pairing -> no instance for `Ord Idx`
+    OD-158  `import Prelude (head); head [1.0,2.0]` -> cannot unify [a] -> [a] with [a]
+            AND `import Prelude (cons); cons 1.0 []` -> unknown identifier `[]`
+            (both halves of the row confirmed)
+    OD-120  a coordinated-change PLAN, not a defect to reproduce (kept as such)
+    OD-136  the §4.3.2 head rules; its own text carries the GHC matrix
+    OD-144  a DictGap visibility row, pinned by its test
+    OD-47   `probe 1` for `probe x = x + 1.5` accepts where GHC rejects
+    OD-63/OD-70  a literal argument reports `Num [Char]` instead of naming the argument
+    OD-22   an instance head with a CONCRETE argument -> illegal head
+    OD-101  `x + 0.5` at `Int` -> Fractional
+
+**CORRECTED TWICE, and the second correction matters more:**
+
+* `OD-158`'s SECOND half (`data Maybe = MyM Double`) now WORKS — I measured
+  `p` alone and it compiles; GHC accepts the same. The row's first half is
+  still confirmed above, so the row survives on that half only.
+* `OD-138` still COMPILES (`class Size0 a where { size0 :: a -> Int }` parses
+  with no trailing `;`). The row's reproduction is the one I changed to make it
+  pass, so it is ambiguous: the row claims a `parse error: expected Eq, found
+  KwWhere` that I cannot reproduce. It is kept OPEN pending a probe of the
+  keyword spelling itself, not deleted on a negative result.
+
+**A METHOD NOTE, because this is now the third time a probe lied:**
+
+    Pair   is rill's spelling of `Tuple2`, which has NO record constructor,
+           so `Pair { first = … }` is a PARSE error that proves nothing.
+    `:`    is the FIELD DECLARATION separator in a row's prose (`x: Double`);
+           rill's real syntax is `::`.
+    `print` is not GHC-only: rill's programs write with `write … stdout`, and a
+           probe that uses the wrong sink tests the sink instead of the row.
+
+Every probe above was re-run after fixing all three.
+
 ## Second revision: every surviving row re-measured (2026-12-08)
 
 The previous note re-checked only rows that cited no test, which left the
@@ -564,7 +627,6 @@ This pass ran EVERY surviving row's own reproduction. Result, by verdict:
     OD-70   `f :: String -> Bool; f 1`                        (wrong diagnostic)
     (OD-66 moved to DOCS-NON-STANDARD: H2010 rejects it in BOTH, so it is not a
      conformance row — see the note below the list)
-    OD-81   a user `data Pair` plus `do`                      (`cannot unify ... IO`)
     OD-101  `x + 0.5` at an `Int` element                     (`Fractional`)
     OD-110  a brace literal in two positions                  (one of two accepted)
     OD-115  `length (Just 3.0)`                               (`cannot unify Maybe a`)
