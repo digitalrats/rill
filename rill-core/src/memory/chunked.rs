@@ -343,9 +343,18 @@ impl<T> ChunkedVec<T> {
     }
 
     /// Map a logical index to its (chunk, offset) pair.
+    ///
+    /// The bound is an `assert`, not a `debug_assert`: `at`/`at_mut` document
+    /// "panics when out of bounds", and the chunks are allocated in whole pages,
+    /// so an index past `len` but inside the last page's capacity would otherwise
+    /// return a slot the vector does not logically hold — a SILENT out-of-bounds
+    /// read in release, where the assertion is compiled out. MEASURED: `at(5)` on
+    /// a store of len 5 with 4-slot pages read chunk 1 offset 1 and returned a
+    /// value, so the release build disagreed with the documented contract while
+    /// the test (which ran the debug assertion) passed.
     #[inline]
     fn split(&self, i: usize) -> (usize, usize) {
-        debug_assert!(i < self.len, "index {i} out of bounds (len {})", self.len);
+        assert!(i < self.len, "index {i} out of bounds (len {})", self.len);
         (i >> self.bits, i & (self.chunk_cap - 1))
     }
 
@@ -382,7 +391,15 @@ impl<T> ChunkedVec<T> {
     /// ranges that never cross a chunk).
     #[inline]
     pub fn slab_slice(&self, start: usize, end: usize) -> &[T] {
-        debug_assert!(end <= self.len, "range end {end} exceeds len {}", self.len);
+        assert!(end <= self.len, "range end {end} exceeds len {}", self.len);
+        assert!(start <= end, "range start {start} exceeds end {end}");
+        // An EMPTY range has no chunk to span: `split` cannot be asked which one
+        // `end - 1` lives in, and answering with `start`'s chunk would claim a
+        // contiguous slice that is not there. A `RegionHandle` of len 0 reads
+        // through here, so this is an ordinary case, not a guard for a bug.
+        if start == end {
+            return &[];
+        }
         let (c, o) = self.split(start);
         let (c2, _) = self.split(end - 1);
         assert_eq!(c, c2, "range spans a chunk boundary");
@@ -395,7 +412,11 @@ impl<T> ChunkedVec<T> {
     /// Panics if the range spans a chunk boundary.
     #[inline]
     pub fn slab_slice_mut(&mut self, start: usize, end: usize) -> &mut [T] {
-        debug_assert!(end <= self.len, "range end {end} exceeds len {}", self.len);
+        assert!(end <= self.len, "range end {end} exceeds len {}", self.len);
+        assert!(start <= end, "range start {start} exceeds end {end}");
+        if start == end {
+            return &mut [];
+        }
         let (c, o) = self.split(start);
         let (c2, _) = self.split(end - 1);
         assert_eq!(c, c2, "range spans a chunk boundary");
@@ -463,6 +484,44 @@ mod tests {
     fn index_out_of_bounds_panics() {
         let s = store();
         let _ = s.at(5);
+    }
+
+    /// The bound is the vector's LOGICAL length, not the allocated page capacity.
+    ///
+    /// A `release` build compiles a `debug_assert!` out, so a bound written that
+    /// way lets an index past `len` but inside the last page read a slot the
+    /// vector does not hold — a silent out-of-bounds read, and the exact shape
+    /// this test caught: `store()` has len 5 over 4-slot pages, so `at(5)` landed
+    /// in chunk 1 offset 1 and produced a value in release while the debug test
+    /// passed. Reading past `len` must PANIC in every profile, which is also what
+    /// `at`/`at_mut`'s "panics when out of bounds" contract says.
+    #[test]
+    #[should_panic(expected = "index 5 out of bounds")]
+    fn index_past_len_panics_in_release_too() {
+        let s = store();
+        // `debug_assert` would let this through where the assertion is compiled
+        // out; a real assert cannot.
+        let _ = s.at(5);
+    }
+
+    /// `at_mut` carries the same contract, and a mutable out-of-bounds read is
+    /// worse: it hands out a `&mut` into a slot the vector does not hold.
+    #[test]
+    #[should_panic(expected = "index 5 out of bounds")]
+    fn index_past_len_panics_mutably_too() {
+        let mut s = store();
+        let _ = s.at_mut(5);
+    }
+
+    /// An EMPTY range is a valid slice, even though `end - 1` has no element to
+    /// name. A `RegionHandle` of len 0 reads through `slab_slice`, so a panic
+    /// here would make an empty region unusable.
+    #[test]
+    fn an_empty_slab_slice_is_empty() {
+        let s = store();
+        assert_eq!(s.slab_slice(2, 2), &[] as &[u64]);
+        assert_eq!(s.slab_slice(0, 0), &[] as &[u64]);
+        assert_eq!(s.slab_slice(5, 5), &[] as &[u64], "at len is still empty");
     }
 
     #[test]
