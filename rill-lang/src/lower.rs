@@ -30,6 +30,23 @@ fn contains_unresolved_vty(t: &ValueTy) -> bool {
     }
 }
 
+/// How many unresolved variables a type spelling carries.
+///
+/// One demand can be recorded more than once as its type gets solved (`m` free,
+/// then `m := Maybe`). The spelling with FEWER unknowns is the more informative
+/// statement of the same demand, and comparing these counts is how the more
+/// solved one is chosen — without depending on which channel, or which order,
+/// produced them.
+fn unresolved_count(t: &ValueTy) -> usize {
+    match t {
+        ValueTy::Var(_) | ValueTy::TyConVar(_) => 1,
+        ValueTy::TyConApp(_, args) => 1 + args.iter().map(unresolved_count).sum::<usize>(),
+        ValueTy::Con(_, args) => args.iter().map(unresolved_count).sum(),
+        ValueTy::Thunk(a, r) => unresolved_count(a) + unresolved_count(r),
+        ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => 0,
+    }
+}
+
 /// Match a concrete value type against a structural pattern that may contain
 /// fresh `Var` positions (a record's freshened field type), recording each
 /// fresh var → concrete-type binding positionally. A `TyConApp` pattern head
@@ -4514,7 +4531,111 @@ impl<'a> Lowerer<'a> {
                             // admits one: at least one numeric class and every
                             // class standard (§4.3.4 conditions 2 and 3). The
                             // candidates are the same list inference uses.
-                            let exp = match expected.cloned().or(recorded) {
+                            // AN HKT HEAD IS SOLVED BY THE DICTIONARY IN SCOPE.
+                            //
+                            // `return :: a -> m a` carries `m` in its RESULT, so
+                            // inside an instance body the expectation can be
+                            // `m a` with `m` still a VARIABLE
+                            // (`TyConApp(57, [Var 3])`, measured). A kind-`*`
+                            // class variable needs nothing beyond the
+                            // expectation; an HKT one can only be solved by the
+                            // dictionary this body is compiled against — and that
+                            // dictionary IS here: the enclosing instance's context
+                            // (`inlining_def`: `Monad -> Maybe`) or the slot being
+                            // built (`Arrow (MyKleisli Maybe)` with
+                            // `Monad -> Maybe` among its elements).
+                            //
+                            // GHC holds the same fact: `arr`'s body compiles once
+                            // against `$dMonad`, a parameter, and the instance is
+                            // chosen where `m` turns concrete. Reading the
+                            // transported dictionary is that rule, not a guess:
+                            // refusing it rejected a program GHC 9.10.3 compiles
+                            // (`tests::arrow::constraint_instance_resolves`).
+                            //
+                            // This is the SECOND half of the rule; the first is
+                            // which spelling counts as the expectation at all.
+                            //
+                            // `lifted = apply (arr (\x -> x * 2.0)) 3.0` lowers in
+                            // a track whose scheme is `Maybe Var(43)` — inference
+                            // did not refine it — while the evidence recorded for
+                            // the `arr` call is the SOLVED `Klei2 Maybe`. Taking
+                            // `expected` whenever it exists preferred the LESS
+                            // informed spelling, so the inlined body's `return`
+                            // saw `m` as a variable although the checker had
+                            // already decided `m := Maybe` (measured: the plan
+                            // holds `Arrow MyKleisli Maybe` while this site got
+                            // `Klei2 Var Var Var`).
+                            //
+                            // GHC has one constraint per call and it is solved;
+                            // the two spellings here are that same call seen
+                            // before and after solving. The more solved one wins,
+                            // and the comparison is by the TYPES, not by which
+                            // channel produced them — nor by the recording order,
+                            // which `dict_selections` does not promise to keep.
+                            //
+                            // Only a VAR-HEADED spelling is rewritten by the
+                            // dictionary lookup below; a concrete one is already
+                            // an answer and passes through untouched. Rewriting it
+                            // (or calling it "no expectation") is what broke
+                            // `Ratio` and `klass_variable_kinds` while this
+                            // landed.
+                            let expectation = match (expected.cloned(), recorded) {
+                                (Some(e), Some(r))
+                                    if contains_unresolved_vty(&e)
+                                        && unresolved_count(&r) < unresolved_count(&e) =>
+                                {
+                                    Some(r)
+                                }
+                                (Some(e), _) => Some(e),
+                                (None, r) => r,
+                            };
+                            let expectation = match expectation.as_ref() {
+                                Some(ValueTy::TyConApp(head, args)) => {
+                                    let known = self
+                                        .current_slot
+                                        .as_ref()
+                                        .and_then(|(_, _, _, elements)| {
+                                            elements
+                                                .iter()
+                                                .find(|(c, _, _)| c == &class_name)
+                                                .map(|(_, _, t)| t.clone())
+                                        })
+                                        .or_else(|| {
+                                            self.inlining_def
+                                                .as_ref()
+                                                .and_then(|m| m.get(&class_name).cloned())
+                                        })
+                                        // AN UNSOLVED ENTRY NAMES NO INSTANCE.
+                                        //
+                                        // A context carried down through
+                                        // inlining can still hold a variable
+                                        // (`Monad -> Var(64)`), which says only
+                                        // that the dictionary is not known HERE.
+                                        // Treating it as an answer turned the
+                                        // expectation into `Var(64)` and dropped
+                                        // the `m a` shape, so the call reported
+                                        // "the expected type is not concrete"
+                                        // (measured on the third pass over
+                                        // `tests::arrow::constraint_instance_resolves`).
+                                        .filter(|t| !contains_unresolved_vty(t));
+                                    match known {
+                                        // `m b` at `m := Maybe` is `Maybe b`:
+                                        // every argument of the application
+                                        // belongs to the constructor.
+                                        Some(ValueTy::Con(h, rem)) => {
+                                            let mut all = rem;
+                                            all.extend(args.iter().cloned());
+                                            Some(ValueTy::Con(h, all))
+                                        }
+                                        Some(other) => Some(other),
+                                        // No dictionary in scope: keep the
+                                        // expectation EXACTLY as it was.
+                                        None => expectation.clone(),
+                                    }
+                                }
+                                _ => expectation.clone(),
+                            };
+                            let exp = match expectation {
                                 Some(t) => t,
                                 None => {
                                     let classes: Vec<&str> = self
@@ -4663,7 +4784,12 @@ impl<'a> Lowerer<'a> {
                             // Constraint instance: bind head args from the
                             // expected container's leading args and discharge
                             // the constraints before inlining the body.
-                            self.bind_head_args_and_discharge(&class_name, &ty_name, &exp, *span)?;
+                            let (_, inst_constraints) = self.bind_head_args_and_discharge(
+                                &class_name,
+                                &ty_name,
+                                &exp,
+                                *span,
+                            )?;
 
                             let (params, body) = match self.method_body_fresh(
                                 &class_name,
@@ -4781,7 +4907,30 @@ impl<'a> Lowerer<'a> {
                             }
                             self.value_locals.push(scope);
                             self.value_local_ctors.push(ctor_scope);
+                            // THE BODY IS COMPILED AGAINST ITS INSTANCE'S CONTEXT.
+                            let solved_ctx: HashMap<String, ValueTy> = inst_constraints
+                                .iter()
+                                .filter_map(|(cclass, cvar)| {
+                                    let t = self
+                                        .head_arg_bindings
+                                        .iter()
+                                        .rev()
+                                        .find_map(|f| f.get(cvar))
+                                        .cloned()?;
+                                    Some((cclass.clone(), t))
+                                })
+                                .collect();
+                            let saved_inline = if solved_ctx.is_empty() {
+                                self.inlining_def.clone()
+                            } else {
+                                let mut merged = self.inlining_def.clone().unwrap_or_default();
+                                for (k, v) in solved_ctx {
+                                    merged.entry(k).or_insert(v);
+                                }
+                                self.inlining_def.replace(merged)
+                            };
                             let res = self.lower_value_expected(&body, Some(&exp));
+                            self.inlining_def = saved_inline;
                             self.value_locals.pop();
                             self.value_local_ctors.pop();
                             self.method_lifting.remove(&key);
