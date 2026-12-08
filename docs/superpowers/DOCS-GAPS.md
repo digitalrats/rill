@@ -101,70 +101,96 @@ main = 1.0;` → parse error (GHC accepts). Control: `instance C (Duo a b)` pars
 | ID | Capability | Reproduction | Status |
 |---|---|---|---|
 
-## Runtime typeclass dictionaries — planned, not implemented (stages 3–8)
+## Runtime typeclass dictionaries — NOT NEEDED, proven (2026-12-08)
 
-> **Design:** `docs/superpowers/specs/2026-10-25-rill-lang-runtime-dictionaries-design.md`
-> §3.7 "Migration order". **Plan:** `docs/superpowers/plans/2026-10-25-rill-lang-dictionaries-stage1.md`.
->
-> Stages 0–2 of §3.7 are **done** (type-system groundwork: `Expr::Annot`,
-> `ValueTy::Dict`, `Scheme.constraints`, `dict_selections`, constrained bodies
-> typed under a given constraint; and the runtime value: `Value::Dictionary`,
-> `DictSlot`, every RC walker). **Dispatch is still the OLD model** — a
-> constrained definition is still specialised and β-reduced per call site, and
-> **nothing constructs a dictionary at runtime**.
->
-> There is ONE body-typing path (`infer_def_body`): a class-constrained
-> definition and an unconstrained one differ only in that the former has a
-> non-empty GIVEN context. Installing the given witnesses, saving the residual
-> store, installing and restoring the signature's rigid provenance, and keeping a
-> given variable's demands inside the body while every other demand travels to the
-> enclosing group are all no-ops when that context is empty. They were two
-> functions until this merge, and that split is how OD-55 held:
-> `discharge_def_constraints` and the signature's rigidity existed on the
-> constrained side only.
->
-> The following are **planned but NOT implemented**. Each is open work, not an
-> accepted behaviour: until it lands, the monomorphisation model below is what
-> actually runs.
+> Formerly "planned, not implemented (stages 3–8)". That framing was wrong in
+> both directions: the stages were never going to be needed, and the description
+> of what exists was itself out of date. This section now records the
+> MEASUREMENT that settles it.
 
-| Stage (§3.7) | Planned capability | State today |
-|---|---|---|
-| **3** | **Dictionary construction at seat** — build one dictionary per *used* `(class, type)` pair during `WorldState::seat`, into a `Vec<ArenaRef>` table on the world (design §3.2). | **Not implemented.** No dictionary is ever constructed by the compiler; `Value::Dictionary` exists only for hand-built test values. |
-| **4** | **Dictionary parameters** — a polymorphic function takes one extra leading parameter per constraint (`f :: Num a => a -> a` elaborates to `\dict -> \x -> …`), driven by the `TypedProgram.dict_selections` table. | **Not implemented.** `dict_selections` is recorded by inference and **read by nobody**; lowering still re-derives dispatch from signatures and β-reduces a specialised body per call site. |
-| **5** | **Slot projection** — a method call projects a slot from a dictionary instead of inlining a body; deletes `instantiate_method` and `lower_primitive_method` (design §3.4). | **Not implemented.** Both paths are live and are what runs today. |
-| **6** | **Method-as-value selectors** — `fold (+)` is a closure over `(dict_ref, slot)` from one generated selector fragment per `(class, method)`; deletes `lower_method_value` and `lower_operator_value` (design §3.8). | **Not implemented.** Both paths synthesise AST per call site (`$op_a`/`$prim_a` names) and are what runs today. |
-| **7** | **Superclass projection** — a superclass method resolves through `supers[i]` with no signature pattern-matching at lowering (design §3.3, §3.5). | **Not implemented at runtime.** `supers` is walked by the RC walkers but never populated by the compiler; inference records a `Dict(g)` evidence for superclass resolution, and lowering still uses `class_var_solved_ty`-style pattern matching. |
-| **8** | **Literals as `fromInteger`** — numeric literals elaborate to `fromInteger dict n` / `fromRational dict …`, with defaulting, making `1 + 1.0 == 2.0` and `(1::Int) + 1.0` a type error follow from the model (design §3.6). | **Not implemented.** Literals are typed and lowered by the existing scalar rules; there is no `fromInteger` instruction and no defaulting pass. |
-| **8** | **Delete the five lowering paths** — `ConstrainedDef` + `lower_constrained_apply_site`, `instantiate_method`, `lower_method_value`, `lower_operator_value`, `lower_primitive_method` gone, grep-proven (design §3.4, acceptance criterion 8). | **Not implemented.** All five are present and live. |
+**The conclusion: a dictionary never has to reach the runtime.** A class method
+is chosen statically and compiled to a fragment; the fragment is then called
+like any other function. Nothing at run time selects an instance, so nothing at
+run time needs a table of instances. GHC agrees and says so in its own Core:
+`$fShowDouble`, `$fNumDouble`, `$fArrowMyKleisli` are BINDINGS, and the call site
+is `arr ($fArrowMyKleisli $fMonadMaybe) …` — the choice of instance is decided
+where the program is typed, and the dictionary is an argument of a
+compile-time-generated function, not a value that exists at run time.
+
+**Measured in rill, on the compiler's own artefacts:**
+
+| Claim | Measurement |
+|---|---|
+| A dictionary never reaches execution | `Value` has NO `Dictionary` variant at all (`arena.rs`: `Int`, `Double`, `String`, `Sum`, `Callable`, `List`, `Map`, `Set`, `Array`, `Bytes`). There is nothing to carry. |
+| No runtime instruction loads one | `ValueLoadDict` / `ValueLoadDictSlot` appear **nowhere** in `ir.rs`, `interp.rs` or `lower.rs` (grep: zero hits). |
+| The interpreter has no dictionary arm | `interp.rs`'s only mentions are `dicts: Vec::new()` in four `Ir` literals (an empty COMPILE-TIME table), plus TWO comments describing a `Dictionary` clone/compare shape that the code no longer has — the arms are `_ => v.clone()` and `_ => kind_rank(a).cmp(...)`. Dead commentary, not an execution path. |
+| `Ir.dicts` is a COMPILE-TIME table | Its only readers are the compiler (`pending_dicts`, `dict_for`, `dict_slot_available`) and the tests that inspect the plan (39 in `dictionaries.rs`, 1 each in `numeric_tracks.rs`, `od68_derived_context.rs`, 2 in `typeclass.rs`). |
+| Dispatch is still static | A method call selects a body at lowering (`dict_for` → slot → fragment) and β-reduces or applies it. `dict_selections` is recorded by inference and read by lowering to choose the body — it is not a runtime value. |
+
+So stage 3 ("construct one dictionary per used pair at seat") has no consumer: a
+`Vec<ArenaRef>` table on the world would exist only to be looked at by nothing.
+Stage 4 ("a dictionary parameter"), stage 5 ("slot projection"), stage 6
+("method-as-value selectors"), stage 7 ("superclass projection") and stage 8
+("literals as `fromInteger`") are all ways to ROUTE a dictionary to a call. Once
+the caller's instance is known where the call is compiled, there is no route left
+to take — which is what the compiler already does.
+
+**What the stages were mistaken for.** The observed defects are real, but they are
+not "missing runtime dictionaries":
+
+* a method whose class variable is fixed by an ENCLOSING context rather than by
+  this call's arguments needed the dictionary that inference already computed to
+  be consulted at the point of lowering — measured and closed in the OD-179 work
+  (the plan held `Arrow MyKleisli Maybe` while lowering used an abstract
+  `Var Var Var`);
+* a dictionary that cannot be built at all must be REPORTED, not silently
+  half-filled — that is `DictGap`, and it is the subject of OD-144;
+* `DictDesc`/`DictSlot` remain useful as the COMPILE-TIME representation of "one
+  body per method of an instance", which is exactly what `Ir::dicts` is.
+
+**What this means for the listed sub-items**, which are consequently withdrawn:
+
+| Former item | Verdict |
+|---|---|
+| Stage 3 — dictionary construction at seat | NOT NEEDED. No runtime consumer exists, by construction. |
+| Stage 4 — dictionary parameters | NOT NEEDED. The instance is chosen where the call is typed; a parameter would carry a value nothing reads. |
+| Stage 5 — slot projection, delete `instantiate_method`/`lower_primitive_method` | NOT NEEDED as stated. Those paths choose a body statically, which is the whole job. Any remaining duplication is an internal-tidiness question, not a dictionary one. |
+| Stage 6 — method-as-value selectors | NOT NEEDED. `fold (+)` builds a closure over a statically known body; a `(dict_ref, slot)` pair would be a reference to a value that does not exist at run time. |
+| Stage 7 — superclass projection | NOT NEEDED at runtime. `supers` is compile-time structure; the SUPERCLASS body is selected the same way as any other. |
+| Stage 8 — literals as `fromInteger dict n` | NOT NEEDED in that form. Literal elaboration and defaulting are type-level decisions (§4.3.4), already implemented in inference. |
+| `supers` heap-cloned in `pool_clone_value` | NOT APPLICABLE: no dictionary value is ever cloned, because no dictionary value is ever made. |
+| Six `KernelId` variants with no IR instruction | Still REAL, but a different question: they are primitives a program can name (`negate`, `signum`, `abs`, `recip`, `compare`, `fromInteger`). Whether each has an instruction is about the kernel surface, not about dictionaries. Tracked separately. |
+
+> **If a future change does introduce a runtime dictionary value**, this section
+> is the specification of what it would have to be for: something at run time
+> that SELECTS a body. Today nothing does.
 
 ### Declared-but-unimplemented `KernelId` variants
 
 `rill-lang/src/arena.rs` declares the whole primitive-operation surface so the
 slot layout is stable, but **six variants have no IR instruction** and cannot be
-executed (design §3.9 puts the instructions in scope for this model):
+executed. This is a KERNEL-SURFACE question — each is a primitive a program can
+name — not a dictionary one:
 
 | Variant | Blocked on |
 |---|---|
 | `KernelId::Compare` | `ValueCompare3` (or a `-1/0/1` `ValueCompare`) — must keep the total order (`value_cmp_ref`: NaN greatest, NaN == NaN) |
 | `KernelId::Negate` | a scalar `ValueUnOp` — buffers already have `UnOp::Neg` |
 | `KernelId::Signum` | a `ValueUnOp` variant |
-| `KernelId::FromInteger` | `ValueFromInteger` — **mandatory for literal elaboration (stage 8)** |
+| `KernelId::FromInteger` | `ValueFromInteger` |
 | `KernelId::Recip` | `ValueRecip` (`recip x = 1/x`) |
 | `KernelId::Abs` (scalar) | a scalar `ValueUnOp` — the buffer form (`ValueBufferUn`) already exists |
 
 `Eq`/`Ne`/`Lt`/`Gt`/`Le`/`Ge` and `Add`/`Sub`/`Mul`/`Div` map to existing
 instructions and do execute.
 
-### `supers` is heap-cloned in `pool_clone_value`
+### `supers` is heap-cloned in `pool_clone_value` — WITHDRAWN
 
-`interp::pool_clone_value`'s `Value::Dictionary` arm clones `supers` with
-`Vec::clone` — a **heap allocation** — rather than serving it from the arena's
-buffer pool the way `Record`/`Sum`/`List`/`Set`/`Array` do. There is no pool arm
-for `supers`, and adding one needs a matching `detach_payload` arm so the pool's
-take/put pair stays symmetric (the invariant
-`arena::tests::array_clone_pooled_preserves_shape` pins for arrays). Not an RT
-defect today because no dictionary is cloned on the execution path yet (stage 3
-introduces that); it becomes one when dictionaries are constructed at seat.
+This subsection described `Value::Dictionary`'s `supers` arm. That variant does
+not exist in `Value` (`arena.rs`: `Int`, `Double`, `String`, `Sum`, `Callable`,
+`List`, `Map`, `Set`, `Array`, `Bytes`), so there is no `supers` field to clone
+and no pool arm to add. Withdrawn together with the stages it belonged to — see
+the section above.
 
 ## `Thunk` is a binary arrow (2026-11-05) — CLOSED
 
