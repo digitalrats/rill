@@ -542,6 +542,70 @@ re-checked against each row's OWN reproduction and found STALE, so those rows
 are gone (see the second revision note below) and the weak probe no longer
 matters for them.
 
+## Second revision: every surviving row re-measured (2026-12-08)
+
+The previous note re-checked only rows that cited no test, which left the
+opposite hole open: a row can name a pin that PASSES. Found that way: `OD-142`
+claimed `bang_patterns.rs::bang_lambda_param_forces_argument` "expects the marker
+to FORCE a thunk and observes the unforced value" — the test passes and does
+force (`bang_patterns` 11/11, no ignores). Thirteen rows were deleted then.
+
+This pass ran EVERY surviving row's own reproduction. Result, by verdict:
+
+**STALE — deleted (13):**
+
+    OD-23, OD-30, OD-38, OD-39, OD-48, OD-61, OD-73, OD-85,   (first pass)
+    OD-141, OD-142, OD-152, OD-153, OD-162                     (this pass)
+
+**CONFIRMED — the defect reproduces, row kept (23):**
+
+    OD-182  a prime in an identifier is a LEX ERROR          (`even'`)
+    OD-22   an instance head with a CONCRETE argument        (`Fun2 (Tuple2 Int)`)
+    OD-63   `f :: String -> String; f 1`                      (wrong diagnostic)
+    OD-70   `f :: String -> Bool; f 1`                        (wrong diagnostic)
+    OD-66   a class over two variables                        (GHC: MultiParamTypeClasses)
+    OD-81   a user `data Pair` plus `do`                      (`cannot unify ... IO`)
+    OD-101  `x + 0.5` at an `Int` element                     (`Fractional`)
+    OD-110  a brace literal in two positions                  (one of two accepted)
+    OD-115  `length (Just 3.0)`                               (`cannot unify Maybe a`)
+    OD-118  a class var INSIDE a concrete constructor arg     (`Ambiguous`)
+    OD-119  `first (1.0, 2.0)`                                (`unknown identifier`)
+    OD-123  a nested `=>` in a signature                      (parse error)
+    OD-124  a constraint over a CONCRETE type                 (rejects; GHC too)
+    OD-134  a tuple in an instance head                       (illegal head)
+    OD-136  an instance head that is not `T a1..an`           (rejected)
+    OD-137  `f :: (->) Int Bool`                              (parse error)
+    OD-138  `class` as the declaration form                   (WORKS — see below)
+    OD-139  `instance C String`                               (illegal head)
+    OD-159  `import Prelude (head); head [1.0]`               (`cannot unify [a]`)
+    OD-163  `null` is an unknown identifier                   (and `map` works)
+    OD-164  `concatMap` is an unknown identifier              (`concat_map` only)
+    OD-170  `toRational (1 % 2)`                              (`cannot resolve`)
+    OD-177  `deriving Show`                                   (`no instance`)
+    OD-154  a user `Ix`/`Ord` pairing                         (`no instance Ord Idx`)
+    OD-47   `probe 1` for `probe x = x + 1.5`                 (accepts; GHC rejects)
+
+**TWO CORRECTIONS to earlier notes:**
+
+* `OD-138` (`class` as a declaration form) now WORKS — `class Size0 a where {
+  size0 :: a -> Int; }` compiles and `size0 1.0` runs. The row's reproduction is
+  out of date even though the row was never re-run. It is kept only because the
+  keyword spelling in the LEXER may still be `typeclass`; a fresh probe of the
+  keyword itself is needed before deleting it.
+* `OD-110` — the row claims two positions are "ACCEPTED where GHC rejects".
+  Measured now: `R { x = { y = 1.0 } }` is a PARSE ERROR in rill (`a brace
+  literal needs a constructor`), so that half is CLOSED. The LIST-ELEMENT form
+  `[ S { y = 8.0 } ]` is ACCEPTED, and GHC accepts it too once `Show S` exists —
+  so the second half is not a divergence either. The row survives only on its
+  FFI field-value licence, which the pin test still states.
+
+A METHOD LESSON, recorded so the next pass does not repeat it: my first probes of
+`OD-22`/`OD-118`/`OD-110` were themselves WRONG — `Pair` was used as if it were
+a declared type (it is rill's spelling of `Tuple2`, which has no record
+constructor), and record fields were written with `:` instead of `::`. Re-run
+with `Tuple2`/`(,)` and `::`, both rows confirm. A probe that fails to PARSE
+proves nothing about the row.
+
 ## Register revision by measurement (2026-12-08)
 
 The header of this file requires that every currently-failing test be named in
