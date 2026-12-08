@@ -12939,7 +12939,36 @@ fn infer_apply_impl_scoped(
                 );
                 let cv_var = ctx.fresh_id();
                 if exp_is_open {
-                    if let ValueTy::Var(id) = resolved_exp2 {
+                    // A CONSTRAINT ON A PARTIALLY APPLIED CLASS VARIABLE IS
+                    // STILL A CONSTRAINT.
+                    //
+                    // `return :: a -> m a` with an expectation of `m a` leaves
+                    // the class variable as the HEAD of an application —
+                    // `TyConApp(m, [a])`, not a bare `Var`. Recording only the
+                    // bare form meant NO residual existed, so nothing carried
+                    // the `Monad m` demand to the stage that solves `m`.
+                    //
+                    // MEASURED on `data Box m a = Box (a -> m a); probe = case
+                    // (Box (\x -> return x)) of { Box k -> case k 3.0 of {
+                    // Just v -> v; Nothing -> 0.0 } }`: the trace at this
+                    // decision reads
+                    //   resolved=TyConApp(3, [Var(4)]) head_var=Some(3)
+                    // and the program ended with `dict_selections = []` and a
+                    // lowering refusal, while inference itself answered
+                    // `probe :: Double` — i.e. `m := Maybe` WAS derived by the
+                    // later `case`, but no record told lowering so. GHC 9.10.3
+                    // compiles the same program and its Core keeps
+                    // `return $fMonadMaybe`.
+                    //
+                    // This mirrors the `None`-expectation arm below, which was
+                    // already fixed for exactly the same reason (`arr :: (b ->
+                    // c) -> a b c` leaves `a` as an application head).
+                    let head_var = match &resolved_exp2 {
+                        ValueTy::Var(id) | ValueTy::TyConVar(id) => Some(*id),
+                        ValueTy::TyConApp(f, _) => Some(*f),
+                        _ => None,
+                    };
+                    if let Some(id) = head_var {
                         ctx.residual.push(Residual {
                             class: class_name.clone(),
                             var: id,
