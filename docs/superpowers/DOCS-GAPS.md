@@ -189,9 +189,9 @@ are present and executing. There is no leftover `KernelId` work, and the three
 comments naming it are the only trace.
 
 **What this does NOT claim:** that every §9 Prelude operation is reachable. That
-is a separate question with its own rows (OD-163 for the absent names, OD-164 for
-the non-standard spellings); a name can be missing from the Prelude surface while
-every instruction it would need exists.
+is a separate question with its own row (OD-163 for the absent names); a name
+can be missing from the Prelude surface while every instruction it would need
+exists.
 
 ### `supers` is heap-cloned in `pool_clone_value` — WITHDRAWN
 
@@ -571,11 +571,10 @@ prose descriptions.
 | OD-158 | ok | ok | agree |
 | OD-159 | `Not in scope: IO` | `cannot unify [a]` | agree (both reject) |
 | **OD-163** | **ok** | **`unknown identifier log`** | **DIVERGE** |
-| **OD-164** | **ok** | **`unknown identifier concatMap`** | **DIVERGE** |
 | **OD-170** | **ok** | **`unknown identifier realToFrac`** | **DIVERGE** |
 | **OD-177** | **ok** | **`no instance of Show for B`** | **DIVERGE** |
 
-**10 agree, 8 diverge** among the rows that survive; eight more agreed and were
+**10 agree, 7 diverge** among the rows that survive; eight more agreed and were
 since proved stale, so their rows were deleted (see below). A row that AGREES on its reproduction is not thereby
 proved closed — several of those probes are weaker than the row's own
 reproduction, and the table below says which. The divergence list is the part
@@ -605,7 +604,6 @@ The eight DIVERGING, and what each proves — plus one CORRECTION:
   identifier. The row's own reproduction (`even`/`odd`) is untested by this
   probe.
 * `OD-163` — `log`: GHC accepts, rill `unknown identifier`.
-* `OD-164` — `concatMap`: GHC accepts, rill `unknown identifier`.
 * `OD-170` — `realToFrac`: GHC accepts, rill `unknown identifier`.
 * `OD-177` — `deriving Show`: GHC accepts and prints `B 1.0`, rill `no instance
   of Show for B`.
@@ -647,7 +645,6 @@ claim checked against GHC 9.10.3:
     OD-138  `class Size0 a where {...}` -> ACCEPTED (see below)
     OD-139  `instance C String`      -> illegal instance declaration
     OD-163  `null` -> unknown identifier; `map` -> ok (the row's own control)
-    OD-164  `concatMap` -> unknown identifier
     OD-170  `toRational (1 % 2)`     -> cannot resolve method `toRational`
     OD-177  `deriving Show`          -> no instance of Show for B
     OD-154  a user `Ix`/`Ord` pairing -> no instance for `Ord Idx`
@@ -721,7 +718,6 @@ This pass ran EVERY surviving row's own reproduction. Result, by verdict:
     OD-139  `instance C String`                               (illegal head)
     OD-159  `import Prelude (head); head [1.0]`               (`cannot unify [a]`)
     OD-163  `null` is an unknown identifier                   (and `map` works)
-    OD-164  `concatMap` is an unknown identifier              (`concat_map` only)
     OD-170  `toRational (1 % 2)`                              (`cannot resolve`)
     OD-177  `deriving Show`                                   (`no instance`)
     OD-154  a user `Ix`/`Ord` pairing                         (`no instance Ord Idx`)
@@ -788,7 +784,7 @@ reports `no instance of Num for [Char]` where it must report the argument),
 `OD-114`, `OD-115`, `OD-123` (a nested `=>` in an argument type is a parse
 error), `OD-124`, `OD-137` (`(->)` in a type is a parse error), `OD-138`,
 `OD-139`, `OD-140`, `OD-158`, `OD-163` (`log`, `floor`, `ceiling` are unknown
-identifiers), `OD-164` (`concatMap` unknown), `OD-170`, `OD-177`, `OD-129`.
+identifiers), `OD-170`, `OD-177`, `OD-129`.
 
 **A BROKEN CITATION FOUND AND CORRECTED:** `OD-146` claimed to be pinned by
 `tests/stack_depths.rs::{…}` — neither that file nor those functions exist in
@@ -857,8 +853,7 @@ probe = cons 1.0 [];` → `unknown identifier `[]``; `import Prelude (head)
 probe = head [1.0];` → `cannot unify value type [a] -> [a] with [a]` (the constructor is missing, so `[1.0]` does not become a list). Control: the same programs with NO selective import compile, and GHC accepts the selective-import form. | open — owner: rill-lang (parser + registry). The fix is to make `[]`, `:` and `()` built-in syntax that never depends on scope, which is a compiler-wide change (desugar, inference, lowering all currently NAME them). **Deliberately deferred** by the user: unrelated to the current defect set, and touching the whole compiler. |
 | OD-159 | **A body inlined from another module resolves its free names in the CALLER's scope instead of its OWN (§5.5.2/§5.5.3), so narrowing an import breaks every Prelude body that calls a helper.** §5.5.3 makes this explicit: a module must be closed, but «entities that the compiler requires for type checking … need not be imported if they are not mentioned by name», and an inlining site is famously NOT a scope. `Expr::Ref` already carries an `owner` for exactly this reason (see the comment at `lower.rs` `lookup`), and inference was fixed for the SCHEME lookup (`declaring_module_visible_from`), but LOWERING still resolves a body's constructors and helpers through the program's own imports. | `import Prelude (head)
 probe = head [1.0];` → `unknown identifier cons` (head's body is `cons`-based). After the scheme fix the message becomes `cannot unify [a] -> [a] with [a]`, i.e. the constructor itself is now missing — the same defect one layer down. GHC accepts both forms. | open — owner: rill-lang (lowering). Deferred with OD-158: both are consequences of "names are scoped by the module that USES them rather than the module that DECLARES them", and fixing either in isolation leaves the other blocking. |
-| OD-163 | **Fifty-one of §9's Prelude names are ABSENT from rill, so the Prelude is not Haskell 2010's Prelude.** Measured by referencing each name as a VALUE from a program (`probe = <name>;`) and requiring a compile: all 51 fail. The list is the whole `PreludeList` remainder plus the `Prelude` footer — `$`, `=<<`, `$!`, `!!`, `^^`, `concatMap`, `concat`, `unwords`, `splitAt`, `replicate`, `cycle`, `foldr`, `foldr1`, `scanl`, `scanr`, `last`, `init`, `null`, `zip`, `zip3`, `zipWith`, `unzip`, `lookup`, `lines`, `words`, `unlines`, `and`, `or`, `any`, `all`, `elem`, `notElem`, `sum`, `product`, `maximum`, `minimum`, `takeWhile`, `dropWhile`, `span`, `break`, `mapM`, `sequence`, `maybe`, `either`, `curry`, `uncurry`, `until`, `asTypeOf`, `error`, `undefined`, `seq`. rill does have `map`, `filter`, `foldl`, `head`, `tail`, `length`, `cons`, `concat_map` (non-standard spelling, see OD-164), `append_list`, `concat_string`. | `probe = null;` → `unknown identifier null`; same for all 51. Control: `probe = map;` compiles. | open — owner: rill-lang (prelude surface). Under AGENTS.md ("a missing construct needed to implement the task is part of the task") these are not optional: §9 defines them, `Data.List` only generalises some of them (`genericLength` etc.), and no test can pin §9 conformance while they are absent. |
-| OD-164 | **Four names rill exports are NON-STANDARD spellings of operations §9 spells differently, and the standard spelling is missing.** `concat_map` ≈ `concatMap` (§9.1 `PreludeList`), `append_list` ≈ `(++)`, `concat_string` ≈ `(++)` on `[Char]`, `cons` ≈ `(:)` (§3.7 built-in syntax). Recorded because the rule added to `AGENTS.md` this session makes a misspelled standard name a defect, not an "ext=rill extension": the rill spelling may exist as an alias but may never be the only name. | `:i concatMap` → `Not in scope: 'concatMap'` in GHC; rill has `concat_map` only. GHC `(++)`/`(:)` exist and rill carries the operations under `append_list`/`cons` in `PRELUDE_REEXPORTS`, which makes those names collide with a program's own definition where the standard would not. | open — owner: rill-lang (prelude surface). `append_list`/`concat_string` are the monomorphic bodies `(++)` desugars to and should become non-exported helpers; `cons` is `(:)`'s implementation. |
+| OD-163 | **Fifty of §9's Prelude names are ABSENT from rill, so the Prelude is not Haskell 2010's Prelude.** Measured by referencing each name as a VALUE from a program (`probe = <name>;`) and requiring a compile: 50 of the original 51 fail (`concatMap` was the 51st and now resolves — OD-164). The list is the whole `PreludeList` remainder plus the `Prelude` footer — `$`, `=<<`, `$!`, `!!`, `^^`, `concatMap`, `concat`, `unwords`, `splitAt`, `replicate`, `cycle`, `foldr`, `foldr1`, `scanl`, `scanr`, `last`, `init`, `null`, `zip`, `zip3`, `zipWith`, `unzip`, `lookup`, `lines`, `words`, `unlines`, `and`, `or`, `any`, `all`, `elem`, `notElem`, `sum`, `product`, `maximum`, `minimum`, `takeWhile`, `dropWhile`, `span`, `break`, `mapM`, `sequence`, `maybe`, `either`, `curry`, `uncurry`, `until`, `asTypeOf`, `error`, `undefined`, `seq`. rill does have `map`, `filter`, `foldl`, `head`, `tail`, `length`, `concatMap` (§9.1 spelling, OD-164 closed), and `(++)`/`(:)`. | `probe = null;` → `unknown identifier null`; same for all 51. Control: `probe = map;` compiles. | open — owner: rill-lang (prelude surface). Under AGENTS.md ("a missing construct needed to implement the task is part of the task") these are not optional: §9 defines them, `Data.List` only generalises some of them (`genericLength` etc.), and no test can pin §9 conformance while they are absent. |
 | OD-177 | **`deriving Show` produces NO instance: `Show` is not a derivable class in rill at all.** `data B = B Double deriving Show; show (B 1.0)` is refused with `no instance of 'Show' for type 'B'`, while `Eq`/`Ord` derive correctly from the same clause. GHC 9.10.3 accepts it (§11.2 derives `Show` for any `data`, and §11.1 lets a lone class be written without parentheses). The generator is `TypeEnv::derived_bodies`, whose FIRST line is `if !matches!(class, "Eq" \| "Ord") { return HashMap::new(); }` — so a `Show` clause is parsed, recorded, and then silently produces an EMPTY body map: the instance exists with no methods, and every `show` on the type is unresolvable. `derivable_classes_for` does return `Show` when the clause asks for it, so the defect is one gate below, in the body generator. | Measured via `compile` (so `main` is exported and its body IS lowered; an unexported declaration gets no track and would have passed VACUOUSLY — that is the trap in this area): — `data B = B Double deriving Show; show (B 1.0)` → `no instance of 'Show' for type 'B'` — the same for a NULLARY `data B = A \| C deriving Show`, for an `Int` field, and for two fields: the class never derives, whatever the shape — `deriving (Show)`, `deriving Show`, `deriving (Show, Eq)` and `deriving (Eq, Show)` all fail IDENTICALLY, so the parenthesised/single-class spellings and clause order are not the variable — `data B = B Double deriving Eq; B 1.0 == B 1.0` → OK, and a hand-written `instance Show B where { show (B x) = show x; }` → OK, so `Show` itself and the dispatch path work; only the DERIVER omits it — GHC 9.10.3 compiles `data B = B Double deriving Show; print (B 1.0)` (measured). `data B = B Double` with NO clause + `==` IS correctly refused (`No instance for 'Eq B'` on GHC too), so the absence of an automatic derivation is not a defect. | open — owner: rill-lang (types/ty.rs: `derived_bodies` + `generated_eq_ord_body`). `Show`'s derived body is a real template over the constructor names and each field (`show (B x) = show x`, GHC's `showsPrec` form), so this is a generator to WRITE, not a flag to flip. |
 
 data Box m a = Box (a -> m a)
