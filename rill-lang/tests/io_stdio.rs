@@ -81,13 +81,13 @@ main = do {
 
 #[test]
 fn to_list_drains_stdin() {
-    // `toList :: InputStream a -> IO (List a)` on the cursor-backed console
+    // `readAll :: InputStream a -> IO (List a)` on the cursor-backed console
     // input: it pulls every line through the normal read path, then reports
     // EOF. `stdin` is spent afterwards (a subsequent read yields `Nothing`).
     let src = r#"
 show_mb m = case m of { Nothing -> "eof"; Just x -> x };
 main = do {
-    ys <- toList stdin;
+    ys <- readAll stdin;
     write (Just (foldl (\acc -> \x -> acc ++ x) "" ys)) stdout;
     z <- read stdin;
     write (Just (show_mb z)) stdout;
@@ -123,12 +123,12 @@ ref = runST (do {
 
 main = do {
     xs <- fromList (map (\x -> x * 2.0) [1.0, 2.0, 3.0]);
-    ys <- toList xs;
+    ys <- readAll xs;
     write (Just ("sum-ish: " ++ (show (ref :: Double)))) stdout;
     return ()
 };
 "#;
-    // `ys` is drained by `toList` for the memory-stream round-trip but not
+    // `ys` is drained by `readAll` for the memory-stream round-trip but not
     // rendered: the spec's `show ys` needs list rendering, which is out of
     // scope here, so the scalar `runST` result is the observable payload.
     //

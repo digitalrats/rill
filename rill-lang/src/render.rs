@@ -956,6 +956,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            export_members: Vec::new(),
             imports: Vec::new(),
             mode: Mode::Realtime,
             mode_explicit: false,
@@ -984,6 +985,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            export_members: Vec::new(),
             imports: Vec::new(),
             mode: Mode::Realtime,
             mode_explicit: false,
@@ -1015,6 +1017,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            export_members: Vec::new(),
             imports: Vec::new(),
             mode: Mode::Realtime,
             mode_explicit: false,
@@ -1054,6 +1057,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            export_members: Vec::new(),
             imports: Vec::new(),
             mode: Mode::Realtime,
             mode_explicit: false,
@@ -1098,6 +1102,7 @@ mod tests {
         let main_program = Module {
             module: program.module.clone(),
             exports: None,
+            export_members: Vec::new(),
             imports: Vec::new(),
             mode: Mode::Realtime,
             mode_explicit: false,
@@ -1192,6 +1197,7 @@ mod tests {
         let prog = Module {
             module: None,
             exports: None,
+            export_members: Vec::new(),
             imports: Vec::new(),
             mode: Mode::Realtime,
             mode_explicit: false,

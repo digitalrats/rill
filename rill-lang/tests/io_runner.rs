@@ -25,13 +25,13 @@ fn no_io_main_runs_to_completion() {
 
 #[test]
 fn memory_stream_roundtrip() {
-    // fromList builds a memory input stream; toList drains it back to a List;
+    // fromList builds a memory input stream; readAll drains it back to a List;
     // show (renders :: Double) each element and fold concatenates them.
     let mut r = runner(
         r#"
 main = do {
     xs <- fromList [1.0, 2.0, 3.0];
-    ys <- toList xs;
+    ys <- readAll xs;
     write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" ys)) stdout;
     return ()
 };

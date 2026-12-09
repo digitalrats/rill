@@ -963,8 +963,9 @@ impl Compiler {
                 Box::new(io(stream("InputStream", tv("a")))),
             )),
         ));
+        // `readAll`, NOT `toList` — see `ir::effect_op_of` for the measurement.
         out.push((
-            "toList".to_string(),
+            "readAll".to_string(),
             forall_a(crate::ast::TypeExpr::TFunc(
                 vec![stream("InputStream", tv("a"))],
                 Box::new(io(crate::ast::TypeExpr::TApp(
@@ -1639,12 +1640,13 @@ impl Compiler {
             ),
             crate::ir::ValueBuiltinOp::ConcatString,
         );
-        // `length :: [a] -> Int` (§9.1).
-        push_builtin(
-            "length",
-            crate::ast::TypeExpr::TFunc(vec![list(a())], Box::new(int_ty2())),
-            crate::ir::ValueBuiltinOp::Length,
-        );
+        // NO `length` HERE. §9.1 gives `length :: [a] -> Int`, but the modern
+        // `Prelude` — which this project follows for the LIBRARY surface —
+        // re-exports `Data.Foldable`'s `length :: Foldable t => t a -> Int`
+        // (MEASURED: GHC 9.10.3 answers `length (Just 3)`). A list-only builtin
+        // named `length` would SHADOW the class method, so the name belongs to
+        // `Data.Foldable` and the `Length` OPERATION stays reachable through it.
+        let _ = int_ty2;
 
         // NO `__show_bool`, `__show_char`, `__show_string` or `__show_list`.
         // All four are EXPRESSIBLE, and the prelude writes them:

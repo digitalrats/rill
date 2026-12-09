@@ -10,8 +10,8 @@
 //! everything it allocates belongs to that region and is released when it exits.
 //!
 //! measured before this: `run_main_io` applied `unIO` with NO region at all, so
-//! an IO action's allocations were scoped to nothing. `fromList` … `toList` in
-//! one `do` block already failed with "`toList` applied to a non-input stream",
+//! an IO action's allocations were scoped to nothing. `fromList` … `readAll` in
+//! one `do` block already failed with "`readAll` applied to a non-input stream",
 //! because the stream was never owned by anything.
 
 #[path = "../tests/common/mod.rs"]
@@ -49,7 +49,7 @@ fn an_io_run_enters_and_closes_one_region() {
 #[test]
 fn a_stream_lives_for_the_whole_io_region() {
     let (out, (next, open)) = run(
-        r#"main = do { x <- fromList ("a" : []); l <- toList x; write (Just "b") stdout; return () };"#,
+        r#"main = do { x <- fromList ("a" : []); l <- readAll x; write (Just "b") stdout; return () };"#,
     );
     assert_eq!(
         out,
@@ -211,7 +211,7 @@ fn only_the_returned_result_crosses_the_region_boundary() {
 fn a_stream_does_not_survive_its_run() {
     let mut runner: ProgramRunner<f32, 256> =
         ProgramRunner::from_source(
-            r#"main = do { x <- fromList ("a" : []); l <- toList x; write (Just "ok") stdout; return () };"#,
+            r#"main = do { x <- fromList ("a" : []); l <- readAll x; write (Just "ok") stdout; return () };"#,
             crate::WorldConfig {
                 ffi: Some(ForeignRegistry::new()),
                 ..Default::default()

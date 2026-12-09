@@ -11612,7 +11612,39 @@ impl<'a> Lowerer<'a> {
         // `Ref("arrayBounds", Some(Compiler))`, and dropping the qualifier here
         // reported "unknown `arrayBounds` in value lowering" for a name that
         // `value_decl(name, Compiler)` answers.
-        let decl = match self.lookup(name, owner).cloned() {
+        // A NAME THE REFERENCE'S OWNER CANNOT SEE IS STILL ONE ENTITY (§5.5.2).
+        //
+        // The qualifier on a `Ref` says WHERE THE TEXT WAS WRITTEN; `lookup`
+        // then resolves it in that module's scope. A body that reached lowering
+        // through an INLINED instance keeps the site's owner rather than the
+        // declaring module's, so the scope it asks is the wrong one —
+        // MEASURED: `Foldable []`'s `elem` names `foldrListOnly`, declared
+        // beside it in `Data.Foldable`, and the lookup asked the CALLER's module
+        // and reported "unknown `foldrListOnly` in value lowering" while
+        // `Data.Foldable` answered it.
+        //
+        // `declaring_module_of` answers the ONE module that declares the name,
+        // so falling back to it keeps the reference ONE entity: it cannot pick a
+        // different binding, only the same one through the correct scope.
+        // A NAME THE REFERENCE'S OWNER CANNOT SEE IS STILL ONE ENTITY (§5.5.2).
+        //
+        // The qualifier on a `Ref` says WHERE THE TEXT WAS WRITTEN; `lookup`
+        // then resolves it in that module's scope. A body that reached lowering
+        // through an INLINED instance can keep the SITE's owner rather than the
+        // declaring module's, so the scope it asks is the wrong one — MEASURED:
+        // `Foldable []`'s `elem` names `foldrListOnly`, declared beside it in
+        // `Data.Foldable`, and the lookup asked the caller's module and reported
+        // "unknown `foldrListOnly` in value lowering" while `Data.Foldable`
+        // answered it.
+        //
+        // `declaring_module_of_any` answers the ONE module that declares the
+        // name, so the fallback keeps the reference ONE entity: it cannot pick a
+        // different binding, only the same one through the correct scope.
+        let resolved = self.lookup(name, owner).or_else(|| {
+            let declaring = self.env.declaring_module_of_any(name, self.module)?;
+            self.lookup(name, declaring)
+        });
+        let decl = match resolved.cloned() {
             Some(d) => d,
             None => {
                 return Err(CompileError::Type {
@@ -13140,8 +13172,18 @@ impl<'a> Lowerer<'a> {
             // it by the in-flight compile. Nothing to do here.
             return Ok(self.anchor_cells.get(name).cloned().unwrap());
         }
+        // THE SAME §5.5.2 FALLBACK as `lower_value_ref_qualified`: this is a
+        // THUNK/CAF anchor, so it has no reference qualifier to carry the text's
+        // module — and a body inlined from another module names ITS module's
+        // entities. Without the fallback, `Foldable`'s `length` (whose body calls
+        // `foldlOverList`, declared beside it in `Data.Foldable`) reported
+        // "unknown `foldlOverList` in value lowering" from every program.
         let decl = self
             .lookup(name, self.module)
+            .or_else(|| {
+                let declaring = self.env.declaring_module_of_any(name, self.module)?;
+                self.lookup(name, declaring)
+            })
             .cloned()
             .ok_or_else(|| CompileError::Type {
                 msg: format!("unknown `{name}` in value lowering"),

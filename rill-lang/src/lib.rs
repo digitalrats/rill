@@ -531,12 +531,30 @@ fn compile_to_ir_selecting_with(
     // lists in step is the identity an instance actually has: `Decl::name()`
     // answers a CLASS for an instance, so two instances of one class share both
     // name and discriminant and cannot be told apart by either.
+    // QUALIFIED, exactly as `bodies` is.
+    //
+    // `bodies` (the module's registered text) has every free reference stamped
+    // with its OWNER (§5.5.2) by `register_decls_into`, which is what lets a
+    // body inlined into another module resolve its names there. This table is
+    // built from the REDUCED AST and used to be left RAW — so a body read
+    // through `value_decl` (lowering) carried the CALLER's owner and reported
+    // `unknown foldlOverList in value lowering` for a name declared in the
+    // body's own module, while `bodies` had it right. Qualification is
+    // idempotent (an already-stamped `Ref` keeps its owner), so applying it
+    // here cannot change a name that was already correct.
+    let own = typed
+        .type_env
+        .modules
+        .get(&module_for_cafs)
+        .map(|m| m.bodies.clone())
+        .unwrap_or_default();
     let reduced_decls: Vec<crate::ast::Decl> = typed
         .ast
         .decls
         .iter()
         .filter(|d| d.module() == module_for_cafs)
         .cloned()
+        .map(|d| crate::types::ty::qualify_decl(d, module_for_cafs, &typed.type_env, &own))
         .collect();
     if true {
         if let Some(module) = typed.type_env.modules.get_mut(&module_for_cafs) {

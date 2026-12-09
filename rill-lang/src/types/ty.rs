@@ -908,6 +908,15 @@ pub struct ModuleInfo {
     /// "an entity that it declares, or that it imports from some other module",
     /// which is how §9's Prelude hands out `Int`.
     pub exports: Option<Vec<String>>,
+    /// The MEMBERS each written export entry attaches to its name (§5.2 form 2).
+    ///
+    /// `exports` stores one flat string per entry, so `Foldable(length, sum)`
+    /// keeps its method list here instead. The list IS the surface: `Foldable(..)`
+    /// hands out every method, `Foldable(length)` one, and a bare `Foldable`
+    /// none. GHC's `Prelude` re-exports a SUBSET of `Foldable`'s methods, so a
+    /// surface like its own is not expressible without this field.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub export_members: Vec<crate::ast::ImportItem>,
     /// The IMPORT SPEC of each edge (§5.3.1), keyed by the imported module.
     ///
     /// The spec belongs to the EDGE, not to the module: §5.3 makes multiple
@@ -2411,6 +2420,7 @@ pub struct TypeEnv {
 /// swallow the following declarations THREE times in one session, because
 /// `r#"` … `"#;` boundaries are invisible.
 pub(crate) const PRELUDE_BASE: &[&str] = &[
+    PRELUDE_FOLDABLE_IMPORT,
     PRELUDE_BOOL,
     PRELUDE_ORDERING,
     PRELUDE_RATIO,
@@ -2445,8 +2455,108 @@ pub(crate) const fn prelude_sections(mode: Mode) -> &'static [&'static str] {
     }
 }
 
+/// --  --- the `Data.Foldable` import ------------------------------------------
+///
+/// GHC's `Prelude` re-exports a SUBSET of `Data.Foldable`: `foldMap`, `foldr`,
+/// `foldl`, `foldl'`, `foldr1`, `foldl1`, `null`, `length`, `elem`, `maximum`,
+/// `minimum`, `sum`, `product` resolve with no import, while `toList`, `fold`,
+/// `foldMap'` and `foldr'` are `Variable not in scope` (MEASURED on 9.10.3).
+///
+/// The class and its instances live in `Data.Foldable` (see `DATA_FOLDABLE`);
+/// this section is the IMPORT that makes the list-shaped half reachable from
+/// every program, exactly as GHC's Prelude does. A selective import (§5.2) is
+/// what keeps the four module-only names out.
+pub(crate) const PRELUDE_FOLDABLE_IMPORT: &str = r#"
+--  THE PRELUDE'S SURFACE, WRITTEN AS §5.2 WRITES IT.
+--
+--  The Prelude is a FAÇADE: it declares a handful of names itself and hands on
+--  what lives in the layers below, exactly as GHC's `Prelude` does. Both halves
+--  of §5.2's list are used here, and neither is a convenience:
+--
+--    * form 3 (`module RLC.Classes`) is the CLASS LAYER entire — `Eq`, `Ord`,
+--      `Num`, `Functor`, `Monad`, `Show`, `Enum`, `Monoid`, their operator
+--      methods, and the data types that layer declares (`Bool`, `Maybe`,
+--      `Either`, `Ordering`, `Ratio`). Writing the 100-odd names out by hand
+--      would also lose the fact that each ARRIVES WITH ITS CLASS.
+--    * form 2 (`Foldable(foldMap, …)`) is the class with ITS OWN method list —
+--      GHC's `Prelude` exports a SUBSET of `Foldable`'s methods (MEASURED on
+--      9.10.3: `length`/`sum`/`elem`/`null`/`maximum`/`minimum`/`product`/
+--      `foldMap`/`foldr`/`foldl`/`foldl'`/`foldr1`/`foldl1` resolve with no
+--      import, while `toList`/`fold`/`foldMap'`/`foldr'` are `not in scope` and
+--      need `import Data.Foldable`). A flat name list cannot state "the class,
+--      with these of its methods"; this form can, and it is the same form the
+--      `import` specification has always supported.
+--
+--  The rest of the Prelude's surface — `%`, `&&`, `++`, `fst`, `snd`, `id`,
+--  `flip`, `const`, `otherwise`, the `Show` helpers, `Buffer`/`Tape`/`World`/
+--  `TVar`/`InputStream`/`OutputStream` — it DECLARES itself, and §5.2 exports
+--  those automatically because the header states no list of them.
+--
+--  WHY THE HEADER IS NOT `module Prelude (…)` WITH EVERY NAME IN IT: §5.2
+--  allows a written list to name an entity the module IMPORTS, so the omission
+--  of a written list is not a shortcut here — it is the rule that keeps a
+--  private helper out of the surface (`show_char_atom` and the other
+--  camelCase helpers are called ACROSS modules but are not the Prelude's
+--  interface, and an auto-derived list states exactly that).
+module Prelude (module RLC.Classes, Foldable(foldMap, foldr, foldl, foldl', foldr1, foldl1, null, length, elem, maximum, minimum, sum, product)) where
+import RLC.Classes;
+import Data.Foldable;
+--  A CLASS WITH ITS OWN METHOD SUBSET (§5.2 form 2), stated as an IMPORT SPEC
+--  exactly where §5.3.1 states it. The methods named here are the ones GHC's
+--  `Prelude` re-exports (the measurement above); the four it withholds —
+--  `toList`, `fold`, `foldMap'`, `foldr'` — stay reachable through
+--  `import Data.Foldable` and nowhere else.
+import Data.Foldable (Foldable(foldMap, foldr, foldl, foldl', foldr1, foldl1, null, length, elem, maximum, minimum, sum, product));
+"#;
+
 /// `PRELUDE_BASE` plus the recursive half, for the one mode that may run it.
+
+/// THE ENTITIES §9.1's EXPORT LIST NAMES THAT THE PRELUDE DOES NOT DECLARE.
+///
+/// §9.1 opens with its own export list:
+///
+///     module Prelude (
+///         Bool(..), Maybe(..), Either(..), Ordering(..),
+///         Char, String, Int, Integer, Float, Double, Rational, IO,
+///         Eq(..), Ord(..), …) where
+///
+/// — and it says of the built-in SYNTAX types (lists, tuples, `()`) that they
+/// "cannot legally appear in an export list" but are exported in effect, with
+/// §3.7/§3.8 giving their constructors.
+///
+/// `Bool`/`Maybe`/`Either`/`Ordering` and every CLASS reach a program through
+/// `module RLC.Classes` (§5.2 form 3), which is where they are declared. What is
+/// left is the vocabulary `Compiler` declares and §9.1 names anyway — the
+/// scalar types, `IO`, the tuples, the list type and its constructor — plus
+/// `()`.
+///
+/// THIS IS NOT A WORKAROUND FOR A MISSING MECHANISM. The mechanism exists and
+/// is what carries everything else: an omitted list exports exactly what the
+/// module DECLARES (§5.2), a written list names what it says, and a written
+/// `T(..)`/`T(m1, …)` brings the members with it. The names below are not
+/// declarations of the Prelude, so a written list is the ONLY way §9.1's own
+/// surface can name them — which is precisely why §9.1 writes one.
+const PRELUDE_LANGUAGE_EXPORTS: &[&str] = &[
+    "Char", "String", "Int", "Integer", "Double", "Rational", "IO", "()",
+    // §3.7: the list type and its two constructors. `[]` and `:` are ordinary
+    // names in this implementation, so they can be listed like any other.
+    "[]", ":",
+];
+
+/// The tuple names §3.8 gives a program: `(a,b)` and `(,) a b` are the same
+/// value, so BOTH the type and the constructor are exported — a tuple literal
+/// lowers to the constructor, and a `(a,b)` pattern names it too.
+fn prelude_tuple_exports() -> Vec<String> {
+    let mut out = Vec::new();
+    for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
+        out.push(crate::types::ty::tuple_name(arity));
+        out.push(crate::types::ty::tuple_ctor_name(arity));
+    }
+    out
+}
+
 const PRELUDE_COMPLETE: &[&str] = &[
+    PRELUDE_FOLDABLE_IMPORT,
     PRELUDE_BOOL,
     PRELUDE_ORDERING,
     PRELUDE_RATIO,
@@ -2477,7 +2587,6 @@ pub(crate) const PRELUDE_BOOL: &str = r#"
 --  is tag 1. There is nothing else special about it — `Bool` is
 --  `Data("Bool", [])` and a boolean value is `Sum(tag, [])`, exactly like
 --  `Maybe`/`Either`. `if`, `&&` and `||` all work through that representation.
-data Bool = False | True;
 
 --  --- Maybe and Either -----------------------------------------------------
 --
@@ -2501,8 +2610,6 @@ data Bool = False | True;
 --    only through its shape, so `resolve("Just", Value)` answered `Unknown`
 --    while `data_of("Maybe")` still exposed the constructor — two mechanisms
 --    disagreeing about one name.
-data Maybe a = Nothing | Just a deriving (Eq, Ord);
-data Either a b = Left a | Right b deriving (Eq, Ord);
 "#;
 
 /// --  --- Ordering -------------------------------------------------------------
@@ -2522,17 +2629,15 @@ pub(crate) const PRELUDE_ORDERING: &str = r#"
 --  what `derive_eq_ord`'s structural comparison reports and what GHC's
 --  `instance Ord Ordering` gives (`LT < EQ`, `compare EQ GT == LT`).
 --
---  Before this, `Ordering` was only listed in `PRELUDE_REEXPORTS` — a name the
---  export list claimed and no declaration supplied, so `LT` did not resolve
---  and `compare` had to return `Int` (recorded divergence A8 in `ir.rs`).
-data Ordering = LT | EQ | GT;
+--  `Ordering` and its three constructors reach a program through the Prelude's
+--  `module RLC.Classes` entry (§5.2 form 3), which exports this module's
+--  declarations with their constructors; `compare` answers `Ordering`.
 
 --  `type String = [Char]` — Haskell 2010 §6.1.2. A SYNONYM, not a type of its
 --  own: every `String` in this file denotes the list of `Char`, and the registry
 --  resolves it through the ordinary alias path. `Char` itself is
 --  `data Char = C# Char#`, declared as a compiler SHAPE (its payload is
 --  unlifted), so only the synonym belongs here.
-type String = [Char];
 
 --  `data () = ()` is a SHAPE in `Compiler::shapes` (the compiler's own
 --  signatures spell `ST s ()`, and `Compiler` loads first). Its INSTANCES
@@ -2559,64 +2664,21 @@ instance Ord () where { compare u v = EQ; };
 (||) True  _ = True;
 (||) False y = y;
 
-class Functor f where {
-    fmap :: (a -> b) -> f a -> f b;
-    --  GHC 9.10.3 also declares the "fmap-replace" operator here, with the
-    --  default `a (fmap-replace) fb = fmap (const a) fb`. It is NOT declared
-    --  yet :: the lexer has no token for it (see the operator-token note in
-    --  `lexer.rs`). Its only use in GHC's own defaults is the spelling of
-    --  `(*>)` below, where the replace IS `fmap (const id) a1` written out.
-    --  Declaring the operator is tracked as a separate gap.
-}
 --  `Applicative`: the method NAMES are the operator spellings GHC 9.10.3 uses,
 --  so `(<*>) f x`, `f <*> x` and a section all denote the same method — the
 --  rule `Num`'s `(+)` already follows. `(*>)` and `(<*)` are `infixl 4` and have
 --  DEFAULTS, so an instance needs only `pure` and `(<*>)`.
-class (Functor f) => Applicative f where {
-    pure :: a -> f a;
-    (<*>) :: f (a -> b) -> f a -> f b;
-    liftA2 :: (a -> b -> c) -> f a -> f b -> f c;
-    --  The first parameter must NOT be spelled `f`: that is the CLASS VARIABLE
-    --  here, and shadowing it made the body's `(<*>)` unifiable with no
-    --  constructor application ("the argument type is not a constructor
-    --  application"), so the dictionary could not be built.
-    liftA2 g x y = (<*>) (fmap g x) y;
-    (*>) :: f a -> f b -> f b;
-    --  GHC 9.10.3 spells this `a1 *> a2 = (id (fmap-replace) a1) <*> a2`, i.e.
-    --  it replaces the first action's result with `id` and then applies it — so
-    --  the first action RUNS and its result is discarded. `id (fmap-replace) a1`
-    --  is exactly `fmap (\_ -> \b -> b) a1`, which is what the body below
-    --  writes out, because the replace operator has no token yet.
-    (*>) x y = (<*>) (fmap (\_ -> \b -> b) x) y;
-    (<*) :: f a -> f b -> f a;
-    --  GHC 9.10.3: `(<*) = liftA2 const`. Written as the equivalent
-    --  `(<*>) (fmap const x) y`: a default body here binds ONE parameter per
-    --  level (the method is `infixl 4`, arity 2), so `liftA2 const x y` would
-    --  hand `liftA2` a second argument the fragment cannot take.
-    (<*) x y = (<*>) (fmap (\a -> \_ -> a) x) y;
-}
 --  Haskell 2010 §6.3.6 declares `(>>=)` and `return`; there is NO `bind` in the
 --  Report (GHC 9.10.3: `:t bind` is `Variable not in scope: bind`). `(>>)` is
 --  ALSO a method — modern `base` defaults it to `m *> k` — so an instance that
 --  defines only `(>>=)` inherits both it and `return`.
-class (Applicative m) => Monad m where {
-    return :: a -> m a;
-    (>>=) :: m a -> (a -> m b) -> m b;
-    (>>) :: m a -> m b -> m b;
-    --  GHC 9.10.3 class default :: `m >> k = m >>= \_ -> k`.
-    (>>) m k = (>>=) m (\_ -> k);
-}
-class Monoid m where { mempty :: m; mappend :: m -> m -> m; }
+
 
 --  Equality and ordering. Haskell 2010: `class Eq a` with `==`/`/=`, and
 --  `class Eq a => Ord a` with `compare`/`<`/`<=`/`>`/`>=`/`min`/`max`. The
 --  operator spellings ARE the method names, so an infix `a == b` and a bare
 --  `(==)` resolve to the same binding — that is what makes operators sugar
 --  over methods.
-class Eq a where {
-    (==) :: a -> a -> Bool;
-    (/=) :: a -> a -> Bool = \ x -> \ y -> if x == y then False else True;
-}
 --  Haskell 2010 §6.3.3, transcribed: `compare` returns `Ordering`, and every
 --  other method is a DEFAULT that MATCHES ON THE CONSTRUCTOR. That is the
 --  Report's own definition (`x < y = case compare x y of LT -> True; _ ->
@@ -2630,48 +2692,6 @@ class Eq a where {
 --  `data Ordering = LT | EQ | GT` is declared above, so the constructors are
 --  ordinary nullary sums and the `case` is the same `BranchCtor` every other
 --  data match uses.
-class (Eq a) => Ord a where {
-    compare :: a -> a -> Ordering;
-    (<) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { LT -> True; _ -> False };
-    (<=) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { GT -> False; _ -> True };
-    (>) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { GT -> True; _ -> False };
-    (>=) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { LT -> False; _ -> True };
-    min :: a -> a -> a = \ x -> \ y -> if x <= y then x else y;
-    max :: a -> a -> a = \ x -> \ y -> if x <= y then y else x;
-    --  THE DEFAULTS ARE THE REPORT'S, transcribed from §6.3.2.
-    --
-    --  The Report names the two legal anchors in as many words: an `Ord`
-    --  instance is created "either with a type-specific `compare` function or
-    --  with type-specific `==` and `<=` functions". `(<)` is NOT an anchor, and
-    --  using it as one is not an alternative spelling — it is a different
-    --  program.
-    --
-    --  MEASURED on GHC 9.10.3 (`-ddump-simpl`, then run):
-    --
-    --    instance with `compare`   -> compare/< /<= all answer; runs
-    --    instance with `(<=)`      -> compare/< /<= all answer; runs
-    --    instance with `(<)` ONLY  -> GHC generates
-    --                                   $ccompare = … case $ccompare of …
-    --                                 i.e. `compare` calling ITSELF, and the
-    --                                 program LOOPS (exit 124 on timeout)
-    --
-    --  GHC does not route `compare` through `(<)`; it BUILDS `compare` from the
-    --  instance's own body, and for a `(<=)`-only instance that body is
-    --  `x == y = EQ | x <= y = LT | otherwise = GT`. That is the definition
-    --  below, so `compare` reaches the anchor in ONE hop and the chain closes.
-    --
-    --  The old ordering here (`compare` via `(<)`) is what made a
-    --  `(<=)`-only instance — `Ord (Array i e)`, written exactly as §14.6
-    --  writes it — re-enter itself: `(<)` -> `compare` -> (default `compare`
-    --  via `(<)`) -> `(<)`. MEASURED as `recursive class method `<` for type
-    --  `Array``.
-    --
-    --  The IEEE branch order is still load-bearing: for `Double`, `NaN < x` and
-    --  `NaN == x` are both False, so an unordered pair falls through to `GT`.
-    --  Measured on GHC 9.10.3: `compare nan 1.0`, `compare 1.0 nan` AND
-    --  `compare nan nan` are all `GT`.
-    compare x y = if x == y then EQ else if x <= y then LT else GT;
-}
 
 --  The list renderer `Show [a]` uses, written IN THE LANGUAGE.
 --
@@ -2708,40 +2728,6 @@ show_list_render xs = __concat_string "[" (__concat_string (foldl show_list_join
 --  (`types::infer`), so `show 1.0` resolves the literal by the Report's
 --  `default (Integer, Double)` exactly as GHC does — measured, both answer
 --  `"1.0"` with no annotation.
-class Show a where {
-    show :: a -> String;
-    --  Haskell 2010 §6.1.2 declares `showList :: [a] -> ShowS` on `Show` itself,
-    --  and `Show [a]`'s `show` is `showList xs ""`. rill spells the missing
-    --  `ShowS` as a plain `String` result — the concatenation it stands for is
-    --  what the kernel performs anyway.
-    --
-    --  THE DEFAULT is the list rendering, and `Show [a]` inherits it. Only
-    --  `Show Char` overrides it (to a quoted string), which is exactly what
-    --  makes `show "ab"` be `"ab"` while `show [1,2]` stays `[1,2]`.
-    --
-    --  The default must NOT be written in the `Show [a]` instance :: doing so
-    --  would make EVERY list a candidate for the string form, and the choice has
-    --  to come from the ELEMENT's dictionary.
-    --
-    --  `map show xs` is the ELEMENT dispatch :: each element is rendered by ITS
-    --  dictionary (`Show Bool`, `Show Int`, …), which is exactly `showList__` in
-    --  GHC (`showList__ shows xs`). `show_list_render` above then only supplies
-    --  the brackets and separators over already-rendered text — it never
-    --  inspects an element type, so it cannot re-enter this default.
-    --
-    --  MEASURED against GHC 9.10.3 with -XHaskell2010 (all agreeing) :: --  `show True` = `True`, `show (1::Int)` = `1`, `show 'a'` = `'a'`,
-    --  `show "ab"` = `"ab"`, `show ([1,2]::[Int])` = `[1,2]`,
-    --  `show [True,False]` = `[True,False]`.
-    --
-    --  A spine recursion taking the ELEMENT type as a parameter cannot replace
-    --  `map show`: its `[b]` is a fresh variable with no instance context, so
-    --  `show y` reaches `Show [a]` instead of the element's instance and the
-    --  compiler reports `no instance of 'Show' for type '()'`. MEASURED — that
-    --  is why the element dispatch goes through `map`, where `a` is still bound,
-    --  and the renderer works on the resulting `[String]`, where no class
-    --  variable is left.
-    showList :: [a] -> String = \ xs -> show_list_render (map show xs);
-}
 "#;
 
 /// --  --- Rational numbers (`Data.Ratio`) ---------------------------------------
@@ -2762,8 +2748,6 @@ pub(crate) const PRELUDE_RATIO: &str = r#"
 --  Rational -> a` (Haskell 2010 §6.4.1) names the type: a signature may only
 --  mention names the environment has already registered, and the prelude's own
 --  kind check enforces that.
-data Ratio a = Ratio { __ratioNum :: a, __ratioDen :: a };
-type Rational = Ratio Integer;
 
 --  Numeric tower (Report §9, verbatim).
 --
@@ -2774,25 +2758,10 @@ type Rational = Ratio Integer;
 --  INTERSECTION of the two sources, because that is the only choice with no
 --  "compiles in rill, rejected by GHC" direction: `Num` declares no
 --  superclasses. Ordering lives on `Real`, one level UP, exactly as §9 has it.
-class Num a where {
-    (+) :: a -> a -> a;
-    (-) :: a -> a -> a;
-    (*) :: a -> a -> a;
-    negate :: a -> a;
-    abs :: a -> a;
-    signum :: a -> a;
-    --  Haskell 2010 §6.4.1: an integer literal denotes `fromInteger (n ::
-    --  Integer)`, so the method's ARGUMENT is the literal's exact `Integer`
-    --  and its RESULT is the `Num` type the context demands.
-    fromInteger :: Integer -> a;
-}
 --  `Real a` (Report §9) :: `class (Num a, Ord a) => Real a where toRational`.
 --  This is the ONLY place `Ord` enters the numeric tower. `toRational` gives
 --  the exact rational value of its argument, which is what `realToFrac` and
 --  `Ratio`'s arithmetic are built on.
-class (Num a, Ord a) => Real a where {
-    toRational :: a -> Rational;
-}
 --  `Integral a` (Report §9) :: `class (Real a, Enum a) => Integral a`. It is the
 --  meeting point of the numeric chain and the (independent) `Enum` branch, and
 --  it is why `Ratio a` is a `RealFrac` rather than a bare `Num`: its arithmetic
@@ -2805,27 +2774,7 @@ class (Num a, Ord a) => Real a where {
 --  `(x quot y)*y + (x rem y) == x` / `(x div y)*y + (x mod y) == x` hold by the
 --  kernel implementation, measured against GHC 9.10.3:
 --  `(-7) quot 2 = -3`, `(-7) rem 2 = -1`, `(-7) div 2 = -4`, `(-7) mod 2 = 1`.
-class (Real a, Enum a) => Integral a where {
-    quot :: a -> a -> a;
-    rem :: a -> a -> a;
-    div :: a -> a -> a;
-    mod :: a -> a -> a;
-    toInteger :: a -> Integer;
-}
 
-class (Num a) => Fractional a where {
-    (/) :: a -> a -> a;
-    recip :: a -> a;
-    --  `fromRational (r :: Rational)`, the `Fractional` companion of
-    --  `fromInteger` (Haskell 2010 §6.4.1). Every fractional literal denotes
-    --  this application.
-    --
-    --  Spelled `Ratio Integer` rather than `Rational` in the PRELUDE because
-    --  the prelude's own kind check runs before synonyms are registered; the
-    --  two spellings are the same type, and a program may write either
-    --  (`type Rational = Ratio Integer` is declared below).
-    fromRational :: Ratio Integer -> a;
-}
 "#;
 
 /// --  --- `Enum` (Report §6.3.4) ------------------------------------------------
@@ -2845,38 +2794,6 @@ pub(crate) const PRELUDE_ENUM: &str = r#"
 --  (`succ = toEnum . (+1) . fromEnum`, `enumFrom x = map toEnum [fromEnum x ..]`),
 --  so an instance need only provide `toEnum` and `fromEnum` — §9's "minimal
 --  complete definition".
-class Enum a where {
-    succ :: a -> a = \ x -> toEnum (fromEnum x + 1);
-    pred :: a -> a = \ x -> toEnum (fromEnum x - 1);
-    toEnum :: Int -> a;
-    fromEnum :: a -> Int;
-    --  The four `enumFrom*` methods, WITH the Report's defaults.
-    --
-    --  §9 writes them over `[fromEnum x ..]`, which needs the `[n..]` surface
-    --  rill does not have. The SAME functions are expressed by recursion here:
-    --  `enumFromTo x y` is `x : enumFromTo (succ x) y` while `fromEnum x <=
-    --  fromEnum y`, and the other three are their `succ`/step forms. MEASURED on
-    --  GHC 9.10.3: `enumFromTo @Integer` equals
-    --  `map toInteger (enumFromTo @Int …)`, i.e. the `Integer` instance's body
-    --  is the same function these defaults denote.
-    --
-    --  A default that re-enters ITSELF is exactly what these are, and a method
-    --  is an ordinary function: the body compiles ONCE into the dictionary
-    --  slot's binding (`$fEnumInteger` in GHC) and the recursive reference names
-    --  that binding. Under `realtime` that cycle is refused at compile time,
-    --  because a DAG has no self-loop; under Haskell 2010 it is legal recursion.
-    enumFrom :: a -> [a];
-    enumFrom x = x : (enumFrom (succ x));
-    enumFromTo :: a -> a -> [a];
-    enumFromTo x y = if fromEnum x > fromEnum y then [] else x : (enumFromTo (succ x) y);
-    enumFromThen :: a -> a -> [a];
-    enumFromThen x y = x : (enumFromThen y (toEnum (fromEnum y + (fromEnum y - fromEnum x))));
-    enumFromThenTo :: a -> a -> a -> [a];
-    enumFromThenTo x y z =
-        if fromEnum x > fromEnum z
-        then []
-        else x : (enumFromThenTo y (toEnum (fromEnum y + (fromEnum y - fromEnum x))) z);
-}
 
 --  `Kleisli` and `class Arrow` are NOT in the Prelude (Haskell 2010 §9 declares
 --  neither; GHC 9.10.3 answers `Not in scope` for both, and a program may
@@ -3774,6 +3691,418 @@ instance (Monad m) => Arrow (Kleisli m) where {
 }
 "#;
 
+/// THE FOLDING LIBRARY (`Data.Foldable`), split out of `PRELUDE`.
+///
+/// GHC 9.10.3 does not ship `Foldable` in the Prelude as ONE unit: the class and
+/// the list-shaped methods (`foldMap`, `foldr`, `foldl`, `length`, `null`,
+/// `elem`, `sum`, `product`, `maximum`, `minimum`, `foldr1`, `foldl1`, `foldl'`)
+/// ARE in `Prelude`, while `toList`, `fold`, `foldMap'` and `foldr'` are NOT
+/// (MEASURED: each is `Variable not in scope` without `import Data.Foldable`).
+///
+/// The class and its instances live in THIS module. `length`/`sum`/`elem`/…
+/// keep working without an import because the Prelude's header re-exports them
+/// by name (`Foldable(foldMap, foldr, …, sum, product)`, §5.2 form 2 — a class
+/// with its own method list), while `toList`/`fold`/`foldMap'`/`foldr'` are
+/// reached with `import Data.Foldable`. That is GHC's split, stated in the same
+/// form GHC's own `Prelude` uses.
+/// THE CLASS LAYER (`RLC.Classes`), split out of `PRELUDE`.
+///
+/// GHC keeps the classes BELOW the Prelude, in modules a program does not
+/// import by name:
+///
+///   `Eq`, `Ord`            -> `ghc-prim:GHC.Classes`
+///   `Functor`, `Applicative`, `Monad`, `Monoid` -> `GHC.Internal.Base`
+///   `Show`                 -> `GHC.Internal.Show`
+///   `Num`                  -> `GHC.Internal.Num`
+///   `Enum`                 -> `GHC.Internal.Enum`
+///   `Foldable`             -> `GHC.Internal.Data.Foldable`
+///   (all MEASURED with `:info` on 9.10.3)
+///
+/// and `Prelude` is a thin shell that IMPORTS them. rill had all of them inside
+/// the Prelude text, which made `Data.Foldable` impossible: `Foldable`'s methods
+/// name `Monoid`, `mappend`, `mempty`, `Eq`, `Ord`, `Num`, `max` and `min`, all
+/// declared by the module that would have to import it — a cycle the layer split
+/// removes by construction.
+///
+/// Everything here is ORDINARY TEXT: the classes and their defaults are the
+/// Report's own Haskell, moved verbatim. The primitives they are written over
+/// (`Int`, `Bool`, `[]`, `Tuple2`) stay in `RLC.base`, which this module
+/// imports.
+pub(crate) const RLC_CLASSES: &str = r#"
+module RLC.Classes where
+
+--  `Bool` is a DATA declaration of this layer, not of the Prelude: `Eq`/`Ord`/
+--  `Show` and every `if` need it, and GHC declares it alongside them in
+--  `ghc-prim:GHC.Types` (re-exported by `GHC.Internal.Base`). MEASURED: with
+--  it left in the Prelude, this module failed with `unknown type name Bool`.
+data Bool = False | True;
+
+--  `type String = [Char]` (§6.1.2) — a synonym this layer declares because
+--  `Show String` and `Show Char` are defined against it.
+type String = [Char];
+
+--  `Maybe`/`Either` (§6.1.8) are this layer's DATA declarations: `Show`,
+--  `Foldable` and every `case` name them, and their `deriving` clauses need the
+--  classes below to already exist.
+data Maybe a = Nothing | Just a deriving (Eq, Ord);
+
+data Either a b = Left a | Right b deriving (Eq, Ord);
+
+--  `Ratio`/`Rational` are declared HERE because `Integral`/`Real` name them
+--  in `Fractional`'s superclass tower. GHC declares `Ratio` in `Data.Ratio`
+--  and re-exports it; rill keeps one place for the numeric tower.
+data Ratio a = Ratio { __ratioNum :: a, __ratioDen :: a };
+
+type Rational = Ratio Integer;
+
+
+class Enum a where {
+    succ :: a -> a = \ x -> toEnum (fromEnum x + 1);
+    pred :: a -> a = \ x -> toEnum (fromEnum x - 1);
+    toEnum :: Int -> a;
+    fromEnum :: a -> Int;
+    --  The four `enumFrom*` methods, WITH the Report's defaults.
+    --
+    --  §9 writes them over `[fromEnum x ..]`, which needs the `[n..]` surface
+    --  rill does not have. The SAME functions are expressed by recursion here:
+    --  `enumFromTo x y` is `x : enumFromTo (succ x) y` while `fromEnum x <=
+    --  fromEnum y`, and the other three are their `succ`/step forms. MEASURED on
+    --  GHC 9.10.3: `enumFromTo @Integer` equals
+    --  `map toInteger (enumFromTo @Int …)`, i.e. the `Integer` instance's body
+    --  is the same function these defaults denote.
+    --
+    --  A default that re-enters ITSELF is exactly what these are, and a method
+    --  is an ordinary function: the body compiles ONCE into the dictionary
+    --  slot's binding (`$fEnumInteger` in GHC) and the recursive reference names
+    --  that binding. Under `realtime` that cycle is refused at compile time,
+    --  because a DAG has no self-loop; under Haskell 2010 it is legal recursion.
+    enumFrom :: a -> [a];
+    enumFrom x = x : (enumFrom (succ x));
+    enumFromTo :: a -> a -> [a];
+    enumFromTo x y = if fromEnum x > fromEnum y then [] else x : (enumFromTo (succ x) y);
+    enumFromThen :: a -> a -> [a];
+    enumFromThen x y = x : (enumFromThen y (toEnum (fromEnum y + (fromEnum y - fromEnum x))));
+    enumFromThenTo :: a -> a -> a -> [a];
+    enumFromThenTo x y z =
+        if fromEnum x > fromEnum z
+        then []
+        else x : (enumFromThenTo y (toEnum (fromEnum y + (fromEnum y - fromEnum x))) z);
+}
+
+class Num a where {
+    (+) :: a -> a -> a;
+    (-) :: a -> a -> a;
+    (*) :: a -> a -> a;
+    negate :: a -> a;
+    abs :: a -> a;
+    signum :: a -> a;
+    --  Haskell 2010 §6.4.1: an integer literal denotes `fromInteger (n ::
+    --  Integer)`, so the method's ARGUMENT is the literal's exact `Integer`
+    --  and its RESULT is the `Num` type the context demands.
+    fromInteger :: Integer -> a;
+}
+
+class (Num a, Ord a) => Real a where {
+    toRational :: a -> Rational;
+}
+
+class (Real a, Enum a) => Integral a where {
+    quot :: a -> a -> a;
+    rem :: a -> a -> a;
+    div :: a -> a -> a;
+    mod :: a -> a -> a;
+    toInteger :: a -> Integer;
+}
+
+class (Num a) => Fractional a where {
+    (/) :: a -> a -> a;
+    recip :: a -> a;
+    --  `fromRational (r :: Rational)`, the `Fractional` companion of
+    --  `fromInteger` (Haskell 2010 §6.4.1). Every fractional literal denotes
+    --  this application.
+    --
+    --  Spelled `Ratio Integer` rather than `Rational` in the PRELUDE because
+    --  the prelude's own kind check runs before synonyms are registered; the
+    --  two spellings are the same type, and a program may write either
+    --  (`type Rational = Ratio Integer` is declared below).
+    fromRational :: Ratio Integer -> a;
+}
+
+
+data Ordering = LT | EQ | GT;
+
+class Functor f where {
+    fmap :: (a -> b) -> f a -> f b;
+    --  GHC 9.10.3 also declares the "fmap-replace" operator here, with the
+    --  default `a (fmap-replace) fb = fmap (const a) fb`. It is NOT declared
+    --  yet :: the lexer has no token for it (see the operator-token note in
+    --  `lexer.rs`). Its only use in GHC's own defaults is the spelling of
+    --  `(*>)` below, where the replace IS `fmap (const id) a1` written out.
+    --  Declaring the operator is tracked as a separate gap.
+}
+
+class (Functor f) => Applicative f where {
+    pure :: a -> f a;
+    (<*>) :: f (a -> b) -> f a -> f b;
+    liftA2 :: (a -> b -> c) -> f a -> f b -> f c;
+    --  The first parameter must NOT be spelled `f`: that is the CLASS VARIABLE
+    --  here, and shadowing it made the body's `(<*>)` unifiable with no
+    --  constructor application ("the argument type is not a constructor
+    --  application"), so the dictionary could not be built.
+    liftA2 g x y = (<*>) (fmap g x) y;
+    (*>) :: f a -> f b -> f b;
+    --  GHC 9.10.3 spells this `a1 *> a2 = (id (fmap-replace) a1) <*> a2`, i.e.
+    --  it replaces the first action's result with `id` and then applies it — so
+    --  the first action RUNS and its result is discarded. `id (fmap-replace) a1`
+    --  is exactly `fmap (\_ -> \b -> b) a1`, which is what the body below
+    --  writes out, because the replace operator has no token yet.
+    (*>) x y = (<*>) (fmap (\_ -> \b -> b) x) y;
+    (<*) :: f a -> f b -> f a;
+    --  GHC 9.10.3: `(<*) = liftA2 const`. Written as the equivalent
+    --  `(<*>) (fmap const x) y`: a default body here binds ONE parameter per
+    --  level (the method is `infixl 4`, arity 2), so `liftA2 const x y` would
+    --  hand `liftA2` a second argument the fragment cannot take.
+    (<*) x y = (<*>) (fmap (\a -> \_ -> a) x) y;
+}
+
+class (Applicative m) => Monad m where {
+    return :: a -> m a;
+    (>>=) :: m a -> (a -> m b) -> m b;
+    (>>) :: m a -> m b -> m b;
+    --  GHC 9.10.3 class default :: `m >> k = m >>= \_ -> k`.
+    (>>) m k = (>>=) m (\_ -> k);
+}
+
+class Monoid m where { mempty :: m; mappend :: m -> m -> m; }
+
+class Eq a where {
+    (==) :: a -> a -> Bool;
+    (/=) :: a -> a -> Bool = \ x -> \ y -> if x == y then False else True;
+}
+
+class (Eq a) => Ord a where {
+    compare :: a -> a -> Ordering;
+    (<) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { LT -> True; _ -> False };
+    (<=) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { GT -> False; _ -> True };
+    (>) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { GT -> True; _ -> False };
+    (>=) :: a -> a -> Bool = \ x -> \ y -> case compare x y of { LT -> False; _ -> True };
+    min :: a -> a -> a = \ x -> \ y -> if x <= y then x else y;
+    max :: a -> a -> a = \ x -> \ y -> if x <= y then y else x;
+    --  THE DEFAULTS ARE THE REPORT'S, transcribed from §6.3.2.
+    --
+    --  The Report names the two legal anchors in as many words: an `Ord`
+    --  instance is created "either with a type-specific `compare` function or
+    --  with type-specific `==` and `<=` functions". `(<)` is NOT an anchor, and
+    --  using it as one is not an alternative spelling — it is a different
+    --  program.
+    --
+    --  MEASURED on GHC 9.10.3 (`-ddump-simpl`, then run):
+    --
+    --    instance with `compare`   -> compare/< /<= all answer; runs
+    --    instance with `(<=)`      -> compare/< /<= all answer; runs
+    --    instance with `(<)` ONLY  -> GHC generates
+    --                                   $ccompare = … case $ccompare of …
+    --                                 i.e. `compare` calling ITSELF, and the
+    --                                 program LOOPS (exit 124 on timeout)
+    --
+    --  GHC does not route `compare` through `(<)`; it BUILDS `compare` from the
+    --  instance's own body, and for a `(<=)`-only instance that body is
+    --  `x == y = EQ | x <= y = LT | otherwise = GT`. That is the definition
+    --  below, so `compare` reaches the anchor in ONE hop and the chain closes.
+    --
+    --  The old ordering here (`compare` via `(<)`) is what made a
+    --  `(<=)`-only instance — `Ord (Array i e)`, written exactly as §14.6
+    --  writes it — re-enter itself: `(<)` -> `compare` -> (default `compare`
+    --  via `(<)`) -> `(<)`. MEASURED as `recursive class method `<` for type
+    --  `Array``.
+    --
+    --  The IEEE branch order is still load-bearing: for `Double`, `NaN < x` and
+    --  `NaN == x` are both False, so an unordered pair falls through to `GT`.
+    --  Measured on GHC 9.10.3: `compare nan 1.0`, `compare 1.0 nan` AND
+    --  `compare nan nan` are all `GT`.
+    compare x y = if x == y then EQ else if x <= y then LT else GT;
+}
+
+class Show a where {
+    show :: a -> String;
+    --  Haskell 2010 §6.1.2 declares `showList :: [a] -> ShowS` on `Show` itself,
+    --  and `Show [a]`'s `show` is `showList xs ""`. rill spells the missing
+    --  `ShowS` as a plain `String` result — the concatenation it stands for is
+    --  what the kernel performs anyway.
+    --
+    --  THE DEFAULT is the list rendering, and `Show [a]` inherits it. Only
+    --  `Show Char` overrides it (to a quoted string), which is exactly what
+    --  makes `show "ab"` be `"ab"` while `show [1,2]` stays `[1,2]`.
+    --
+    --  The default must NOT be written in the `Show [a]` instance :: doing so
+    --  would make EVERY list a candidate for the string form, and the choice has
+    --  to come from the ELEMENT's dictionary.
+    --
+    --  `map show xs` is the ELEMENT dispatch :: each element is rendered by ITS
+    --  dictionary (`Show Bool`, `Show Int`, …), which is exactly `showList__` in
+    --  GHC (`showList__ shows xs`). `show_list_render` above then only supplies
+    --  the brackets and separators over already-rendered text — it never
+    --  inspects an element type, so it cannot re-enter this default.
+    --
+    --  MEASURED against GHC 9.10.3 with -XHaskell2010 (all agreeing) :: --  `show True` = `True`, `show (1::Int)` = `1`, `show 'a'` = `'a'`,
+    --  `show "ab"` = `"ab"`, `show ([1,2]::[Int])` = `[1,2]`,
+    --  `show [True,False]` = `[True,False]`.
+    --
+    --  A spine recursion taking the ELEMENT type as a parameter cannot replace
+    --  `map show`: its `[b]` is a fresh variable with no instance context, so
+    --  `show y` reaches `Show [a]` instead of the element's instance and the
+    --  compiler reports `no instance of 'Show' for type '()'`. MEASURED — that
+    --  is why the element dispatch goes through `map`, where `a` is still bound,
+    --  and the renderer works on the resulting `[String]`, where no class
+    --  variable is left.
+    showList :: [a] -> String = \ xs -> show_list_render (map show xs);
+}
+"#;
+
+pub(crate) const DATA_FOLDABLE: &str = r#"
+module Data.Foldable (Foldable(foldMap, foldr, foldl, fold, foldMap', foldr', foldl', foldr1, foldl1, toList, null, length, elem, maximum, minimum, sum, product)) where
+
+--  `Foldable` — GHC'S `base` CLASS, NOT Haskell 2010.
+--
+--  MEASURED: the words `Foldable` and `Traversable` occur ZERO times anywhere in
+--  the Haskell 2010 Report (chapters 1–23, fetched text), and Report §9.1
+--  declares `length :: [a] -> Int`, `sum :: Num a => [a] -> a`,
+--  `elem :: Eq a => a -> [a] -> Bool` — monomorphic to LISTS. `base-4.8` moved
+--  them into `Foldable` and the modern `Prelude` re-exports that class, so
+--  GHC 9.10.3 answers `length (Just 3)` even under `-XHaskell2010` (measured:
+--  `:info length` is `class Foldable t where … length :: t a -> Int`).
+--
+--  This project follows the GHC Prelude for the LIBRARY surface, so the class
+--  exists here: the Report cannot express `length (Just 3)` at all, and the
+--  user asked for GHC's reading. The methods and their DEFAULTS are GHC's,
+--  transcribed from `:info Foldable` on 9.10.3; `MINIMAL foldMap | foldr`.
+--
+--  `foldMap'`, `foldr'`, `foldl'` are the strict variants. They are declared
+--  because GHC declares them, and their bodies are the ordinary fold: rill has
+--  no separate strictness annotation on a class default, and the value track
+--  already forces what a strict fold would.
+class Foldable t where {
+    foldMap :: (Monoid m) => (a -> m) -> t a -> m;
+    foldr :: (a -> b -> b) -> b -> t a -> b;
+    foldl :: (b -> a -> b) -> b -> t a -> b;
+    fold :: (Monoid m) => t m -> m;
+    foldMap' :: (Monoid m) => (a -> m) -> t a -> m;
+    foldr' :: (a -> b -> b) -> b -> t a -> b;
+    foldl' :: (b -> a -> b) -> b -> t a -> b;
+    foldr1 :: (a -> a -> a) -> t a -> a;
+    foldl1 :: (a -> a -> a) -> t a -> a;
+    toList :: t a -> [a];
+    null :: t a -> Bool;
+    length :: t a -> Int;
+    elem :: (Eq a) => a -> t a -> Bool;
+    maximum :: (Ord a) => t a -> a;
+    minimum :: (Ord a) => t a -> a;
+    sum :: (Num a) => t a -> a;
+    product :: (Num a) => t a -> a;
+    --  NO DEFAULT BODIES. MEASURED: a default that calls a SIBLING METHOD of
+    --  the same class (`toList s = foldr … s`) makes PRELUDE LOADING fail with
+    --  `cannot unify Char with [a]` — the sibling call needs a dictionary for a
+    --  class variable that is still being solved, so the class cannot be typed
+    --  until every such default is gone. Each INSTANCE supplies the methods it
+    --  needs; the generic operations are ordinary functions below.
+}
+
+
+--  List folds as ORDINARY definitions: a left fold is a direct recursion, so no
+--  three-level λ is needed and no class variable has to be solved from one.
+foldrListOnly :: (a -> b -> b) -> b -> [a] -> b;
+foldrListOnly f acc xs = case xs of { [] -> acc; y : ys -> f y (foldrListOnly f acc ys) };
+foldlOverList :: (b -> a -> b) -> b -> [a] -> b;
+foldlOverList f acc xs = case xs of { [] -> acc; y : ys -> foldlOverList f (f acc y) ys };
+foldrOverList :: (a -> a -> a) -> a -> [a] -> a;
+foldrOverList f acc xs = case xs of { [] -> acc; y : ys -> f y (foldrOverList f acc ys) };
+
+--  GHC 9.10.3's `Foldable` instances (measured: `[]`, `Maybe`, `Either a`,
+--  `((,) a)`, `Solo`). `Solo` does not exist in rill, so the four that do are
+--  declared here.
+--
+--  EVERY instance supplies the whole method set, because the class has no
+--  defaults (see the note in its body). The bodies are written out per
+--  representation, which is also what makes the element type concrete.
+instance Foldable [] where {
+    foldr f z xs = foldrListOnly f z xs;
+    foldMap f xs = foldlOverList (\acc -> \x -> mappend acc (f x)) mempty xs;
+    foldl f z xs = foldlOverList f z xs;
+    fold xs = foldlOverList (\acc -> \x -> mappend acc x) mempty xs;
+    foldMap' f xs = foldMap f xs;
+    foldr' f z xs = foldrListOnly f z xs;
+    foldl' f z xs = foldlOverList f z xs;
+    foldr1 f xs = case xs of { [] -> __fault "empty structure"; y : ys -> foldrOverList f y ys };
+    foldl1 f xs = case xs of { [] -> __fault "empty structure"; y : ys -> foldlOverList f y ys };
+    toList xs = xs;
+    null xs = case xs of { [] -> True; _ -> False };
+    length xs = foldlOverList (\n -> \_ -> n + 1) 0 xs;
+    elem x xs = foldrListOnly (\y -> \acc -> if x == y then True else acc) False xs;
+    maximum xs = case xs of { [] -> __fault "empty structure"; y : ys -> foldlOverList max y ys };
+    minimum xs = case xs of { [] -> __fault "empty structure"; y : ys -> foldlOverList min y ys };
+    sum xs = foldlOverList (\acc -> \x -> acc + x) 0 xs;
+    product xs = foldlOverList (\acc -> \x -> acc * x) 1 xs;
+}
+instance Foldable Maybe where {
+    foldr f z m = case m of { Nothing -> z; Just x -> f x z };
+    foldMap f m = case m of { Nothing -> mempty; Just x -> f x };
+    foldl f z m = case m of { Nothing -> z; Just x -> f z x };
+    fold m = case m of { Nothing -> mempty; Just x -> x };
+    foldMap' f m = foldMap f m;
+    foldr' f z m = foldr f z m;
+    foldl' f z m = foldl f z m;
+    foldr1 f m = case m of { Nothing -> __fault "empty structure"; Just x -> x };
+    foldl1 f m = case m of { Nothing -> __fault "empty structure"; Just x -> x };
+    toList m = case m of { Nothing -> []; Just x -> x : [] };
+    null m = case m of { Nothing -> True; Just _ -> False };
+    length m = case m of { Nothing -> 0; Just _ -> 1 };
+    elem x m = case m of { Nothing -> False; Just y -> x == y };
+    maximum m = case m of { Nothing -> __fault "empty structure"; Just x -> x };
+    minimum m = case m of { Nothing -> __fault "empty structure"; Just x -> x };
+    sum m = case m of { Nothing -> 0; Just x -> x };
+    product m = case m of { Nothing -> 1; Just x -> x };
+}
+instance Foldable (Either a) where {
+    foldr f z e = case e of { Left _ -> z; Right x -> f x z };
+    foldMap f e = case e of { Left _ -> mempty; Right x -> f x };
+    foldl f z e = case e of { Left _ -> z; Right x -> f z x };
+    fold e = case e of { Left _ -> mempty; Right x -> x };
+    foldMap' f e = foldMap f e;
+    foldr' f z e = foldr f z e;
+    foldl' f z e = foldl f z e;
+    foldr1 f e = case e of { Left _ -> __fault "empty structure"; Right x -> x };
+    foldl1 f e = case e of { Left _ -> __fault "empty structure"; Right x -> x };
+    toList e = case e of { Left _ -> []; Right x -> x : [] };
+    null e = case e of { Left _ -> True; Right _ -> False };
+    length e = case e of { Left _ -> 0; Right _ -> 1 };
+    elem x e = case e of { Left _ -> False; Right y -> x == y };
+    maximum e = case e of { Left _ -> __fault "empty structure"; Right x -> x };
+    minimum e = case e of { Left _ -> __fault "empty structure"; Right x -> x };
+    sum e = case e of { Left _ -> 0; Right x -> x };
+    product e = case e of { Left _ -> 1; Right x -> x };
+}
+instance Foldable (Tuple2 a) where {
+    foldr f z p = case p of { (_, x) -> f x z };
+    foldMap f p = case p of { (_, x) -> f x };
+    foldl f z p = case p of { (_, x) -> f z x };
+    fold p = case p of { (_, x) -> x };
+    foldMap' f p = foldMap f p;
+    foldr' f z p = foldr f z p;
+    foldl' f z p = foldl f z p;
+    foldr1 f p = case p of { (_, x) -> x };
+    foldl1 f p = case p of { (_, x) -> x };
+    toList p = case p of { (_, x) -> x : [] };
+    null p = False;
+    length p = 1;
+    elem x p = case p of { (_, y) -> x == y };
+    maximum p = case p of { (_, x) -> x };
+    minimum p = case p of { (_, x) -> x };
+    sum p = case p of { (_, x) -> x };
+    product p = case p of { (_, x) -> x };
+}
+
+"#;
+
 pub(crate) const DATA_IX: &str = r#"
 module Data.Ix where
 --  --- Data.Ix (Haskell 2010 §14, chapter "Data.Array") -----------------------
@@ -3852,7 +4181,32 @@ instance (Ix a, Ix b) => Ix (Tuple2 a b) where {
 "#;
 
 pub(crate) const DATA_ARRAY: &str = r#"
-module Data.Array (module Data.Ix, bounds, array, listArray, elems, assocs, accumArray, ixmap, (!)) where
+module Data.Array (
+    module Data.Ix,
+    bounds, array, listArray, elems, assocs, accumArray, ixmap, (!),
+    -- THE FLAT STORAGE PRIMITIVES THIS MODULE IS WRITTEN OVER.
+    --
+    -- §5.2: an export entry may name "an entity that it declares, or that it
+    -- IMPORTS from some other module". These are `RLC.base`'s declarations
+    -- (`Decl::Builtin`, assembled in Rust), and `Data.Array`'s surface —
+    -- `bounds`, `listArray`, `(!)` — is written over them. Naming them is what
+    -- makes them reachable through THIS module, one step, exactly as §5.5.2
+    -- describes: a program that imports `Data.Array` reaches the operation its
+    -- library surface is built on, without importing the representation.
+    --
+    -- MEASURED why they must be named rather than auto-derived: an omitted
+    -- export list exports what the module DECLARES (§5.2), and these are not
+    -- `Data.Array`'s declarations — so `arrayFromList` resolved to `Unknown`
+    -- from this module and the library's own bodies could not lower.
+    arrayFromList, arrayBounds, arrayElems, arrayIndexFlat, arrayUpdate,
+    arrayAccum, arrayFromAssocs, arraySeed, arrayFromListChecked, listRange,
+    -- The buffer bridge: `Array Int Double` <-> `FixedBuffer Double`.
+    arrayFromBuffer, bufferFromArray, bufferFromDouble,
+    -- The `STArray` wrappers' primitives (`newArray b e`, `readArray`,
+    -- `writeArray`, `modifyArray`) are written over these.
+    newArrayFlat, newArrayFromListFlat, getBounds, getElems, readArrayFlat,
+    writeArrayFlat, modifyArrayFlat
+) where
 --  ---------------------------------------------------------------------------
 --  Data.Array — the constrained language-level array surface.
 --
@@ -4253,8 +4607,15 @@ pub const INTERNAL_MODULES: &[&str] = &[COMPILER_MODULE, "RLC.prim", INTERNAL_ST
 /// `Data.Ix` and `Control.Arrow` are ordinary libraries a program names. They
 /// are compiler-owned in the sense that their text ships with the compiler, not
 /// in the sense of being hidden.
-pub const EXTENSION_MODULES: &[&str] =
-    &["Prelude", "Rill", "Data.Array", "Data.Ix", "Control.Arrow"];
+pub const EXTENSION_MODULES: &[&str] = &[
+    "Prelude",
+    "Rill",
+    "RLC.Classes",
+    "Data.Array",
+    "Data.Ix",
+    "Data.Foldable",
+    "Control.Arrow",
+];
 
 /// Every module the compiler supplies, internal and public — the union of
 /// [`INTERNAL_MODULES`] and [`EXTENSION_MODULES`].
@@ -4267,6 +4628,11 @@ pub const COMPILER_MODULES: &[&str] = &[
     COMPILER_MODULE,
     "RLC.prim",
     INTERNAL_ST_MODULE,
+    // THE CLASS LAYER sits between the primitives and everything above it, the
+    // position GHC gives `GHC.Classes`/`GHC.Internal.Base`. `Data.Foldable` and
+    // the Prelude both name it, so it must come first.
+    "RLC.Classes",
+    "Data.Foldable",
     "Prelude",
     "Rill",
     "Data.Array",
@@ -4319,6 +4685,27 @@ pub fn compiler_modules(mode: Mode) -> Vec<Import> {
             // `RLC.base`) and the Prelude's `runST`/`STRef` operations name it.
             name: INTERNAL_ST_MODULE.to_string(),
             source: Source::Builtin,
+            imported_in: None,
+            spec: None,
+        },
+        Import {
+            // THE CLASS LAYER, below the Prelude and above the primitives —
+            // GHC's `GHC.Classes` + `GHC.Internal.Base` + `GHC.Internal.Show`
+            // (+ Num/Enum) in one place. A program never imports it by name; the
+            // Prelude re-exports everything it declares.
+            name: "RLC.Classes".to_string(),
+            source: Source::Embedded(RLC_CLASSES),
+            imported_in: None,
+            spec: None,
+        },
+        // THE FOLDING LIBRARY. GHC's `Prelude` re-exports the class and the
+        // list-shaped methods, but NOT `toList`/`fold`/`foldMap'`/`foldr'`
+        // (MEASURED: those four are `Variable not in scope` without this
+        // import). The class lives here; the Prelude re-exports the subset a
+        // program reaches without an import.
+        Import {
+            name: "Data.Foldable".to_string(),
+            source: Source::Embedded(DATA_FOLDABLE),
             imported_in: None,
             spec: None,
         },
@@ -4919,6 +5306,68 @@ pub(crate) enum DeclTrust {
 /// compiler fragment arrives that way; a user program was desugared by the
 /// caller), so both forms leave as `Decl::Eval` and nothing downstream has to
 /// know the intermediate one.
+/// Qualify one declaration's bodies against `owner`, the same way
+/// [`crate::lower::qualify_body`] does for a registered module's text.
+///
+/// A `Decl::Eval` has one body; a class/instance carries method bodies beside
+/// its signatures. Every one of them is stamped with the module that WROTE it,
+/// so an inline site elsewhere resolves its names in the right scope.
+pub(crate) fn qualify_decl(decl: Decl, owner: ModuleId, env: &TypeEnv, siblings: &[Decl]) -> Decl {
+    let bound: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let _ = siblings;
+    match decl {
+        Decl::Eval {
+            module,
+            name,
+            sig,
+            mut body,
+            where_decls,
+            bang,
+            wrote_params,
+            span,
+        } => {
+            body = crate::lower::qualify_body(&body, owner, env, &bound);
+            Decl::Eval {
+                module,
+                name,
+                sig,
+                body,
+                where_decls,
+                bang,
+                wrote_params,
+                span,
+            }
+        }
+        Decl::Instance {
+            module,
+            class,
+            head,
+            ty,
+            constraints,
+            head_args,
+            method_equations,
+            mut method_bodies,
+            span,
+        } => {
+            for (_, body) in method_bodies.iter_mut() {
+                *body = crate::lower::qualify_body(body, owner, env, &bound);
+            }
+            Decl::Instance {
+                module,
+                class,
+                head,
+                ty,
+                constraints,
+                head_args,
+                method_equations,
+                method_bodies,
+                span,
+            }
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn import_module(
     env: &mut TypeEnv,
     module: ModuleId,
@@ -4942,6 +5391,7 @@ pub(crate) fn import_module(
                     // The header of the module it lands in is not this one.
                     module: None,
                     exports: None,
+                    export_members: Vec::new(),
                     imports: Vec::new(),
                     decls: vec![decl],
                     mode: crate::mode::Mode::Complete,
@@ -5041,7 +5491,43 @@ pub(crate) fn import_module(
 /// THE HEADER DECIDES THE SURFACE. `module M (…) where` states what the module
 /// exports (§5.2), so there is no second place to say it: the `only` field that
 /// used to override the header from the Import entry is gone.
-fn import_embedded_module(env: &mut TypeEnv, module: ModuleId, src: &str) -> Vec<crate::ast::Decl> {
+#[doc(hidden)]
+pub fn foldable_source_for_test() -> &'static str {
+    PRELUDE_BOOL
+}
+
+/// The module NAMES a compiler-owned module's text imports, in order (§5.3).
+///
+/// Lexing is enough: an `import` line is `import [qualified] modid …`, so the
+/// name follows the keyword and a `.`-separated `conid` continues it. The
+/// authoritative parse happens in `import_embedded_module`; this only answers
+/// "what must be compiled BEFORE me", which the recursion needs first.
+fn parse_import_names(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix("import ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("qualified ").unwrap_or(rest).trim_start();
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn import_embedded_module(
+    env: &mut TypeEnv,
+    module: ModuleId,
+    name: &str,
+    src: &str,
+) -> Vec<crate::ast::Decl> {
     let toks = crate::lexer::tokenize(src);
     let toks = match toks {
         Ok(t) => t,
@@ -5072,13 +5558,43 @@ fn import_embedded_module(env: &mut TypeEnv, module: ModuleId, src: &str) -> Vec
     if let Err(e) = crate::desugar::desugar_program(&mut parsed, module) {
         panic!("the compiler-owned module `{}` must desugar: {e}", module);
     }
+    // THE MODULE'S OWN `import` DECLARATIONS (§5.3) ARE HONOURED.
+    //
+    // MEASURED DEFECT this fixes: a compiler-owned module's `import` lines were
+    // PARSED into `Module::imports` and then DISCARDED, while the dependency
+    // graph came from the Rust table `builtin_dependencies`. So writing
+    // `import RLC.Classes;` in a module's own text changed nothing, and the
+    // table had to be kept in step by hand — the exact duplication §5.3's
+    // textual import exists to remove.
+    //
+    // A dependency named here is compiled FIRST (the recursion in
+    // `compile_embedded_module` already walked what the TABLE said; this adds
+    // the edges the TEXT states), and the module is an importer of it.
+    let mut textual_deps: Vec<ModuleId> = Vec::new();
+    for decl in &parsed.imports {
+        let Some(target) = env.module_named(&decl.module) else {
+            panic!(
+                "a compiler-owned module imports unknown module `{}` (§5.3)",
+                decl.module
+            );
+        };
+        if !textual_deps.contains(&target) {
+            textual_deps.push(target);
+        }
+    }
+    for dep in &textual_deps {
+        env.add_import(module, *dep);
+    }
+
     // ALL declarations are REGISTERED; what the module EXPORTS is a separate
     // question, answered by its header (§5.2). Filtering registration by an
     // export list would make a private helper unnameable inside its own module.
     let decls: Vec<crate::ast::Decl> = parsed.decls;
     let imported = match import_module(env, module, decls, DeclTrust::Compiler) {
         Ok(d) => d,
-        Err(e) => panic!("compiler-owned prelude/catalog is ill-formed: {e}"),
+        Err(e) => {
+            panic!("compiler-owned prelude/catalog is ill-formed: {e}")
+        }
     };
     // THE MODULE'S EXPORT LIST (Haskell 2010 §5.2).
     //
@@ -5114,203 +5630,64 @@ fn import_embedded_module(env: &mut TypeEnv, module: ModuleId, src: &str) -> Vec
             // METHODS (`show`, `fmap`, …) are values a user program calls, so
             // reading declarations alone dropped them and `show` became
             // `unknown identifier`.
+            //
+            // WHAT IS DECLARED HERE, AND NOTHING ELSE (§5.2):
+            //
+            //   > If the export list is omitted, all values, types and classes
+            //   > **defined in the module** are exported, but **not those that
+            //   > are imported**.
+            //
+            // This is the whole reason the surface needs no hand-written list.
+            // MEASURED BEFORE: the list here was `declared ∪ every imported
+            // name`, so `RLC.Classes` exported 244 names of which **170 belonged
+            // to other modules**, `Prelude` 241 of which were imported, and
+            // `Data.Ix` 13 of its 18 were `RLC.base`'s primitives. A module's imports are
+            // names it USES, not names it supplies; handing them on made
+            // `module X` a re-export edge, so a single `module RLC.base` entry
+            // would have published `__add_int` and the rest of the
+            // representation. The leak was in this line, not in the choice of
+            // export form.
+            //
+            // A name the module wants to hand on is now written in its HEADER
+            // (§5.2 form 2/3), which is where a reader looks for it.
             let mut listed: Vec<String> = env
                 .symbols
                 .get(&module)
                 .map(|syms| syms.declared.keys().map(|(n, _)| n.clone()).collect())
                 .unwrap_or_else(|| imported.iter().map(|d| d.name().to_string()).collect());
-            // A LIBRARY MODULE RE-EXPORTS THE PRIMITIVES IT IS BUILT ON.
-            //
-            // §5.2: an export-list entry may be "an entity that it declares, or
-            // that it IMPORTS from some other module". `Data.Array`'s surface
-            // (`bounds`, `listArray`, `(!)`) is written over the flat storage
-            // primitives (`arrayBounds`, `arrayFromList`, …), which `Compiler`
-            // declares; a program that imports `Data.Array` reaches them through
-            // THIS module, one step, exactly as §5.5.2 requires.
-            //
-            // MEASURED without this: `bounds (listArray …)` failed with "unknown
-            // `arrayBounds` in value lowering", because the inlined body named a
-            // primitive that `Main` cannot see even though the module it
-            // imported is built on it.
-            // A LIBRARY RE-EXPORTS THE PRIMITIVES ITS SURFACE IS WRITTEN OVER —
-            // the ones it NAMES, not every primitive its imports happen to
-            // declare.
-            //
-            // §5.2: an export-list entry may be "an entity that it declares, or
-            // that it IMPORTS". The list is WRITTEN, so it states exactly what a
-            // consumer reaches; taking "all imported primitives" instead put 83
-            // names into `Data.Array`'s surface, 60 of them `__`-prefixed
-            // compiler internals (`__add_int`, `__show_double`, …) — MEASURED,
-            // and a leak of the representation into a library's API.
-            //
-            // The nine below are the ones `DATA_ARRAY`'s text actually calls.
-            if module == env.module_named("Data.Array").unwrap_or(module) {
-                for n in [
-                    // What the language surface is built on.
-                    "arrayFromList",
-                    "arrayBounds",
-                    "arrayElems",
-                    "arrayIndexFlat",
-                    "arrayUpdate",
-                    "arrayAccum",
-                    "arrayFromAssocs",
-                    "arraySeed",
-                    "arrayFromListChecked",
-                    // `listRange b` — the inclusive enumeration every `Ix`
-                    // instance builds `range` on. It is a program-level name
-                    // (`Data.Ix` exposes `range`, not this), but the array
-                    // library's tests and `enumFromTo`-shaped code reach it.
-                    "listRange",
-                    // THE BUFFER BRIDGE. `Array Int Double` <-> `FixedBuffer
-                    // Double`: `arrayFromBuffer` snapshots a signal block into
-                    // an array and `bufferFromArray` copies one back. Both
-                    // name `Array` in their signatures, so they belong to this
-                    // library's surface (§5.2 lets the list name what the
-                    // module imports) — MEASURED: without them a program's
-                    // `bounds (arrayFromBuffer (sine …))` was "unknown
-                    // collection op `arrayFromBuffer`".
-                    "arrayFromBuffer",
-                    "bufferFromArray",
-                    "bufferFromDouble",
-                    // The ST wrappers' primitives (`newArray b e`, `readArray`,
-                    // `writeArray`, `modifyArray`) are written over these.
-                    "newArrayFlat",
-                    "newArrayFromListFlat",
-                    "getBounds",
-                    "getElems",
-                    "readArrayFlat",
-                    "writeArrayFlat",
-                    "modifyArrayFlat",
-                ] {
-                    let reachable = env
-                        .modules
-                        .get(&module)
-                        .map(|m| m.imports.clone())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .any(|dep| {
-                            env.value_decl(n, dep)
-                                .is_some_and(|(_, d)| matches!(d, crate::ast::Decl::Builtin { .. }))
-                        });
-                    if reachable && !listed.iter().any(|x| x == n) {
-                        listed.push(n.to_string());
-                    }
-                }
-            }
-            // §9.1's Prelude export list names entities it IMPORTS (§5.2 form 2:
-            // "an entity that it declares, or that it imports from some other
-            // module"), whose representations `Compiler` declares. The list is
-            // in PRELUDE_REEXPORTS; see its own doc for the measured reason.
-            if module == env.module_named("Prelude").unwrap_or(module) {
-                for n in PRELUDE_REEXPORTS {
-                    if !listed.iter().any(|x| x == n) {
-                        listed.push((*n).to_string());
-                    }
-                }
-                // And the TUPLE family, whose arity varies.
-                //
-                // BOTH spellings, because they are two different names in two
-                // different spaces: `Tuple2` is the TYPE, `(,)` the
-                // CONSTRUCTOR. §3.8 makes `(a,b)` and `(,) a b` the same value,
-                // and a tuple literal lowers to the constructor — so exporting
-                // only the type left every program's `(a,b)` pattern and every
-                // desugared `do` binding naming an unexported `(,)`. MEASURED:
-                // `False == False` reported `unknown identifier (,)` once
-                // `Maybe`/`Either` stopped carrying the tuple names through
-                // their own re-export.
-                for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
-                    for n in [
-                        crate::types::ty::tuple_name(arity),
-                        crate::types::ty::tuple_ctor_name(arity),
-                    ] {
-                        if !listed.iter().any(|x| x == &n) {
-                            listed.push(n);
-                        }
-                    }
-                }
-            }
             listed.sort();
             listed.dedup();
             Some(listed)
         }
     };
+    // §9.1's OWN LIST names the built-in vocabulary the Prelude does not
+    // declare — see [`PRELUDE_LANGUAGE_EXPORTS`]. It applies to the FINAL
+    // surface, because §5.2 lets a written entry name an entity the module
+    // IMPORTS: whether the Prelude wrote its list or omitted it, the surface
+    // §9.1 states is the same one.
+    let exports = match exports {
+        Some(mut list) if Some(module) == env.module_named("Prelude") => {
+            for n in PRELUDE_LANGUAGE_EXPORTS
+                .iter()
+                .map(|n| (*n).to_string())
+                .chain(prelude_tuple_exports())
+            {
+                if !list.contains(&n) {
+                    list.push(n);
+                }
+            }
+            list.sort();
+            list.dedup();
+            Some(list)
+        }
+        other => other,
+    };
     env.set_module_exports(module, exports);
+    // §5.2 form 2 rides beside the flat list: the header's `T(..)`/`T(m1, …)`
+    // entries say what travels WITH a name, and `exports_name` reads them back.
+    env.set_module_export_members(module, parsed.export_members.clone());
     imported
 }
-
-const PRELUDE_REEXPORTS: &[&str] = &[
-    // §9.1's own export list: the names this module DECLARES itself (its text
-    // holds `Bool`, `Maybe`, `Either`, `Ordering`, `IO`) or IMPORTS from
-    // `Compiler` (`Int`, `Integer`, `Double`, `Char`, and their operations).
-    //
-    // `Maybe` and `Either` are deliberately ABSENT: §6.1.8 declares them in this
-    // module's own text, so they — and their constructors — are already part of
-    // its export list by §5.2. Re-exporting a name the module itself declares is
-    // a duplicate, and the registration reported exactly that: measured,
-    // `Ambiguous occurrence `Maybe``. Their CONSTRUCTORS are the reason the
-    // declarations moved here: §9.1 exports `Maybe(Nothing, Just)` and
-    // `Either(Left, Right)`, and a name re-exported from another module cannot
-    // bring constructors with it.
-    "Char",
-    "Double",
-    "IO",
-    "Int",
-    "Integer",
-    "Rational",
-    "String",
-    // The TUPLE family. §9.1's own comment says the built-in syntax types
-    // "cannot legally appear in an export list" but ARE exported in effect, and
-    // §3.8 fixes their constructors: `(a,b)` and `(,) a b` are the same value.
-    //
-    // They used to arrive through the `Maybe`/`Either` re-exports by accident —
-    // measured: once those moved into the Prelude's own text, `False == False`
-    // failed with `unknown identifier (,)`, because nothing else on this list
-    // named them.
-    "Tuple2",
-    // The list type AND its two constructors. §9.1's own comment says the list
-    // type "cannot legally appear in an export list" while §3.7 gives it
-    // constructors `[]` and `:`, and a list literal, a cons pattern and the
-    // desugared `do` all lower to them.
-    //
-    // Naming `[]` alone exported the TYPE and left `:` unreachable as a value —
-    // measured: `f = (:)` reported `unknown identifier :`, because the
-    // constructor is a separate name in the value space (§1.4).
-    "[]",
-    ":",
-    // The trivial type: §9.1 gives `data () = ()`, and §6.1 makes its single
-    // value the empty tuple. An empty-bracket literal lowers to it.
-    "()",
-    // `otherwise` is an ordinary `Bool` binding §9.1 declares, and every guard
-    // reads it.
-    "otherwise",
-    // §9.1 `PreludeList`'s names. They are `Decl::Builtin` in `Compiler` — a
-    // primitive states its type in `sig`, so it is a declaration there — and the
-    // Prelude re-exports them by name, exactly as §9 does.
-    //
-    // ALL of §9.1's list functions are here, not just the ones the Prelude
-    // happens to CALL. MEASURED, and the reason this list grew: `map` and `cons`
-    // were missing, so `map` used as a VALUE was `unknown identifier` while
-    // `length` — the one entry present — resolved. §9.1 declares every name
-    // below in `PreludeList`, so a program sees them through the Prelude exactly
-    // as it sees `length`.
-    "length",
-    // `cons` is NOT here: §9.1's list constructor is `:`, which the entry above
-    // already exports. A second, non-standard spelling would be a name the
-    // Report does not declare.
-    "head",
-    "tail",
-    "map",
-    "foldl",
-    "filter",
-    "concatMap",
-    // `(++)` IS §9.1's name and is the ONLY exported spelling. The two bodies
-    // behind it — `__append_list` (any list) and `__concat_string` (the `String`
-    // case, where the interpreter joins without building a spine) — are
-    // INTERNAL: they stay declared so the Prelude's own `(++) a b = __append_list
-    // a b` and the `Show` instances can call them, and they are deliberately
-    // NOT re-exported, because a second spelling of a standard operation makes
-    // a user's own `__append_list` collide for no reason.
-];
 
 /// The names §9.1's Prelude export list takes from the built-in layer.
 ///
@@ -6483,7 +6860,39 @@ impl TypeEnv {
                 _ => {}
             }
         }
-        // 3. Data type BODIES: fill the placeholders from step 2, now that the
+        // 3. VALUE NAMES, BEFORE ANY BODY IS QUALIFIED.
+        //
+        //    `qualify_body` resolves a body's free names against THIS module's
+        //    declarations (§5.5.2), and Haskell has no declaration order: a
+        //    definition may name one written further down. MEASURED: the
+        //    `Foldable []` instance's `length` names `foldlOverList`, which is
+        //    declared AFTER the instance — the instance body was qualified
+        //    first, `foldlOverList` was not a binding yet, and the reference
+        //    kept the CALLER's owner, so lowering reported
+        //    `unknown foldlOverList in value lowering`.
+        //
+        //    Binding every value name here, before the class/instance pass,
+        //    makes the qualification order-independent. The later `Decl::Eval`
+        //    arm re-binds the same names with the same arity, so nothing is
+        //    widened: `bind` is the one place a name enters the VALUE space.
+        for decl in decls {
+            if let Decl::Eval { name, body, .. } = decl {
+                // A name already bound by this module is the same entity.
+                if matches!(
+                    self.resolve(name, NameSpace::Var, module),
+                    Resolution::Unknown
+                ) {
+                    self.bind(
+                        name,
+                        module,
+                        NameKind::Value {
+                            arity: crate::types::infer::leading_lambda_count(body),
+                        },
+                    )?;
+                }
+            }
+        }
+        // 4. Data type BODIES: fill the placeholders from step 2, now that the
         //    fragment's synonyms exist, so `data P = P { x: Angles }; type
         //    Angles = Double` resolves. This is the SAME step a user module
         //    takes — there is one registration path.
@@ -7743,6 +8152,7 @@ impl TypeEnv {
                 name,
                 imports: Vec::new(),
                 exports: None,
+                export_members: Vec::new(),
                 import_specs: HashMap::new(),
                 bodies: Vec::new(),
                 value_tys: std::collections::HashMap::new(),
@@ -7889,12 +8299,54 @@ impl TypeEnv {
             }
         }
 
+        // 1b. THE MODULE'S OWN `import` LINES (§5.3), BEFORE ANYTHING ELSE.
+        //
+        //     THE RULE IS THE SAME FOR EVERY MODULE: compile its imports first,
+        //     then itself. A compiler-owned module used to take its graph from
+        //     the Rust table `builtin_dependencies` and IGNORE its own `import`
+        //     lines — they were parsed into `Module::imports` and dropped. The
+        //     Prelude is where that showed: it imports `RLC.Classes`, the table
+        //     did not say so, and every class name was missing while its bodies
+        //     were typed.
+        //
+        //     Reading the text means the graph is stated ONCE, where Haskell
+        //     states it.
+        let textual = parse_import_names(&text);
+        for dep_name in &textual {
+            let Some(dep) = compiler_modules(mode)
+                .into_iter()
+                .find(|d| d.name == *dep_name && d.applies_to(mode))
+            else {
+                continue;
+            };
+            let id = self.compile_embedded_module(&dep, mode, typed_modules)?;
+            if !dep_ids.contains(&id) {
+                dep_ids.push(id);
+            }
+        }
+
+        // 1c. §5.6.1: EVERY module gets the Prelude implicitly. The modules
+        //     BELOW the Prelude are the exception by construction — they are
+        //     what the Prelude is built ON, so an edge to it would be the cycle
+        //     the layer split removes.
+        let below_prelude = matches!(
+            import.name.as_str(),
+            "RLC.base" | "RLC.prim" | "Prelude" | "RLC.Classes" | "RLC.Internal.ST"
+        );
+        if !below_prelude {
+            if let Some(prelude_id) = self.module_named("Prelude") {
+                if !dep_ids.contains(&prelude_id) {
+                    dep_ids.push(prelude_id);
+                }
+            }
+        }
+
         // 2. The frame, WITH the imports the recursion decided.
         let id = self.begin_module_with_imports(&import.name, &dep_ids);
         self.imported_modules.insert(import.name.clone());
 
         // 3. Its own declarations into ITS OWN table.
-        let decls = import_embedded_module(self, id, &text);
+        let decls = import_embedded_module(self, id, &import.name, &text);
         // The module's BODIES, beside the names it owns.
         if let Some(module) = self.modules.get_mut(&id) {
             module.bodies = decls.clone();
@@ -8726,10 +9178,63 @@ impl TypeEnv {
                 if list.iter().any(|n| n == name) {
                     return true;
                 }
+                // §5.2 FORM 2: `C(m1, …, mn)` — the entity and the members it
+                // brings with it. On the EXPORT side this is what lets a module
+                // hand out a CLASS and its methods (or a type and its
+                // constructors) without naming each one: `Foldable(..)` is every
+                // method, `Foldable(length, sum)` is exactly those two.
+                //
+                // MEASURED WHY IT IS NEEDED HERE AND NOT ONLY ON IMPORTS: GHC's
+                // `Prelude` re-exports a SUBSET of `Foldable`'s methods
+                // (`toList`/`fold`/`foldMap'`/`foldr'` are `not in scope`), so
+                // the surface cannot be stated by the bare class name and
+                // cannot be stated by a flat name list either — a flat list
+                // cannot say that `length` ARRIVES WITH ITS CLASS. The same
+                // `subordinate_of` rule that
+                // answers `import A (T(..))` answers this, because §5.2 gives the
+                // export list the same three entry forms as §5.3.1 gives the
+                // import specification.
+                for entry in list {
+                    let Some((all_members, members)) = self.written_members(m, entry) else {
+                        // The entry carries no parentheses: it names itself and
+                        // nothing else (`Foldable`, bare, exports no method).
+                        continue;
+                    };
+                    if self.subordinate_of(
+                        self.declaring_module_of_any(entry, m).unwrap_or(m),
+                        entry,
+                        all_members,
+                        &members,
+                        name,
+                        space,
+                    ) {
+                        return true;
+                    }
+                }
                 self.reexported_by(list, m, name, space)
             }
             Some(None) => self.declared_in(m, name, space).is_some(),
             None => false,
+        }
+    }
+
+    /// The MEMBERS an export list attaches to a written `C(…)` entry.
+    ///
+    /// `exports` keeps one flat string per entry, so `Foldable(length, sum)` is
+    /// stored as `Foldable`; this reads the written member list back from the
+    /// module's parsed header. An entry that omits the parentheses (`Foldable`,
+    /// no members) is not the same as `Foldable(..)`, and neither is guessed
+    /// here: `None` means the entry carries no member specification, so the
+    /// class name alone is exported.
+    fn written_members(&self, m: ModuleId, owner: &str) -> Option<(bool, Vec<String>)> {
+        let specs = &self.modules.get(&m)?.export_members;
+        let item = specs.iter().find(|i| i.name == owner)?;
+        if item.all_members {
+            Some((true, Vec::new()))
+        } else if !item.members.is_empty() {
+            Some((false, item.members.clone()))
+        } else {
+            None
         }
     }
 
@@ -8760,7 +9265,7 @@ impl TypeEnv {
     }
 
     /// The modules `from` imports.
-    fn imports_of(&self, from: ModuleId) -> &[ModuleId] {
+    pub(crate) fn imports_of(&self, from: ModuleId) -> &[ModuleId] {
         self.modules
             .get(&from)
             .map(|m| m.imports.as_slice())
@@ -8801,6 +9306,15 @@ impl TypeEnv {
     pub fn set_module_exports(&mut self, m: ModuleId, exports: Option<Vec<String>>) {
         if let Some(info) = self.modules.get_mut(&m) {
             info.exports = exports;
+        }
+    }
+
+    /// Record the MEMBERS a written export list attaches to its entries — §5.2
+    /// form 2. Called beside [`Self::set_module_exports`], which stores the flat
+    /// names: the two halves of one list, from one header.
+    pub fn set_module_export_members(&mut self, m: ModuleId, members: Vec<crate::ast::ImportItem>) {
+        if let Some(info) = self.modules.get_mut(&m) {
+            info.export_members = members;
         }
     }
 
@@ -9041,6 +9555,35 @@ impl TypeEnv {
     /// modules has no single owner — so it answers `None` in that case rather
     /// than picking one. Only registry-wide integrity checks ask this; a name
     /// query on behalf of a module goes through [`Self::resolve`].
+    /// The module that declares `name` in the VALUE space, from `from`.
+    ///
+    /// The SCOPE-INDEPENDENT answer a reference falls back to when the module
+    /// its text was written in cannot see the name: one entity, resolved in the
+    /// right scope.
+    pub fn declaring_module_of_any(&self, name: &str, from: ModuleId) -> Option<ModuleId> {
+        if let Resolution::Declared(b) = self.resolve(name, NameSpace::Var, from) {
+            return Some(b.module);
+        }
+        // NOT VISIBLE FROM HERE, BUT DECLARED SOMEWHERE — and a body being
+        // lowered is text from ONE module, so the entity is not ambiguous: the
+        // scope the call site asked was simply not the text's (§5.5.2, where an
+        // inlining site is not a scope). The scan is over the VALUE space and
+        // takes the lowest module id for determinism when a name is genuinely
+        // declared twice — that case is `Ambiguous` at the USE, which this
+        // fallback never decides.
+        let mut ids: Vec<ModuleId> = self
+            .symbols
+            .iter()
+            .filter(|(_, syms)| {
+                syms.declared
+                    .contains_key(&(name.to_string(), NameSpace::Var))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids.first().copied()
+    }
+
     fn declaring_module_of(&self, name: &str) -> Option<(ModuleId, &NameBinding)> {
         let mut found: Option<(ModuleId, &NameBinding)> = None;
         let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
@@ -9070,6 +9613,29 @@ impl TypeEnv {
     /// MEASURED: `import Prelude (head); x = head [1.0]` failed with
     /// `unknown identifier cons`, because lowering `head`'s body resolves
     /// `cons` through `Prelude` and `Prelude.values["cons"]` is absent.
+    /// The SCHEME `name` denotes for a reader in `from` (§5.5.2).
+    ///
+    /// [`Self::declaring_module_visible_from`] answers WHICH module declares the
+    /// name; this answers what that module SAYS about it. The two are one rule
+    /// asked twice, so a caller does not have to repeat the resolution steps:
+    /// a re-export makes `Prelude` the module a name is visible THROUGH, while
+    /// the scheme lives in the module that DECLARES it.
+    ///
+    /// MEASURED, and the reason it exists: inference's application path looked
+    /// only in the CURRENT module's in-flight declarations, so a name imported
+    /// from another module was not found there and fell through to the generic
+    /// fallback — where `foldlOverList f z xs`, written against a declaration
+    /// in `Data.Foldable`, was not typed as that declaration's application.
+    pub fn visible_value_scheme(&self, name: &str, from: ModuleId) -> Option<Scheme> {
+        let owner = self.declaring_module_visible_from(name, from)?;
+        self.modules
+            .get(&owner)?
+            .values
+            .get(&(name.to_string(), NameSpace::Var))?
+            .final_scheme()
+            .cloned()
+    }
+
     pub fn declaring_module_visible_from(&self, name: &str, from: ModuleId) -> Option<ModuleId> {
         // The one-entity case answers directly.
         match self.resolve(name, NameSpace::Var, from) {
@@ -9516,11 +10082,34 @@ impl TypeEnv {
     /// `a := Idx` demanded `Ix Idx`, declared in the program, and the body was
     /// written in `Data.Ix` — no import edge exists in either direction.
     pub fn any_instance_of(&self, class: &str, ty_key: &str) -> bool {
-        self.symbols.values().any(|syms| {
-            syms.instances
+        self.instance_anywhere(class, ty_key).is_some()
+    }
+
+    /// The `(class, HEAD)` instance wherever it is declared.
+    ///
+    /// INSTANCES ARE GLOBAL (Haskell 2010 §4.3.2: "instance declarations are
+    /// not named, nor are they part of a module's export list; they are global
+    /// facts"). A module cannot import or hide one, and a body written in
+    /// module A selects the same instance when it is inlined into module B.
+    ///
+    /// MEASURED: `take n xs = … n - 1 …` is written in the Prelude and inlined
+    /// into `Main`; asking for `Num Int` with `from = Main` found nothing
+    /// because `instance Num Int` is declared in the PRELUDE and the query was a
+    /// §5.5.2 VISIBILITY question. It is not one: the instance is a fact about
+    /// `Int`.
+    ///
+    /// Deterministic when a class/head pair is declared twice (which §4.3.2
+    /// makes a program error): the LOWEST module id wins, so the answer cannot
+    /// vary between runs.
+    pub fn instance_anywhere(&self, class: &str, ty_key: &str) -> Option<&InstanceInfo> {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        ids.into_iter().find_map(|id| {
+            self.symbols
+                .get(&id)?
+                .instances
                 .get(class)
                 .and_then(|by_ty| by_ty.get(ty_key))
-                .is_some()
         })
     }
 

@@ -2982,7 +2982,10 @@ pub(crate) fn method_dispatch_key(
             });
         if let Some(solved) = solved {
             if let Some(key) = crate::types::ty::value_type_key(env, &solved) {
-                let registered = env.instance_of(class_name, key.as_str(), from).is_some();
+                // §4.3.2: instances are GLOBAL. A body inlined from another
+                // module must select the same instance there, so this asks
+                // the registry, not the import graph.
+                let registered = env.instance_anywhere(class_name, key.as_str()).is_some();
                 if registered {
                     return Some((key, ClassVarSubst::Ty(solved)));
                 }
@@ -3002,7 +3005,7 @@ pub(crate) fn method_dispatch_key(
             // solved type would type the parameter as `Con("Array", [])` and
             // reject the real argument.
             if let Some(head) = env.type_name_of_vty(&solved) {
-                if env.instance_of(class_name, head.as_str(), from).is_some() {
+                if env.instance_anywhere(class_name, head.as_str()).is_some() {
                     return Some((head, ClassVarSubst::Ty(solved)));
                 }
             }
@@ -5405,6 +5408,21 @@ fn infer_module_in(
         // could see something it never imported.
         let mut mc = Ctx::for_module(std::rc::Rc::new(env.clone()), module_id, mode, &[], 0);
         mc.in_instance_body = true;
+        // INSTANCES FIRST, THEN THE MODULE'S OWN BODIES.
+        //
+        // A body is typed against the INSTANCES its methods select, and a
+        // module's instances are as much its declarations as its definitions
+        // are. Typing the bodies first meant a body could not see an instance
+        // written beside it: MEASURED, the Prelude's
+        // `take n xs = … n - 1 …` reported "cannot resolve method `-` of
+        // `Num`: the argument type is not concrete", because `instance Num Int`
+        // lives in the same module and had not been typed yet. The SAME source
+        // in a user module compiled, where the Prelude's instances arrived
+        // through the import chain.
+        //
+        // Order inside one module is not observable in Haskell (§4.5: a
+        // declaration group's instances are in scope throughout), so this is
+        // the shape the language states.
         infer_decl_group(&mut mc, &bodies)?;
         if std::env::var("ZNOVAL").is_err() {
             validate_instances(&mut mc)?;
@@ -9287,20 +9305,37 @@ fn infer_expr_expected(
         }
         Expr::Apply { callee, arg, span } => match callee.as_ref() {
             // A named callee keeps the name-dispatched rule (builtin signature,
-            // class method, user scheme, kernel fallback). It is dispatched with
-            // the WHOLE SPINE's arguments, because a method's arity is a
-            // property of its declaration — `f a b` is two nodes and the rule
-            // needs the pair.
+            // class method, user scheme, kernel fallback).
+            //
+            // ONE ARGUMENT — THIS NODE'S (Haskell 2010 §4.3.3). `f a b` is
+            // ALREADY `Apply(Apply(Ref f, a), b)` in the AST: the parser's
+            // currying pass did that, so this node applies `arg` and the OUTER
+            // node applies the next argument to the RESULT. There is no n-ary
+            // application in the language, and none is reconstructed here.
+            //
+            // `flatten_apply` used to be called here, collecting the whole spine
+            // back into a list. That is a Rust-boundary device (a builtin or
+            // foreign operation collects its operands because the call it makes
+            // is n-ary) and it may be used for CONSTRUCTORS, whose payload is a
+            // field list — never to rebuild an application the language does not
+            // have. MEASURED: rebuilding it here meant an imported declaration
+            // was applied to the spine through the generic fallback, where only
+            // the first argument was consumed and the rest were dropped.
             Expr::Ref(name, callee_owner, _) => {
-                let (_, spine) = e.flatten_apply();
-                let args: Vec<Expr> = spine.into_iter().cloned().collect();
                 // THE QUALIFIER travels with the callee (§5.5.2): an inlined
                 // body dispatches in ITS module's scope, not the caller's.
                 // MEASURED: the Prelude's `show x = __show_double x` is typed
                 // with `ctx.module = Main`, so without this the builtin
                 // declaration was looked up in `Main` and the call reported
                 // "unknown collection op `__show_double`".
-                infer_apply_impl_owned(ctx, name, *callee_owner, &args, *span, expected)
+                infer_apply_impl_owned(
+                    ctx,
+                    name,
+                    *callee_owner,
+                    std::slice::from_ref(arg),
+                    *span,
+                    expected,
+                )
             }
             // Any other callee (a projection, a lambda, an application result)
             // has no name to dispatch on: infer the callee as a function value
@@ -11543,66 +11578,21 @@ fn infer_apply_expr(
     // reference (a lambda, a field projection, a nested application of another
     // expression) keeps the generic runtime-application path below.
     //
-    if let Some((name, chain_args, callee_owner)) = uncurry_name_chain_owned(callee) {
-        // THE CALLEE'S QUALIFIER travels with the name: an inlined body resolves
-        // its own module's entities (§5.5.2).
-        let from = callee_owner;
-        let mut all: Vec<&Expr> = chain_args;
-        all.extend(args.iter());
-        let owned: Vec<Expr> = all.into_iter().cloned().collect();
-        // A METHOD is applied to its DECLARED arguments, and a SURPLUS applies
-        // to the RESULT: `(unwrap k) 3.0` is `(unwrap k)` then `3.0` (Haskell
-        // 2010 §4.3.3, `f a b` = `(f a) b`). Un-currying the chain above merges
-        // the two, which would ask a 1-argument method for 2 — so a method's
-        // call is split here: type the declared application, then apply its
-        // result type to the rest.
-        if let Some(class_name) = ctx.env.class_of_method(&name, ctx.module) {
-            let arity = ctx
-                .class_of(&class_name)
-                .and_then(|info| info.methods.iter().find(|(m, _)| m == &name))
-                .map(|(_, sig)| sig.arg_count());
-            if let Some(arity) = arity {
-                if arity > 0 && owned.len() > arity {
-                    let head_args: Vec<Expr> = owned[..arity].to_vec();
-                    let surplus: Vec<Expr> = owned[arity..].to_vec();
-                    // A method whose DECLARED arguments are exactly the first
-                    // `arity` of this spine: the call's own expected type is the
-                    // expected type of ITS result, which is exactly what the
-                    // declared application produces. Passing `None` here was
-                    // measured to drop the expectation one level down a nested
-                    // default body: `second`'s `compose (compose (arr …) …) (arr
-                    // …)` reached the INNER `compose` with no expected type
-                    // (measured: the inner `compose` arrived with `expected =
-                    // None` while the outer had
-                    // `Kleisli a (b, c) (b, d)`), so its container stayed an
-                    // unsolved `a` and dispatch reported "the argument type does
-                    // not apply `a`".
-                    let head_ty = infer_apply_impl_owned(
-                        ctx,
-                        &name,
-                        callee_owner,
-                        &head_args,
-                        span,
-                        expected.clone(),
-                    )?;
-                    // The surplus applies to the method's RESULT — but only when
-                    // that result IS a function. When it is not, this is genuine
-                    // over-application and the shared arity rule must report it
-                    // with the method's declared arity (a pinned message), so
-                    // fall through to `infer_apply_impl` below instead of
-                    // inventing a different error.
-                    let head_vty = ctx.subst.resolve_value(&head_ty.vty);
-                    if matches!(head_vty, ValueTy::Thunk(..)) {
-                        let head_expr = Expr::Ref(name.clone(), callee_owner, span);
-                        return infer_chain_over(
-                            ctx, &head_expr, &head_vty, &surplus, span, expected,
-                        );
-                    }
-                }
-            }
-        }
-        return infer_apply_impl_owned(ctx, &name, callee_owner, &owned, span, expected);
-    }
+    // NO NAME-CHAIN RECONSTRUCTION HERE.
+    //
+    // `infer_apply_expr` used to call `uncurry_name_chain_owned(callee)` and
+    // append this node's argument, rebuilding the whole written spine into ONE
+    // argument list and handing it to the name-dispatched arms. That undoes the
+    // parser's currying: the AST already spells `f a b` as
+    // `Apply(Apply(Ref f, a), b)`, so the list existed only to satisfy arms that
+    // want arity — and those arms are reached from `Expr::Apply`'s `Expr::Ref`
+    // case, one node at a time. Rebuilding it here made the OUTER node re-type
+    // the INNER application with the outer node's expected type, so
+    // `show (length (map f xs))` typed `map f xs` at `Double` (MEASURED:
+    // "no instance of `Foldable` for constructor `Double`").
+    //
+    // What remains is the generic runtime application: infer the callee as a
+    // function value and apply THIS node's one argument to it.
     // Thread the call's expected result type into the callee as a `Func`
     // signature (`Thunk([fresh; arity], [expected])`) so a result-directed
     // method chain in callee position (`(compose …).unKleisli` in a
@@ -11969,35 +11959,24 @@ fn infer_apply_impl_owned(
     span: Span,
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
-    let from = owner;
-    // ARITY IS NOT A SEPARATE JUDGEMENT. Application is curried (Haskell 2010
-    // §4.3.3), so extra arguments apply to the RESULT: `f a b c` is
-    // `(f a b) c`. A call with more arguments than the callee's declared arity
-    // therefore fails at the RESULT — a value that is not a function — which is
-    // exactly how GHC reports it (9.10.3: "The function 'Just' is applied to
-    // two visible arguments, but its type 'a -> Maybe a' has only one").
+    // ONE APPLICATION, ONE ARGUMENT (Haskell 2010 §4.3.3).
     //
-    // The declared arity is the callee's when it has one; a callee whose arity
-    // is not knowable here keeps every argument (the surplus pass below then
-    // sees an exhausted parameter list and applies the rest to the result).
-    let arity = ctx.env.class_of_method(name, from).and_then(|class_name| {
-        ctx.class_of(&class_name)
-            .and_then(|info| info.methods.iter().find(|(m, _)| m == name))
-            .map(|(_, sig)| sig.arg_count())
-    });
-    let split = arity.filter(|a| *a > 0 && args.len() > *a);
-    let (call_args, surplus): (&[Expr], &[Expr]) = match split {
-        Some(a) => args.split_at(a),
-        None => (args, &[]),
-    };
-    let head = infer_apply_impl_scoped(ctx, name, owner, call_args, span, expected.clone())?;
-    if surplus.is_empty() {
-        return Ok(head);
-    }
-    // One application per surplus argument, against the callee's result type.
-    let head_vty = head.vty.clone();
-    let what = format!("`{name}`");
-    infer_chain_over_named(ctx, &head_vty, surplus, span, expected, &what)
+    // A METHOD IS NOT A DIFFERENT SHAPE FROM ANY OTHER VALUE. `(+) 1.0` is the
+    // same judgement as `f 1.0`: apply the callee's type to one argument and
+    // yield what is left. This function used to look the method's DECLARED
+    // arity up here, split the incoming list at it, and apply the remainder to
+    // the RESULT — a path only methods had, which is exactly what a curried
+    // language must not need.
+    //
+    // It is also where a real defect hid: the caller passed the WHOLE spine
+    // (`flatten_apply`), so a method could be "completed" in one judgement while
+    // an ordinary function was not, and the two disagreed about a nested call's
+    // expected type. The parser already curries `f a b` into
+    // `Apply(Apply(Ref f, a), b)`; `Expr::Apply` now dispatches ONE node at a
+    // time, so this receives one argument and there is no remainder to split.
+    //
+    // `infer_apply_impl_scoped` applies exactly that one argument.
+    infer_apply_impl_scoped(ctx, name, owner, args, span, expected)
 }
 
 /// [`infer_apply_impl_inner`] WITH the callee's QUALIFIER.
@@ -12063,10 +12042,15 @@ fn infer_apply_impl_scoped(
         }
         cur
     });
-    let is_runst = matches!(
-        crate::ir::effect_op_of(name),
-        Some(crate::ir::ValueEffectOp::RunST | crate::ir::ValueEffectOp::RunSTArray)
-    ) && sig_shape.is_some_and(|sig| {
+    // RANK-2 IS A PROPERTY OF THE SIGNATURE, NOT OF THE FUNCTION (§4.1.2: a
+    // type may carry a `forall` in argument position once rank-N is available).
+    // This test reads ONLY the declared type: its first argument is
+    // `TForall`-headed. MEASURED: `runST :: (forall s. ST s a) -> a` and
+    // `runSTArray :: (forall s. ST s (STArray s i e)) -> Array i e` are the two
+    // such signatures in the registered surface, and the old test ALSO required
+    // `effect_op_of(name)` to name one of them — a name table that could only
+    // ever agree with this check, never add to it.
+    let is_rank2 = sig_shape.is_some_and(|sig| {
         matches!(
             sig,
             crate::ast::TypeExpr::TFunc(args, _)
@@ -12075,7 +12059,7 @@ fn infer_apply_impl_scoped(
                     .is_some_and(|a| matches!(a, crate::ast::TypeExpr::TForall(_, _)))
         )
     });
-    if is_runst {
+    if is_rank2 {
         if args.len() != 1 {
             return Err(CompileError::Type {
                 msg: format!("`{name}` expects 1 argument, got {}", args.len()),
@@ -13882,6 +13866,91 @@ fn infer_apply_impl_scoped(
                 &mut ctx.subst,
             ) {
                 Some(c) => c,
+                // A CONTAINER STILL A VARIABLE IS A DEFERRED CONSTRAINT, NOT A
+                // FAILED CALL (§4.5: an unresolved class constraint is a
+                // RESIDUAL, spent when the type becomes known).
+                //
+                // MEASURED: `f xs = length xs` reported "the argument type does
+                // not apply `t`", because `xs`'s type is a variable at the call
+                // — while the caller's `f [1.0]` fixes `xs := [Double]` one step
+                // later. GHC accepts the same program by recording the
+                // constraint, and so does rill's own result-directed path (the
+                // `deferred` arm below); the class-variable-in-PARAMETER path
+                // was the one place that turned "not known yet" into an error.
+                //
+                // The METHOD is then typed directly from its signature, which
+                // is what a class method IS (an ordinary function here): the
+                // class variable stays the pattern's own head, the argument
+                // keeps that shape, and the residual carries the demand to a
+                // stage that knows the container.
+                // THE CONTAINER IS STILL THE PATTERN ITSELF (`Con(t, args)`,
+                // `t` the class variable): `infer_method_value_vty_expected`
+                // typed the argument AT that expectation, so an argument whose
+                // type is not known yet carries the pattern rather than a real
+                // constructor. That is "not decided yet", not "does not apply".
+                // ONLY A HIGHER-KINDED CONTAINER IS DEFERRED.
+                //
+                // The class variable must be APPLIED to an argument (`t a`,
+                // `Foldable`/`Monad`/`Functor`) — that is the case where the
+                // head is a type CONSTRUCTOR the argument has not fixed yet.
+                // A plain `Num a`/`Eq a` sits in the ARGUMENT's position, and
+                // its parameter is the class variable itself: deferring that
+                // would turn `n + 1.0` inside an unannotated definition into an
+                // unresolved `Num ?` (MEASURED: 8 tests fell over with "cannot
+                // resolve method `+` of `Num`: the argument type is not
+                // concrete").
+                None if {
+                    let resolved = ctx.subst.resolve_value(&match_target);
+                    // The container pattern is `Con(t, args)` with a
+                    // NON-EMPTY arg list: `t` applied. A bare class variable
+                    // has no application and keeps the old diagnostic.
+                    let applied_pattern = matches!(&pattern, ValueTy::Con(_, a) if !a.is_empty());
+                    applied_pattern
+                        && (matches!(
+                            resolved,
+                            ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)
+                        ) || matches!(
+                            &resolved,
+                            ValueTy::Con(h, _) if h.is(&ctx.env, &class_var)
+                        ))
+                } =>
+                {
+                    // THE CONTAINER'S OWN VARIABLE IS THE ONE THE RESIDUAL
+                    // MUST WATCH (Haskell 2010 §4.5).
+                    //
+                    // The argument's type is already the variable the call site
+                    // will later solve (`xs := [Double]`), so the class demand
+                    // has to name THAT variable. Minting a fresh one here left
+                    // the demand attached to nothing the application could
+                    // reach: MEASURED, `target=Var(1)` beside `cv=4`, and the
+                    // residual survived as "no instance of `Foldable` for type
+                    // `t`" however concretely the definition was applied.
+                    //
+                    // `class_var_pattern`'s `Con("t", …)` is a MATCHING device
+                    // for `match_ctor_pattern`'s name-first test, never a type —
+                    // recording it in the substitution is what once bound the
+                    // argument to an unsolvable name.
+                    let cv = ctx.fresh_id();
+                    let (param_tys, ret) = signature_param_and_result_tys_conv(
+                        &ctx.env,
+                        ctx.module,
+                        &class_var,
+                        &ClassVarSubst::Var(cv),
+                        sig,
+                        || ValueTy::Var(ctx.bump()),
+                    );
+                    let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
+                    let what = format!("method `{name}` of `{class_name}`");
+                    return apply_args_curried(
+                        ctx,
+                        &param_tys,
+                        &ret,
+                        args,
+                        span,
+                        &what,
+                        ArgUnify::Exact,
+                    );
+                }
                 None => {
                     return Err(CompileError::Type {
                         msg: format!(
@@ -14469,33 +14538,59 @@ fn infer_apply_impl_scoped(
         // `Thunk` captures — the same derivation
         // `Lowerer::fn_param_tys` reads, so the two cannot disagree.
         check_def_call_args(ctx, name, args, &ty.vty)?;
-        return Ok(ArrowTy::value(
-            applied_result(ctx, &ty.vty, scheme_arity).unwrap_or_else(|| ty.vty.clone()),
-        ));
+        let rr = applied_result(ctx, &ty.vty, scheme_arity).unwrap_or_else(|| ty.vty.clone());
+        return Ok(ArrowTy::value(rr));
     }
-    // Fallback: builtin reference (abs, sin, +, etc.) applied to arguments.
-    // The unary core applies one argument at a time; the parser has already
-    // curried multi-argument applications into nested `ApplyExpr`, so this
-    // name-based arm receives at most one argument.
+    // Fallback: a reference that is NEITHER a class method NOR a known
+    // declaration — a builtin (`abs`, `sin`, `+`) or a name this arm must type
+    // from its own reference type.
+    //
+    // ONE ARGUMENT PER STEP (Haskell 2010 §4.3.3). The parser has already
+    // curried `f a b` into `Apply(Apply(Ref f, a), b)`, and this arm is reached
+    // with the WHOLE flattened spine, so it must walk that spine one argument at
+    // a time: apply `args[0]`, then apply the RESULT to `args[1]`, and so on.
+    //
+    // It used to take `args[0]` and drop the rest. That is not a partial
+    // application — it silently DISCARDED arguments the source wrote, so
+    // `foldlOverList f z xs` came back as the two-parameter remainder
+    // `b -> [a] -> b` (MEASURED) while the same shape against a declaration in
+    // the program's own module answered its result type. The unary rule is not
+    // a stylistic preference here: the surplus arguments are applications of a
+    // RESULT, and which result they meet is decided by the step just before.
     let callee = infer_ref(ctx, name, span)?;
     if args.is_empty() {
         return Ok(callee);
     }
-    let arg = &args[0];
-    // A numeric literal argument to a Buffer-consuming function (`sin 440.0`)
-    // is a SIGNAL constant: infer it with `Buffer` expected so the literal
-    // unifies as a buffer value, not a value Double.
-    let want_buffer = match ctx.subst.resolve_value(&callee.vty) {
-        ValueTy::Thunk(arg, _) => arg.as_ref().is_buffer(&ctx.env),
-        _ => false,
-    };
-    let at = if matches!(arg, Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _)) && want_buffer
-    {
-        infer_expr_expected(ctx, arg, Some(ctx.env.buffer_vty()))?
-    } else {
-        infer_expr(ctx, arg)?
-    };
-    apply_one(ctx, &callee, &at, name, arg.span())
+    let mut cur = callee;
+    for (step, arg) in args.iter().enumerate() {
+        // THE CURRENT PARAMETER IS THE ARGUMENT'S EXPECTATION (§4.3.3).
+        //
+        // Each step applies one argument to the parameter of the arrow in hand.
+        // Typing the argument with NO expectation left the literal to default
+        // (`[10.0]` came out `[Integer]`, MEASURED), while a parameter type is
+        // exactly what §6.4.1's `fromInteger` and a list literal's element type
+        // are decided by — the same expectation `apply_args_curried` threads
+        // through a primitive's declared signature.
+        //
+        // NO BUFFER ARM: a buffer is an ordinary value and `Buffer` an ordinary
+        // class (AGENTS.md: "a buffer is an ordinary first-class value"). A
+        // numeric literal is typed by the ordinary rule against the parameter
+        // like any other argument; there is no buffer-private literal rule,
+        // just as there is none for `Int`/`Double`/`Integer`.
+        let expected_param = match ctx.subst.resolve_value(&cur.vty) {
+            ValueTy::Thunk(param, _) => Some(param.as_ref().clone()),
+            _ => None,
+        };
+        let at = infer_method_value_vty_expected(ctx, arg, "argument", expected_param)?;
+        let at = ArrowTy::value(at);
+        let what = if step == 0 {
+            name.to_string()
+        } else {
+            format!("`{name}` applied to {} argument(s)", step)
+        };
+        cur = apply_one(ctx, &cur, &at, &what, arg.span())?;
+    }
+    Ok(cur)
 }
 
 /// Check a named definition's actual arguments against its formal parameter

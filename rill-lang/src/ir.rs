@@ -631,7 +631,13 @@ pub fn effect_op_of(name: &str) -> Option<ValueEffectOp> {
         "getElems" => ValueEffectOp::GetArrayElems,
         "newArrayFromListFlat" => ValueEffectOp::NewArrayFromListFlat,
         "fromList" => ValueEffectOp::StreamFromList,
-        "toList" => ValueEffectOp::StreamToList,
+        // `readAll`, NOT `toList`: the name belongs to `Data.Foldable`'s class
+        // method (MEASURED on GHC 9.10.3: `toList` is `Variable not in scope`
+        // without `import Data.Foldable`). io-streams spells its drain `toList`
+        // too, but in its OWN module and always qualified (`Streams.toList`), so
+        // there is no collision there; rill's modules cannot qualify, so the
+        // stream drain gets a distinct name. The opcode is still `StreamToList`.
+        "readAll" => ValueEffectOp::StreamToList,
         "write" => ValueEffectOp::StreamWrite,
         "read" => ValueEffectOp::StreamRead,
         "atEnd" => ValueEffectOp::StreamAtEnd,

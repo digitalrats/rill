@@ -1782,6 +1782,10 @@ pub fn reduce_with_cafs_mode(
         // bodies the reducer rewrites.
         module: program.module.clone(),
         exports: program.exports.clone(),
+        // The header's §5.2 form-2 member lists travel with the surface for the
+        // same reason the flat names do: they ARE the surface, and the reducer
+        // rewrites bodies, not headers.
+        export_members: program.export_members.clone(),
         // The imports travel with the module for the same reason its surface
         // does: they are part of its header, and the bodies the reducer rewrites
         // are read in the scope those imports create.
@@ -2079,6 +2083,7 @@ mod tests {
         let reduced = Module {
             module: program.module.clone(),
             exports: program.exports.clone(),
+            export_members: Vec::new(),
             imports: Vec::new(),
             decls: program
                 .decls

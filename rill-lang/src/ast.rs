@@ -1569,6 +1569,19 @@ pub struct Module {
     /// none (measured: GHC 9.10.3 compiles `module Test where main = 0.0`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub exports: Option<Vec<String>>,
+    /// The MEMBERS each written export entry attaches to its name — §5.2 form 2.
+    ///
+    /// `exports` stores one flat string per entry, so `Foldable(length, sum)` is
+    /// `"Foldable"` there and the method list would be LOST. It is not a
+    /// formatting detail: the list IS the surface — `Foldable(..)` hands out
+    /// every method, `Foldable(length)` hands out one, and a bare `Foldable`
+    /// hands out none. GHC's `Prelude` uses the middle form, so without this
+    /// field a surface like its own cannot be written at all.
+    ///
+    /// Empty for a module whose header has no list, or whose entries name bare
+    /// names.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub export_members: Vec<crate::ast::ImportItem>,
     /// The module's IMPORT DECLARATIONS, in source order (Haskell 2010 §5.1's
     /// `impdecls`, which precede `topdecls`).
     ///

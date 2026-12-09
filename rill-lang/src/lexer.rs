@@ -379,7 +379,7 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
     let mut out = Vec::new();
 
     let is_ident_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
-    let is_ident_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let is_ident_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'\'';
     // Haskell 2010 §2.2: `ascSymbol → ! # $ % & * + . / < = > ? @ \ ^ | - ~ :`
     // (the report's `⋆` glyph is `*`). `uniSymbol` extends this to any Unicode
     // symbol or punctuation MINUS `special`, `_`, `"` and `'`; the ASCII set

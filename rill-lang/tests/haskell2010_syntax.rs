@@ -15,9 +15,9 @@ fn haskell2010_syntax_end_to_end() {
         offset = \x -> x + 1.0
         main = do
             xs <- fromList [1.0, 3.0]
-            ws <- toList xs
+            ws <- readAll xs
             ys <- fromList (map offset (map gain ws))
-            zs <- toList ys
+            zs <- readAll ys
             write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" zs)) stdout
             return ()
     "#;

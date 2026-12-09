@@ -1,5 +1,5 @@
 //! IO-1: `IO a` is a first-class type with a `Monad` instance; the io-streams
-//! primitives (`fromList`/`toList`/`write`/`stdout`) type through builtin
+//! primitives (`fromList`/`readAll`/`write`/`stdout`) type through builtin
 //! signatures.
 
 use crate::lexer::tokenize;
@@ -52,13 +52,13 @@ fn from_list_types_as_io_input_stream() {
 
 #[test]
 fn to_list_types_as_io_list() {
-    // `toList : InputStream a -> IO (List a)`. The element type is `a`, and this
+    // `readAll : InputStream a -> IO (List a)`. The element type is `a`, and this
     // program never pins it: `fromList [1.0]` gives an `InputStream` whose
     // element the signature leaves open, so the SCHEME keeps `List a` rather
     // than closing over `Double`. Asserting `Double` here would be asserting a
     // decision the source does not make — the structural shape is the property
-    // `toList`'s signature is about.
-    let (env, t) = typed("main = do { xs <- fromList [1.0]; toList xs }");
+    // `readAll`'s signature is about.
+    let (env, t) = typed("main = do { xs <- fromList [1.0]; readAll xs }");
     match &t.vty {
         ValueTy::Con(name, args) if name.is(&env, "IO") && args.len() == 1 => match &args[0] {
             ValueTy::Con(list, elems) => {

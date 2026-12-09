@@ -166,7 +166,27 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
         // The Prelude's `runST`, `STRef` operations and the `Monad (ST s)`
         // instances all name the family, so the façade depends on it — exactly
         // as `Control.Monad.ST` sits above `GHC.Internal.ST` in GHC.
-        "Prelude" => vec!["RLC.base".to_string(), "RLC.Internal.ST".to_string()],
+        // THE CLASS LAYER names `Bool`, `Int`, `Double`, `[]` and the tuple
+        // constructors — all `RLC.base` — and NOTHING above it, which is what
+        // makes it the layer's floor. GHC splits the same content across
+        // `GHC.Classes`, `GHC.Internal.Base`, `.Show`, `.Num` and `.Enum`;
+        // one module here is enough because no consumer imports them
+        // separately.
+        "RLC.Classes" => vec!["RLC.base".to_string()],
+        "Prelude" => vec![
+            "RLC.base".to_string(),
+            "RLC.Internal.ST".to_string(),
+            // The Prelude IMPORTS the class layer and re-exports it (§5.2 form
+            // 2), exactly as GHC's Prelude re-exports `GHC.Internal.Base`.
+            "RLC.Classes".to_string(),
+            // And the public half of `Foldable`, which its source imports.
+            "Data.Foldable".to_string(),
+        ],
+        // `Foldable`'s methods name `Monoid`, `mappend`, `mempty`, `Eq`, `Ord`,
+        // `Num`, `max`, `min` — all declared by `RLC.Classes`, which sits
+        // BELOW. That is the edge that removes the cycle: `Foldable` no longer
+        // needs anything the Prelude declares.
+        "Data.Foldable" => vec!["RLC.base".to_string(), "RLC.Classes".to_string()],
         // The FFI catalog names prelude types.
         // The storage library: its signatures name `Array`, `Tuple2`, `Int`,
         // which `RLC.base` declares.
@@ -192,6 +212,7 @@ pub fn module_info(name: &str, imports: Vec<ModuleId>) -> ModuleInfo {
         import_specs: std::collections::HashMap::new(),
         imports,
         exports: None,
+        export_members: Vec::new(),
         bodies: Vec::new(),
         value_tys: std::collections::HashMap::new(),
         values: std::collections::HashMap::new(),

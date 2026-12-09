@@ -1,4 +1,4 @@
-//! The io-streams memory surface: `fromList`/`toList`, `read`/`write`,
+//! The io-streams memory surface: `fromList`/`readAll`, `read`/`write`,
 //! `atEnd`, `unread`, `connect`, and the `makeInputStream`/`makeOutputStream`
 //! wrappers — faithful to Haskell io-streams (`Nothing` = EOF / close).
 
@@ -60,14 +60,14 @@ fn run_many(src: &str, runs: usize) -> (Vec<String>, usize, usize) {
 const SHOW_MAYBE: &str =
     r#"show_mb m = case m of { Nothing -> "eof"; Just x -> show (x :: Double) };"#;
 
-/// Wrap a stream-producing expression in `fromList` → `toList` → `stdout`,
+/// Wrap a stream-producing expression in `fromList` → `readAll` → `stdout`,
 /// rendering the drained list with `fold`/`(++)`/`show`.
 fn render(src_body: &str) -> Vec<String> {
     let src = format!(
         r#"
 main = do {{
     xs <- {src_body};
-    ys <- toList xs;
+    ys <- readAll xs;
     write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" ys)) stdout;
     return ()
 }};
@@ -88,7 +88,7 @@ fn to_list_on_empty_stream_is_empty() {
 
 #[test]
 fn to_list_drains_a_closure_backed_source() {
-    // `toList` has type `InputStream a -> IO (List a)`, so it must work on the
+    // `readAll` has type `InputStream a -> IO (List a)`, so it must work on the
     // closure-backed `makeInputStream` source too (io-streams drains any input
     // stream to EOF). The pushed-back elements come first; the source's action
     // then reports `Nothing`, which ends the drain.
@@ -98,7 +98,7 @@ main = do {
     unread 1.0 xs;
     unread 2.0 xs;
     unread 3.0 xs;
-    ys <- toList xs;
+    ys <- readAll xs;
     write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" ys)) stdout;
     return ()
 };
@@ -114,7 +114,7 @@ fn to_list_runs_the_source_action_per_element_until_eof() {
     let src = r#"
 main = do {
     xs <- makeInputStream (return Nothing);
-    ys <- toList xs;
+    ys <- readAll xs;
     write (Just (show ((length ys) :: Int))) stdout;
     return ()
 };

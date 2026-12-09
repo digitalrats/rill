@@ -15,7 +15,7 @@ import Prelude hiding (take, from);
 take n xs = if n == 0 then [] else (case (head xs) of { Nothing -> 0.0; Just x -> x }) : (take (n - 1) (tail xs));
 from n = n : (from (n + 1.0));
 main = do { xs <- fromList (take 3 (from 10.0));
-    ys <- toList xs;
+    ys <- readAll xs;
     write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" ys)) stdout;
     return () };
 "#;

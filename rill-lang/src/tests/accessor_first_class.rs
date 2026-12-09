@@ -236,6 +236,7 @@ fn render_accessor_def_is_idempotent() {
     let render_prog = crate::ast::Module {
         module: program.module.clone(),
         exports: None,
+        export_members: Vec::new(),
         imports: Vec::new(),
         mode: program.mode,
         mode_explicit: program.mode_explicit,
@@ -261,6 +262,7 @@ fn render_accessor_def_is_idempotent() {
     let at_prog = crate::ast::Module {
         module: typed.ast.module.clone(),
         exports: None,
+        export_members: Vec::new(),
         imports: Vec::new(),
         mode: typed.mode,
         mode_explicit: false,

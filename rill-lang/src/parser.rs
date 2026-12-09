@@ -870,6 +870,10 @@ impl<'a> Parser<'a> {
         // it is the module's SURFACE, so a name it lists must be a declaration
         // of this module (checked at lowering).
         let mut exports: Option<Vec<String>> = None;
+        // §5.2 form 2: the members each written entry attaches to its name.
+        // `exports` keeps one flat string per entry, so this is where
+        // `Foldable(length, sum)` keeps its METHOD LIST.
+        let mut export_members: Vec<crate::ast::ImportItem> = Vec::new();
         let module = if self.peek().tok == Tok::KwModule {
             self.bump();
             let (name, _) = self.expect_ident()?;
@@ -933,9 +937,6 @@ impl<'a> Parser<'a> {
                             break;
                         }
                         let (name, _) = self.expect_ident()?;
-                        // A dotted qualifier (`M.x`) or a trailing `(..)`: the
-                        // list is a selection of NAMES this module declares, so
-                        // anything after the name is that name's detail.
                         let mut name = name;
                         while self.peek().tok == Tok::Dot {
                             self.bump();
@@ -943,27 +944,60 @@ impl<'a> Parser<'a> {
                             name.push('.');
                             name.push_str(&part);
                         }
-                        listed.push(name);
-                        let mut depth = 0usize;
+                        listed.push(name.clone());
+                        // §5.2 form 2 — `T(..)` and `T(m1, …, mn)` — is READ,
+                        // not skipped. It used to be consumed token by token
+                        // and discarded, so the surface it states was lost:
+                        // a written `Foldable(length, sum)` exported the class
+                        // and NOT ONE METHOD. §5.2 turns the parenthesised part
+                        // into the entity's subordinate names, which is exactly
+                        // what an importer's `T(..)` spec means, so the same
+                        // shape is used here.
+                        let mut all_members = false;
+                        let mut members: Vec<String> = Vec::new();
                         if self.peek().tok == Tok::LParen {
-                            loop {
-                                match self.peek().tok {
-                                    Tok::LParen => depth += 1,
-                                    Tok::RParen => {
-                                        depth -= 1;
+                            self.bump();
+                            if self.peek().tok == Tok::Dot {
+                                // `(..)`
+                                self.bump();
+                                self.bump();
+                                all_members = true;
+                                self.eat(&Tok::RParen)?;
+                            } else {
+                                loop {
+                                    // A member may be an OPERATOR
+                                    // (`Num((+), (-))`), so the parenthesised
+                                    // spelling is accepted here too.
+                                    if self.peek().tok == Tok::LParen {
                                         self.bump();
-                                        if depth == 0 {
-                                            break;
-                                        }
+                                        let op = match bare_operator_name(&self.peek().tok) {
+                                            Some(op) => op,
+                                            None => {
+                                                return Err(self.error(
+                                                    "an export list may name an operator here",
+                                                ))
+                                            }
+                                        };
+                                        self.bump();
+                                        self.eat(&Tok::RParen)?;
+                                        members.push(op.to_string());
+                                    } else {
+                                        let (m, _) = self.expect_ident()?;
+                                        members.push(m);
+                                    }
+                                    if self.peek().tok == Tok::Comma {
+                                        self.bump();
                                         continue;
                                     }
-                                    Tok::Eof => {
-                                        return Err(self.error("unterminated module export list"));
-                                    }
-                                    _ => {}
+                                    break;
                                 }
-                                self.bump();
+                                self.eat(&Tok::RParen)?;
                             }
+                            export_members.push(crate::ast::ImportItem {
+                                name: name.clone(),
+                                all_members,
+                                members,
+                            });
                         }
                         if self.peek().tok == Tok::Comma {
                             self.bump();
@@ -1022,6 +1056,7 @@ impl<'a> Parser<'a> {
         Ok(Module {
             module,
             exports,
+            export_members,
             imports,
             mode,
             mode_explicit,
@@ -2456,11 +2491,24 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
-            // Haskell 2010 §4.3.1: a class method signature is `::`.
+            // Haskell 2010 §4.3.1: a class method signature is `::`, and
+            // §4.1.3 allows it its OWN context: `op :: Num b => a -> b -> a` is
+            // legal and its type is `(Foo a, Num b) => …`. MEASURED: GHC 9.10.3
+            // accepts `class C a where { m :: (Eq b) => a -> b -> Int };`, and
+            // `Foldable` itself declares `foldMap :: Monoid m => …`, so a method
+            // context is not optional.
             let sigs_here = self.peek().tok == Tok::DoubleColon;
             let sig = if sigs_here {
                 self.bump();
-                self.parse_type_expr()?
+                // The method's context, exactly as a top-level signature reads
+                // it: `(C v, …) =>` becomes a `TConstrained` around the body.
+                let body = if self.at_sig_constraints() {
+                    let cs = self.parse_sig_constraints()?.unwrap_or_default();
+                    crate::ast::TypeExpr::TConstrained(cs, Box::new(self.parse_type_expr()?))
+                } else {
+                    self.parse_type_expr()?
+                };
+                body
             } else {
                 // No signature on this line: the method was declared earlier in
                 // the same body, and this line only supplies its default.
