@@ -3849,7 +3849,7 @@ fn exec_value_instr<T: Transcendental, const BUF: usize>(
 /// Copy a register's LIST-like element refs into a freshly pooled buffer.
 ///
 /// The single point that the bulk list operations (`map`, `fold`, `filter`,
-/// `concat_map`, `append_list`, `cons`, `tail`) use to obtain their source
+/// `concatMap`, `__append_list`, `cons`, `tail`) use to obtain their source
 /// elements. It accepts the two runtime list shapes:
 ///
 /// * `Value::Cons` / `Value::Nil` — the ONE list representation. A finite chain
@@ -3946,7 +3946,7 @@ fn alloc_cons_chain<T: Transcendental, const BUF: usize>(
 ///
 /// MEASURED consequence of the bypass: `show ("a", 2)` faulted with
 /// `show_list: operand is not a list`, because `ShowString` produced
-/// `Value::String` while the element's own `show` (and `append_list`) read a
+/// `Value::String` while the element's own `show` (and `__append_list`) read a
 /// `Cons` chain — one type, two representations, and the operations disagreed.
 ///
 /// Host text still exists at the FFI BOUNDARY (reading stdin, writing stdout);
@@ -4071,9 +4071,9 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
 /// Like [`pooled_elems_of`] but takes an arena ref (a closure call result)
 /// instead of a value-register index. BOTH representations are accepted, which
 /// is what makes a list operation's result usable as another operation's input:
-/// this function used to read the flat form only, so `concat_map`'s inner call —
+/// this function used to read the flat form only, so `concatMap`'s inner call —
 /// which returns a cons chain — answered `None` and every splice was silently
-/// dropped (`concat_map (\x -> [x, x]) [1.0, 2.0]` produced the empty list).
+/// dropped (`concatMap (\x -> [x, x]) [1.0, 2.0]` produced the empty list).
 fn pooled_elems_of_ref<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -4658,9 +4658,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         }
         ConcatMap => {
             // bind xs f: for each element, call f -> a List, splicing all the
-            // resulting lists into one (`concat_map`). Element and result
+            // resulting lists into one (`concatMap`). Element and result
             // payloads are pooled.
-            let Some(src) = pooled_elems_of(ir, world, args[1], "concat_map") else {
+            let Some(src) = pooled_elems_of(ir, world, args[1], "concatMap") else {
                 return None;
             };
             let mut out = match world.arena.take_buf(src.len()) {
@@ -4687,12 +4687,12 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             return alloc_cons_chain(ir, world, out);
         }
         AppendList => {
-            // append_list xs ys: the concatenation of two lists (Monoid
+            // __append_list xs ys: the concatenation of two lists (Monoid
             // mappend). Every element is recounted for the result.
-            let Some(mut left) = pooled_elems_of(ir, world, args[0], "append_list") else {
+            let Some(mut left) = pooled_elems_of(ir, world, args[0], "__append_list") else {
                 return None;
             };
-            let Some(mut right) = pooled_elems_of(ir, world, args[1], "append_list") else {
+            let Some(mut right) = pooled_elems_of(ir, world, args[1], "__append_list") else {
                 return None;
             };
             for e in &left {

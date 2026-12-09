@@ -73,7 +73,7 @@ fn run(decls: &str, expr: &str) -> String {
 fn a_plain_variable_pattern_takes_the_instance_type() {
     let decls = r#"
 instance Sz a => Sz [a] where {
-    sz xs = concat_string "sz-list(" (concat_string (szL xs) ")");
+    sz xs = "sz-list(" ++ (szL xs ++ ")");
     szL _ = "szL-list";
 }
 "#;

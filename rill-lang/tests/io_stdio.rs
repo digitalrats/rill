@@ -88,7 +88,7 @@ fn to_list_drains_stdin() {
 show_mb m = case m of { Nothing -> "eof"; Just x -> x };
 main = do {
     ys <- toList stdin;
-    write (Just (foldl (\acc -> \x -> concat_string acc x) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> acc ++ x) "" ys)) stdout;
     z <- read stdin;
     write (Just (show_mb z)) stdout;
     return ()
@@ -100,8 +100,8 @@ main = do {
 
 #[test]
 fn reference_program_runs() {
-    // The spec §7 reference program, adapted to the settled surface: no `++`
-    // (use `concat_string`), no `Show` class (use the scalar renderers),
+    // The spec §7 reference program, adapted to the settled surface: no `Show`
+    // class (use the scalar renderers),
     // and list rendering is out of scope — the `runST` result is rendered.
     //
     // Two adaptations of the spec text:
@@ -124,7 +124,7 @@ ref = runST (do {
 main = do {
     xs <- fromList (map (\x -> x * 2.0) [1.0, 2.0, 3.0]);
     ys <- toList xs;
-    write (Just (concat_string "sum-ish: " (show (ref :: Double)))) stdout;
+    write (Just ("sum-ish: " ++ (show (ref :: Double)))) stdout;
     return ()
 };
 "#;

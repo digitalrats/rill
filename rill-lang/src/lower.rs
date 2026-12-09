@@ -543,9 +543,9 @@ fn is_collection_op(name: &str) -> bool {
             | "map"
             | "foldl"
             | "filter"
-            | "concat_map"
-            | "append_list"
-            | "concat_string"
+            | "concatMap"
+            | "__append_list"
+            | "__concat_string"
             | "arrayFromList"
             | "arrayBounds"
             | "arrayElems"
@@ -1598,7 +1598,7 @@ impl<'a> Lowerer<'a> {
     /// (§5.5.2), so a name this module never imported cannot answer and its own
     /// declaration always wins. The flat `decl_schemes` map used to answer
     /// here — with NO module in its key — which is how a program's
-    /// `concat_string` re-pointed the Prelude's `show`.
+    /// `__concat_string` re-pointed the Prelude's `show`.
     ///
     /// `decl_schemes` remains as a fallback for a Lowerer built without the
     /// module-graph record (a hand-seeded unit fixture); every production path
@@ -2374,7 +2374,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Worst-case element estimate for open collections. Exact counts are
-    /// data-dependent (a `concat_map` result length is unknown statically), so
+    /// data-dependent (a `concatMap` result length is unknown statically), so
     /// this is a conservative per-op estimate; the runtime safety net is pool
     /// exhaustion (default mode) or pool growth (`growable-arena`).
     ///
@@ -4083,17 +4083,17 @@ impl<'a> Lowerer<'a> {
                 if let Some(op) = self.value_builtin_from(name, call_args.len(), resolve_from) {
                     let mut arg_regs = Vec::with_capacity(call_args.len());
                     let mut arg_tys = Vec::with_capacity(call_args.len());
-                    // `map f xs` / `concat_map f xs`: lower the source list
+                    // `map f xs` / `concatMap f xs`: lower the source list
                     // FIRST so its element type can type the closure's
                     // parameter — `map (fn x -> x * 0.5) (sine 440.0 0.5 0.0)`
                     // over a `List Buffer` keeps `x` a Buffer value and
                     // `x * 0.5` lowers to a Buffer op, not scalar.
-                    // `concat_map` needs the same threading: its closure
+                    // `concatMap` needs the same threading: its closure
                     // returns a LIST, and an untyped parameter would make the
                     // elements of that inner list default to `Double` (the 2-D
                     // `Ix` instance builds `Tuple2 Int Int` cells through a
                     // lambda-in-lambda).
-                    if (name == "map" || name == "concat_map") && call_args.len() == 2 {
+                    if (name == "map" || name == "concatMap") && call_args.len() == 2 {
                         let (lr, lt) = self.lower_value(&call_args[1])?;
 
                         let elem = self
@@ -4102,7 +4102,7 @@ impl<'a> Lowerer<'a> {
                             .and_then(|inner| inner.first().cloned())
                             .unwrap_or(ValueTy::double_ty(&self.env));
                         // The closure's RESULT type comes from the CALL's own
-                        // expected type when there is one: `concat_map`'s result
+                        // expected type when there is one: `concatMap`'s result
                         // IS the closure's return type (a `List a`), so an
                         // expected `List (Tuple2 Integer Integer)` fixes the
                         // closure's `a` to `Tuple2 Integer Integer`. Leaving it
@@ -4116,9 +4116,9 @@ impl<'a> Lowerer<'a> {
                         // closure returns unit and reject every
                         // element-returning closure.
                         // `map :: (a -> b) -> List a -> List b` and
-                        // `concat_map :: (a -> List b) -> List a -> List b`:
+                        // `concatMap :: (a -> List b) -> List a -> List b`:
                         // the CLOSURE returns `b` for `map` but `List b` for
-                        // `concat_map`, while the CALL's result is `List b` in
+                        // `concatMap`, while the CALL's result is `List b` in
                         // both. Getting this backwards handed `map` an expected
                         // `b` where its result is `List b`, so the inner tuple
                         // lost its arguments.
@@ -4131,7 +4131,7 @@ impl<'a> Lowerer<'a> {
                             }),
                         ) {
                             ("map", Some(elem)) => elem,
-                            ("concat_map", Some(elem)) => {
+                            ("concatMap", Some(elem)) => {
                                 ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem])
                             }
                             _ => self.fresh_sig_var(),
@@ -6572,9 +6572,9 @@ impl<'a> Lowerer<'a> {
             "map",
             "foldl",
             "filter",
-            "concat_map",
-            "append_list",
-            "concat_string",
+            "concatMap",
+            "__append_list",
+            "__concat_string",
             "not",
             "and",
             "or",
@@ -6659,7 +6659,7 @@ impl<'a> Lowerer<'a> {
     ///
     /// A `(name, arity) -> op` table here was a SECOND authority keyed by
     /// SPELLING. It answered before resolution, so a program's own binding of
-    /// `length`, `map` or `concat_string` — a definition §5.5.2 makes visible —
+    /// `length`, `map` or `__concat_string` — a definition §5.5.2 makes visible —
     /// was overruled by a Rust match arm that no `import` could shadow. It also
     /// kept the operation list in two places: a declaration in `Compiler` (the
     /// type) and an arm here (the op), so the two could disagree.
@@ -6956,7 +6956,7 @@ impl<'a> Lowerer<'a> {
                 .get(1)
                 .cloned()
                 .unwrap_or(ValueTy::double_ty(&self.env))),
-            "concat_map" => {
+            "concatMap" => {
                 // See `concat_map_result_elem`: `(a -> List b) -> List a -> List b`.
                 let source_elem = match args.get(1).and_then(|t| self.env.list_type_args(t)) {
                     Some(inner) => inner
@@ -6975,17 +6975,17 @@ impl<'a> Lowerer<'a> {
                     vec![elem],
                 ))
             }
-            "append_list" => match args.first().and_then(|t| self.env.list_type_args(t)) {
+            "__append_list" => match args.first().and_then(|t| self.env.list_type_args(t)) {
                 Some(inner) => Ok(ValueTy::Con(
                     self.env.intern(crate::types::ty::LIST_TY),
                     inner.clone(),
                 )),
                 _ => Err(CompileError::Type {
-                    msg: format!("append_list expects a List, got {:?}", args.first()),
+                    msg: format!("__append_list expects a List, got {:?}", args.first()),
                     span,
                 }),
             },
-            "concat_string" => Ok(ValueTy::string_ty(&self.env)),
+            "__concat_string" => Ok(ValueTy::string_ty(&self.env)),
             // Immutable array storage (flat, type-agnostic): the static types
             // mirror the builtin signatures. Index types fall back to the
             // builtin `Int` (never a numeric `Double`), element types to the
@@ -14755,7 +14755,7 @@ impl<'a> Lowerer<'a> {
     ///
     /// Both extremes are wrong. Applying it per level is exponential in the
     /// nesting of a TYPE; applying it nowhere under-budgets a list whose LENGTH
-    /// is only known at run time (`concat_string`, `map`, `append_list` build
+    /// is only known at run time (`__concat_string`, `map`, `__append_list` build
     /// their chains as the program runs, and MEASURED: dropping it made
     /// `pattern_typing::a_plain_variable_pattern_takes_the_instance_type` latch
     /// "value-track resource exhausted").

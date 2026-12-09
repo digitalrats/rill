@@ -179,7 +179,7 @@ fn only_the_returned_result_crosses_the_region_boundary() {
         r#"import Data.Array
            main = do { write (Just "a") stdout; return (listArray ((0, 2)) [1.0,2.0,3.0]) };"#,
         r#"main = do { write (Just "a") stdout; return [1.0,2.0,3.0] };"#,
-        r#"main = do { write (Just "a") stdout; return (concat_map (\x -> x : []) [1.0,2.0]) };"#,
+        r#"main = do { write (Just "a") stdout; return (concatMap (\x -> x : []) [1.0,2.0]) };"#,
     ] {
         let (live, open, subtree) = live_after_with_dicts(src);
         assert_eq!(open, 0, "`{src}`: the run must close its region");

@@ -284,13 +284,13 @@ fn a_repeated_operand_survives_the_primitive_conversion() {
     // forces the same register-copying conversion the kernels did, and a second
     // use of the variable must still read it.
     assert_eq!(
-        run("g :: Int -> String;\ng x = concat_string (show x) (show x);\nmain = do { write (Just (g 7)) stdout; return () };"),
+        run("g :: Int -> String;\ng x = (show x) ++ (show x);\nmain = do { write (Just (g 7)) stdout; return () };"),
         "77",
         "a variable read twice keeps its value"
     );
     // Once through an annotated conversion, once directly.
     assert_eq!(
-        run("g :: Int -> String;\ng x = concat_string (show (x :: Int)) (show x);\nmain = do { write (Just (g 7)) stdout; return () };"),
+        run("g :: Int -> String;\ng x = (show (x :: Int)) ++ (show x);\nmain = do { write (Just (g 7)) stdout; return () };"),
         "77",
         "an annotated read does not consume the variable"
     );
@@ -298,7 +298,7 @@ fn a_repeated_operand_survives_the_primitive_conversion() {
     // literal's constructor is built from an exact payload, exactly as `IS`
     // would build one.
     assert_eq!(
-        run("g :: Int -> String;\ng x = concat_string (show (7 :: Int)) (show x);\nmain = do { write (Just (g 7)) stdout; return () };"),
+        run("g :: Int -> String;\ng x = (show (7 :: Int)) ++ (show x);\nmain = do { write (Just (g 7)) stdout; return () };"),
         "77",
         "a literal and a variable can each be shown in one expression"
     );

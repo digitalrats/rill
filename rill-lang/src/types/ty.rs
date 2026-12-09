@@ -387,7 +387,7 @@ impl ValueTy {
 }
 
 /// `(a -> List b) -> List a -> List b`: pick the result element type for
-/// `concat_map` from the closure's RETURN list element, falling back to the
+/// `concatMap` from the closure's RETURN list element, falling back to the
 /// source list element when the return is not a `List`.
 
 /// The type of a single expression: a unary core value type.
@@ -2679,7 +2679,7 @@ class (Eq a) => Ord a where {
 --  `showList xs ""`, and `showList` puts the brackets and separators around the
 --  ELEMENTS rendered by the element's own dictionary. That is a fold over
 --  already-rendered text, which the language expresses directly — `fold` walks
---  the spine and `concat_string` joins — so no kernel is needed.
+--  the spine and `__concat_string` joins — so no kernel is needed.
 --
 --  MEASURED end to end through the real pipeline (both modes agree) :: --  `render (map show [1.0,2.0])` = `[1.0,2.0]`, `render (map show ["ab"])` =
 --  `["ab"]`.
@@ -2689,8 +2689,8 @@ class (Eq a) => Ord a where {
 --  asking `Eq [Char]` here would make the renderer depend on an instance it has
 --  no business requiring.
 show_list_join acc s =
-    case acc of { e -> case e of { [] -> s; _ -> concat_string e (concat_string "," s) } };
-show_list_render xs = concat_string "[" (concat_string (foldl show_list_join "" xs) "]");
+    case acc of { e -> case e of { [] -> s; _ -> __concat_string e (__concat_string "," s) } };
+show_list_render xs = __concat_string "[" (__concat_string (foldl show_list_join "" xs) "]");
 
 --  Haskell 2010 §6.3.3 / the Prelude: `class Show a where { showsPrec, show, … }`.
 --  Only `show` is provided here: `showsPrec` and the `ShowS` type it returns
@@ -3020,12 +3020,12 @@ instance Show Bool where {
 --  must call `show` on each payload. This is the same reason `Show Bool` above
 --  is written out.
 instance (Show a) => Show (Maybe a) where {
-    show (Just x) = concat_string "Just " (show x);
+    show (Just x) = __concat_string "Just " (show x);
     show Nothing = "Nothing";
 }
 instance (Show a, Show b) => Show (Either a b) where {
-    show (Left x) = concat_string "Left " (show x);
-    show (Right y) = concat_string "Right " (show y);
+    show (Left x) = __concat_string "Left " (show x);
+    show (Right y) = __concat_string "Right " (show y);
 }
 --  `data Ordering = LT | EQ | GT` (Haskell 2010 §6.3.3) — the same shape as
 --  `Show Bool`: a nullary sum's rendering is a `case` over the three spellings,
@@ -3063,10 +3063,10 @@ instance Show Ordering where {
 --  `show '\n'` is `'\n'`, `show "ab"` is `"ab"`.
 show_char_atom c =
     case c of { '\n' -> "\\n"; '\t' -> "\\t"; '\r' -> "\\r"; '\\' -> "\\\\"; '\'' -> "\\'"; '"' -> "\\\""; e -> e : [] };
-show_chars_body acc c = concat_string acc (show_char_atom c);
+show_chars_body acc c = __concat_string acc (show_char_atom c);
 instance Show Char where {
-    show c = concat_string "'" (concat_string (show_char_atom c) "'");
-    showList xs = concat_string "\"" (concat_string (foldl show_chars_body "" xs) "\"");
+    show c = __concat_string "'" (__concat_string (show_char_atom c) "'");
+    showList xs = __concat_string "\"" (__concat_string (foldl show_chars_body "" xs) "\"");
 }
 --  `show` for a list IS `showList` — Haskell 2010 §6.1.2's own equation
 --  (`showList xs ""` in GHC; rill spells the `ShowS` result as the `String` it
@@ -3082,7 +3082,7 @@ instance Show a => Show [a] where {
 
 --  `show` for a RATIO is written IN THE LANGUAGE, like the list renderer and
 --  for the same reason (see `show_list_render`) :: the format is a folding of
---  already-rendered text, so no kernel is needed. `concat_string` joins, the
+--  already-rendered text, so no kernel is needed. `__concat_string` joins, the
 --  field projections are `numerator`/`denominator` (they ARE the fields), and
 --  the element's own `show` renders each half.
 --
@@ -3096,8 +3096,8 @@ instance Show a => Show [a] where {
 --  would put `Ord a`/`Num a` into the instance context; that is a deliberate
 --  deferral, recorded here so the divergence is not mistaken for an oversight.
 instance Show a => Show (Ratio a) where {
-    show r = concat_string (show r.__ratioNum)
-                          (concat_string " % " (show r.__ratioDen));
+    show r = __concat_string (show r.__ratioNum)
+                          (__concat_string " % " (show r.__ratioDen));
 };
 
 --  `Enum` instances (Report §9 lists them for `Int`, `Integer`, `Float`,
@@ -3595,11 +3595,11 @@ instance Monad Maybe where {
 }
 instance Applicative [] where {
     pure x = x : [];
-    (<*>) fs xs = concat_map (\ g -> map g xs) fs;
+    (<*>) fs xs = concatMap (\ g -> map g xs) fs;
 }
 instance Monad [] where {
     return x = x : [];
-    (>>=) xs f = concat_map f xs;
+    (>>=) xs f = concatMap f xs;
 }
 
 -- A transactional variable: shared between threads by design, so it carries NO
@@ -3624,7 +3624,7 @@ data OutputStream a;
 -- generalized). Defined here so `(++)` is usable as a first-class value
 -- (`foldl (++) …`, `f = (++)`), not only as a parser-level infix. The infix
 -- `a ++ b` desugars to this same name.
-(++) a b = append_list a b;
+(++) a b = __append_list a b;
 
 instance Monoid Double where { mempty = 0.0; mappend a b = a + b; }
 -- Haskell 2010's `instance Monoid [a]` delegates TO `++` (`mappend = (++)`),
@@ -3841,10 +3841,10 @@ instance Ix Integer where {
 --  purpose: the per-coordinate arithmetic is inlined instead of dispatching the
 --  `Ix Int` sibling method, so an instance body never depends on instance
 --  resolution of its own class (the same class variable would have to be solved
---  twice). `range` builds the grid with `concat_map`/`map` over two inclusive
+--  twice). `range` builds the grid with `concatMap`/`map` over two inclusive
 --  `listRange`s — no recursion, which strict mode bans.
 instance (Ix a, Ix b) => Ix (Tuple2 a b) where {
-    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concat_map (\ i1 -> map (\ i2 -> (i1, i2)) (listRange ((lo2, hi2)))) (listRange ((lo1, hi1))) };
+    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concatMap (\ i1 -> map (\ i2 -> (i1, i2)) (listRange ((lo2, hi2)))) (listRange ((lo1, hi1))) };
     index b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> index ((lo1, hi1)) i1 * rangeSize ((lo2, hi2)) + index ((lo2, hi2)) i2 } };
     inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> inRange ((lo1, hi1)) i1 && inRange ((lo2, hi2)) i2 } };
     rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> rangeSize ((lo1, hi1)) * rangeSize ((lo2, hi2)) };
@@ -4820,17 +4820,17 @@ fn generated_eq_ord_body(name: &str, class: &str, info: &DataInfo) -> String {
 fn tuple_show_body(arity: usize) -> String {
     let pats: Vec<String> = (0..arity).map(|i| placeholder_name(i + 1)).collect();
     let shown: Vec<String> = pats.iter().map(|p| format!("show {p}")).collect();
-    // `(concat_string "(" (concat_string (show $t1) (concat_string "," (… ")"))))`
-    // Each step WRAPS its second argument in parentheses: `concat_string` is a
+    // `(__concat_string "(" (__concat_string (show $t1) (__concat_string "," (… ")"))))`
+    // Each step WRAPS its second argument in parentheses: `__concat_string` is a
     // two-argument function, so a bare call there would apply its own result.
     let mut expr = String::from("\")\"");
     for (i, p) in shown.iter().enumerate().rev() {
         if i + 1 < shown.len() {
-            expr = format!("(concat_string \",\" {expr})");
+            expr = format!("(__concat_string \",\" {expr})");
         }
-        expr = format!("(concat_string ({p}) {expr})");
+        expr = format!("(__concat_string ({p}) {expr})");
     }
-    expr = format!("(concat_string \"(\" {expr})");
+    expr = format!("(__concat_string \"(\" {expr})");
     format!("show p = case p of {{ ({}) -> {expr} }};", pats.join(", "))
 }
 
@@ -5302,16 +5302,14 @@ const PRELUDE_REEXPORTS: &[&str] = &[
     "map",
     "foldl",
     "filter",
-    "concat_map",
-    "append_list",
-    "concat_string",
-    // `append_list`/`concat_string` above are the INTERNAL bodies `(++)`
-    // desugars to (`concat_string` for the `String` case, where the interpreter
-    // joins without building a spine). §9.1 gives the operation ONE name, `++`,
-    // which the operator table already carries — so they must stop being
-    // EXPORTED once the desugaring and the Prelude no longer reference them by
-    // those spellings. Listed here so the remaining work is visible, not because
-    // the spelling is standard.
+    "concatMap",
+    // `(++)` IS §9.1's name and is the ONLY exported spelling. The two bodies
+    // behind it — `__append_list` (any list) and `__concat_string` (the `String`
+    // case, where the interpreter joins without building a spine) — are
+    // INTERNAL: they stay declared so the Prelude's own `(++) a b = __append_list
+    // a b` and the `Show` instances can call them, and they are deliberately
+    // NOT re-exported, because a second spelling of a standard operation makes
+    // a user's own `__append_list` collide for no reason.
 ];
 
 /// The names §9.1's Prelude export list takes from the built-in layer.
@@ -5521,7 +5519,7 @@ impl TypeEnv {
     }
 
     /// `(a -> List b) -> List a -> List b`: the result element type for
-    /// `concat_map`, read off the closure's RETURN list element.
+    /// `concatMap`, read off the closure's RETURN list element.
     pub(crate) fn concat_map_result_elem(
         &self,
         closure_ty: &ValueTy,
@@ -7256,7 +7254,7 @@ impl TypeEnv {
     /// Register ONE generated instance for `class` at tuple `arity`, whose body
     /// is `body`.
     ///
-    /// The body is written in `prelude`'s vocabulary (`show`, `concat_string`,
+    /// The body is written in `prelude`'s vocabulary (`show`, `__concat_string`,
     /// `compare`), so it is registered where those names resolve — not where the
     /// type happens to be declared. `Tuple2` is a `Compiler` declaration, and
     /// `Compiler` cannot import `prelude` (a cycle), so registering the instance

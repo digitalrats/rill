@@ -404,7 +404,7 @@ mod no_silent_list_answers {
 
     #[test]
     fn bulk_list_ops_on_a_non_list_are_loud() {
-        // `map`, `filter`, `concat_map` and `fold` all need a list source. A
+        // `map`, `filter`, `concatMap` and `fold` all need a list source. A
         // non-list / absent source must fault instead of producing an empty
         // result (which then reads as `0` everywhere downstream).
         for mode in [Mode::Realtime, Mode::Complete] {

@@ -61,14 +61,14 @@ const SHOW_MAYBE: &str =
     r#"show_mb m = case m of { Nothing -> "eof"; Just x -> show (x :: Double) };"#;
 
 /// Wrap a stream-producing expression in `fromList` → `toList` → `stdout`,
-/// rendering the drained list with `fold`/`concat_string`/`show`.
+/// rendering the drained list with `fold`/`(++)`/`show`.
 fn render(src_body: &str) -> Vec<String> {
     let src = format!(
         r#"
 main = do {{
     xs <- {src_body};
     ys <- toList xs;
-    write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" ys)) stdout;
     return ()
 }};
 "#
@@ -99,7 +99,7 @@ main = do {
     unread 2.0 xs;
     unread 3.0 xs;
     ys <- toList xs;
-    write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" ys)) stdout;
     return ()
 };
 "#;

@@ -293,7 +293,7 @@ fn an_ir_names_the_module_it_is() {
 /// key**, and lowering fetched one declaration's two halves with four separate
 /// calls (`decl_of_cloned`, `fn_param_tys`, `decl_result_tys`,
 /// `shared_cell_ty`) — four tables for one fact, which is how a program's
-/// `concat_string` re-pointed the Prelude's `show`.
+/// `(++)` re-pointed the Prelude's `show`.
 #[test]
 fn a_name_answers_its_declaration_and_its_scheme_state() {
     let typed = {

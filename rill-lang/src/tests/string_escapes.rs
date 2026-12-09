@@ -45,7 +45,7 @@ fn a_string_escape_is_one_character() {
 #[test]
 fn a_string_escape_matches_its_char_literal() {
     // `"\n"` is ONE character, so two of them concatenate to TWO.
-    let world = eval("", r#"concat_string "\n" "\t""#).unwrap();
+    let world = eval("", r#""\n" ++ "\t""#).unwrap();
     let escaped = out_text(&world);
     assert_eq!(
         escaped.chars().count(),
@@ -53,7 +53,7 @@ fn a_string_escape_matches_its_char_literal() {
         "two one-character escapes concatenate to two characters, got {escaped:?}"
     );
     // And a Char-typed escape builds the same one-character string.
-    let world = eval("", r#"concat_string ('\n' : []) ('\t' : [])"#).unwrap();
+    let world = eval("", r#"('\n' : []) ++ ('\t' : [])"#).unwrap();
     assert_eq!(
         out_text(&world),
         escaped,

@@ -65,14 +65,16 @@ fn functor_fmap_over_maybe() {
 }
 
 #[test]
-fn concat_map_splices_lists() {
-    let prog = run(r"main = length (concat_map (\x -> [x, x]) [1.0, 2.0]);");
+fn concatmap_splices_lists() {
+    let prog = run(r"main = length (concatMap (\x -> [x, x]) [1.0, 2.0]);");
     assert_eq!(out_int(&prog), 4);
 }
 
 #[test]
 fn append_list_and_concat_string() {
-    let prog = run("main = length (append_list [1.0, 2.0] [3.0, 4.0, 5.0]);");
+    // `(++)` is §9.1's ONE name for both bodies (`__append_list` for a list,
+    // `__concat_string` for a `String`), and the name the Prelude exports.
+    let prog = run("main = length ([1.0, 2.0] ++ [3.0, 4.0, 5.0]);");
     assert_eq!(out_int(&prog), 5);
 }
 

@@ -1130,7 +1130,7 @@ mod tests {
         // `(++) a b = …` — an operator definition head must keep its
         // parentheses, or the rendered source re-parses as an infix expression
         // (or not at all). The `++` prelude definition is the live case.
-        let dsl = render_roundtrip_program("(++) a b = append_list a b;");
+        let dsl = render_roundtrip_program("(++) a b = __append_list a b;");
         assert!(dsl.starts_with("(++) "), "head lost its parentheses: {dsl}");
 
         // An operator APPLICATION renders back in INFIX position: `a ++ b` and

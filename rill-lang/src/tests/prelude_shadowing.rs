@@ -103,7 +103,7 @@ from n = (n + 100.0) : (from (n + 1.0));
 first_two xs = (case (head xs) of { Nothing -> 0.0; Just x -> x }) : ((case (head (tail xs)) of { Nothing -> 0.0; Just x -> x }) : []);
 main = do { xs <- fromList (first_two (from 10.0));
     ys <- toList xs;
-    write (Just (foldl (\acc -> \x -> concat_string acc (show (x :: Double))) "" ys)) stdout;
+    write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" ys)) stdout;
     return () };
 "#;
     let mut r = crate::ProgramRunner::<f32, 256>::from_source(

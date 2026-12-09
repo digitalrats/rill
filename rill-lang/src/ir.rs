@@ -435,9 +435,9 @@ impl ValueBuiltinOp {
             // function; it is gone.
             "foldl" => Fold,
             "filter" => Filter,
-            "concat_map" => ConcatMap,
-            "append_list" => AppendList,
-            "concat_string" => ConcatString,
+            "concatMap" => ConcatMap,
+            "__append_list" => AppendList,
+            "__concat_string" => ConcatString,
             "arrayFromList" => ArrayFromList,
             "arrayBounds" => ArrayBounds,
             "arrayElems" => ArrayElems,

@@ -175,7 +175,7 @@ fn an_unresolved_argument_defers() {
     // (`if id2 true …` cannot express this — a pre-existing limitation of
     // `if`-condition typing, unrelated to argument checking.)
     assert_eq!(
-        run_text(r#"id2 x = x; main = concat_string (id2 "a") (show ((id2 1.0) :: Double));"#),
+        run_text(r#"id2 x = x; main = (id2 "a") ++ (show ((id2 1.0) :: Double));"#),
         "a1.0",
         "the same definition must instantiate at String and Double in one program"
     );
@@ -227,7 +227,7 @@ fn higher_order_argument_is_checked() {
     assert_eq!(
         run_text(
             r#"f :: (Double -> String) -> String; f = \g -> g 2.0;
-               main = f (\x -> concat_string (show (x :: Double)) "!");"#
+               main = f (\x -> (show (x :: Double)) ++ "!");"#
         ),
         "2.0!",
         "a matching String-returning closure must run"

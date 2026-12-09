@@ -1454,7 +1454,7 @@ impl Compiler {
         //
         // The LIST STRUCTURE is not a primitive: `[`, `,` and `]` around
         // already-rendered elements are expressible (the prelude's own
-        // `show_list_render` is a `fold` + `concat_string` and is measured to
+        // `show_list_render` is a `fold` + `__concat_string` and is measured to
         // produce `[1.0,2.0]`), so `__show_list` is dead. Only the ATOM needs a
         // primitive.
         let char_ty = crate::ast::TypeExpr::TName("Char".to_string());
@@ -1526,8 +1526,8 @@ impl Compiler {
                 span: crate::error::Span::new(0, 0),
             });
         };
-        // `cons`/`head`/`tail`/`map`/`fold`/`filter`/`concat_map`/
-        // `append_list`/`concat_string` used to live ONLY in two Rust tables
+        // `cons`/`head`/`tail`/`map`/`fold`/`filter`/`concatMap`/
+        // `__append_list`/`__concat_string` used to live ONLY in two Rust tables
         // (`ValueBuiltinOp::of_name` for the operation and
         // `infer_collection_call` for the type), with NO declaration. MEASURED
         // consequence: `TypeEnv::resolve("map", Value, prelude)` was `Unknown`,
@@ -1547,7 +1547,7 @@ impl Compiler {
         //
         // `(:)` IS the list constructor (§3.7, §4.1.3), so its declared name is
         // the operator itself — the Report gives it no other spelling. Its
-        // signature is `a -> List a -> List a`; `append_list`/`concat_string`
+        // signature is `a -> List a -> List a`; `__append_list`/`__concat_string`
         // are the two monomorphic spellings of `(++)` (the second over `String`).
         for (name, sig) in [
             // `head : List a -> Maybe a`. NOT §9.1's `[a] -> a`: this language
@@ -1608,7 +1608,7 @@ impl Compiler {
         // `[Char] -> [Char] -> [Char]`.
         // `concatMap :: (a -> [b]) -> [a] -> [b]` (§9.1).
         push_builtin(
-            "concat_map",
+            "concatMap",
             crate::ast::TypeExpr::TFunc(
                 vec![
                     crate::ast::TypeExpr::TFunc(vec![a()], Box::new(list(b()))),
@@ -1620,16 +1620,16 @@ impl Compiler {
         );
         // `(++) :: [a] -> [a] -> [a]` (§9.1).
         push_builtin(
-            "append_list",
+            "__append_list",
             crate::ast::TypeExpr::TFunc(vec![list(a()), list(a())], Box::new(list(a()))),
             crate::ir::ValueBuiltinOp::AppendList,
         );
-        // `concat_string : [Char] -> [Char] -> [Char]`. `String` IS `[Char]`
-        // (§6.1.2), so this is the SAME type as `append_list`'s at `a = Char`;
+        // `__concat_string : [Char] -> [Char] -> [Char]`. `String` IS `[Char]`
+        // (§6.1.2), so this is the SAME type as `__append_list`'s at `a = Char`;
         // it exists as its own name because the interpreter joins two strings
         // without building a list spine.
         push_builtin(
-            "concat_string",
+            "__concat_string",
             crate::ast::TypeExpr::TFunc(
                 vec![
                     list(crate::ast::TypeExpr::TName("Char".to_string())),
@@ -1652,7 +1652,7 @@ impl Compiler {
         //   * a character's rendering is a `case` over the §2.6 escape table,
         //     with `e : []` for the ordinary case;
         //   * the list structure is the class default `showList`, a `fold` +
-        //     `concat_string` that already produces `[1.0,2.0]`.
+        //     `__concat_string` that already produces `[1.0,2.0]`.
         // Each was measured against GHC 9.10.3 and matched. Keeping a primitive
         // here would be representation access for something the language states.
         let _ = char_ty;
