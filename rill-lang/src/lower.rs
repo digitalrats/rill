@@ -1037,7 +1037,7 @@ fn is_local_function(d: &Decl) -> bool {
 
 impl<'a> Lowerer<'a> {
     /// The declared CLASS of `name`, as visible from this module.
-    fn class_of(&self, name: &str) -> Option<&'a crate::types::ty::TypeclassInfo> {
+    fn class_of(&self, name: &str) -> Option<&'a crate::types::ty::ClassInfo> {
         self.env.class_of(name, self.module)
     }
 
@@ -1049,7 +1049,7 @@ impl<'a> Lowerer<'a> {
     /// from [`TypeEnv::class_of_method`], which scans declarations — the
     /// remaining question is that declaration's own contents, and the owner is
     /// the only module that can answer it.
-    fn class_info_of(&self, name: &str) -> crate::types::ty::TypeclassInfo {
+    fn class_info_of(&self, name: &str) -> crate::types::ty::ClassInfo {
         self.env
             .class_owner_of(name)
             .and_then(|(info, _)| Some(info.clone()))
@@ -4433,7 +4433,7 @@ impl<'a> Lowerer<'a> {
                 if self.env.newtype_of_ctor(name).is_some() {
                     return self.lower_newtype_constructor(name, call_args, *span);
                 }
-                // Typeclass method call: the argument's static type selects the
+                // Class method call: the argument's static type selects the
                 // instance, and the method body is inlined with the parameters
                 // bound to the argument's registers — β-substitution at compile
                 // time, zero runtime dispatch. User definitions shadow class
@@ -4441,7 +4441,7 @@ impl<'a> Lowerer<'a> {
                 // fires when no user decl of that name exists. Constructor
                 // classes (`Functor f`) resolve by the class-var-applied
                 // argument's constructor head (`App(crate::types::ty::LIST_TY, ..)` → `List`).
-                // Typeclass method call: the argument's static type selects the
+                // Class method call: the argument's static type selects the
                 // instance, and the method body is inlined with the parameters
                 // bound to the argument's registers — β-substitution at compile
                 // time, zero runtime dispatch. User definitions shadow class
@@ -12204,7 +12204,7 @@ impl<'a> Lowerer<'a> {
     /// applies a closure `f`, so the env snapshot must capture it. Type and
     /// constructor names (`Tuple2 { ... }`, `Circle 1.5`) are NOT free variables
     /// — a lambda body constructs data types without capturing them.
-    /// Typeclass methods (`pure`, `return`, `fmap`, `bind`, …) and builtins
+    /// Class methods (`pure`, `return`, `fmap`, `bind`, …) and builtins
     /// resolve at compile time via inlining, and top-level definitions are
     /// inlined at each use site (captured as a shared self-cell only in
     /// complete mode, for recursion).

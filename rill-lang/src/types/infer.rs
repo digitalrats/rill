@@ -568,7 +568,7 @@ impl Ctx {
     }
 
     /// The declared CLASS of `name`, as visible from this module.
-    pub(crate) fn class_of(&self, name: &str) -> Option<&super::ty::TypeclassInfo> {
+    pub(crate) fn class_of(&self, name: &str) -> Option<&super::ty::ClassInfo> {
         self.env.class_of(name, self.module)
     }
 
@@ -2274,7 +2274,7 @@ fn fragment_valued_names(decls: &[Decl]) -> HashSet<String> {
         // the method IS this body, so recursion in it is recursion in the
         // method. The Report's own `enumFromTo` default re-enters itself, and a
         // `realtime` program that reaches it has a cyclic call graph.
-        if let Decl::Typeclass { defaults, .. } = d {
+        if let Decl::Class { defaults, .. } = d {
             for (m, body) in defaults {
                 methods.push((m.clone(), body.clone()));
             }
@@ -2453,7 +2453,7 @@ fn check_recursion(decls: &[Decl]) -> Result<(), CompileError> {
     for d in decls {
         let bodies: Vec<(String, Expr)> = match d {
             Decl::Instance { method_bodies, .. } => method_bodies.clone(),
-            Decl::Typeclass { defaults, .. } => defaults.clone(),
+            Decl::Class { defaults, .. } => defaults.clone(),
             _ => Vec::new(),
         };
         for (m, body) in bodies {
@@ -5230,7 +5230,7 @@ fn decl_call_graph(decls: &[Decl]) -> (HashSet<String>, Vec<(String, String)>) {
     for d in decls {
         let bodies: Vec<(String, Expr)> = match d {
             Decl::Instance { method_bodies, .. } => method_bodies.clone(),
-            Decl::Typeclass { defaults, .. } => defaults.clone(),
+            Decl::Class { defaults, .. } => defaults.clone(),
             _ => Vec::new(),
         };
         for (m, body) in bodies {
@@ -5293,7 +5293,7 @@ fn infer_module_in(
     // pointed at the copy nobody had registered.
     let mode = m.mode;
     let mut env = env;
-    // Typeclass/instance declarations are registered by `register_decls` (the
+    // Class/instance declarations are registered by `register_decls` (the
     // same path the category prelude uses).
     // The USER's declarations are registered AFTER the Prelude is typed: a user
     // name that collides with a Prelude one makes the name ambiguous for the
@@ -6015,7 +6015,7 @@ fn fill_module_values(module: &mut crate::types::ty::ModuleInfo, schemes: &[(Str
                     | Decl::Newtype { .. }
                     | Decl::TypeAlias { .. }
                     | Decl::Abstract { .. }
-                    | Decl::Typeclass { .. }
+                    | Decl::Class { .. }
             ) && d.name() == name
         });
         let scheme = schemes
@@ -6055,7 +6055,7 @@ fn fill_module_values(module: &mut crate::types::ty::ModuleInfo, schemes: &[(Str
             }
             Decl::Newtype { name, tyvars, .. } => (name, tyvars.len()),
             Decl::TypeAlias { name, .. } => (name, 0),
-            Decl::Typeclass { name, .. } => (name, 1),
+            Decl::Class { name, .. } => (name, 1),
             _ => continue,
         };
         module.values.insert(
@@ -12646,7 +12646,7 @@ fn infer_apply_impl_scoped(
         let what = format!("constructor `{name}`");
         return apply_args_curried(ctx, &params, &ret, args, span, &what, ArgUnify::Exact);
     }
-    // Typeclass method call: `show x` resolves at compile time to the instance
+    // Class method call: `show x` resolves at compile time to the instance
     // of the class declaring `show` for the concrete type of `x` (v1 requires
     // a concrete argument type — an unresolved variable cannot select an
     // instance). The instance's body is β-reduced in place of the call; its
@@ -14572,16 +14572,34 @@ fn infer_apply_impl_scoped(
         // are decided by — the same expectation `apply_args_curried` threads
         // through a primitive's declared signature.
         //
-        // NO BUFFER ARM: a buffer is an ordinary value and `Buffer` an ordinary
-        // class (AGENTS.md: "a buffer is an ordinary first-class value"). A
-        // numeric literal is typed by the ordinary rule against the parameter
-        // like any other argument; there is no buffer-private literal rule,
-        // just as there is none for `Int`/`Double`/`Integer`.
+        // A numeric LITERAL in a `Buffer` parameter is that buffer's SIGNAL
+        // CONSTANT, the same rule the foreign and class-method paths pass as
+        // `ArgUnify::BufferConstant` (`sine 440.0 1.0 0.0`, and
+        // `bufferMul (sine …) 0.5` where `0.5` is a constant, not a `Double`).
+        // Dropping it here made `0.5` a `Double` against a `FixedBuffer Double`
+        // parameter — measured: `gain_lowers_to_const_and_mul` failed with
+        // `cannot unify value type Double with FixedBuffer Double`. This is not
+        // a private class rule: `Buffer` is an ordinary class and a buffer an
+        // ordinary value; what is special-cased is a LITERAL's meaning in a
+        // buffer position, which is §6.4.1's `fromInteger` read at that type,
+        // and `literal_fills_buffer` is the ONE place that decides it.
         let expected_param = match ctx.subst.resolve_value(&cur.vty) {
             ValueTy::Thunk(param, _) => Some(param.as_ref().clone()),
             _ => None,
         };
-        let at = infer_method_value_vty_expected(ctx, arg, "argument", expected_param)?;
+        let at = infer_method_value_vty_expected(ctx, arg, "argument", expected_param.clone())?;
+        if let Some(pt) = &expected_param {
+            if literal_fills_buffer(ctx, pt, &at, arg) {
+                cur = apply_one(
+                    ctx,
+                    &cur,
+                    &ArrowTy::value(ctx.env.buffer_vty()),
+                    &name,
+                    arg.span(),
+                )?;
+                continue;
+            }
+        }
         let at = ArrowTy::value(at);
         let what = if step == 0 {
             name.to_string()

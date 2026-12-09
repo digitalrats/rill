@@ -201,7 +201,7 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             render_type_expr(target, buf);
             Ok(())
         }
-        Decl::Typeclass {
+        Decl::Class {
             name,
             var,
             supers,

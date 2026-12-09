@@ -2612,7 +2612,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.eat(&Tok::RBrace)?;
-        Ok(Decl::Typeclass {
+        Ok(Decl::Class {
             module: self.module_id,
             name,
             var,
@@ -3866,7 +3866,7 @@ fn curry_decls_in(decls: &mut Vec<Decl>) {
                 curry_decls_in(where_decls);
                 curry_expr(body);
             }
-            Decl::Typeclass { defaults, .. } => {
+            Decl::Class { defaults, .. } => {
                 for (_, body) in defaults {
                     curry_expr(body);
                 }
@@ -4958,7 +4958,7 @@ mod tests {
     #[test]
     fn parses_typeclass_declaration() {
         let p = prog("class Envelope a where { slope :: a; }; main = 1.0");
-        assert!(p.decls.iter().any(|d| matches!(d, Decl::Typeclass { .. })));
+        assert!(p.decls.iter().any(|d| matches!(d, Decl::Class { .. })));
     }
 
     #[test]
@@ -4986,7 +4986,7 @@ mod tests {
             other => panic!("expected Data, got {other:?}"),
         }
         match &p.decls[1] {
-            Decl::Typeclass {
+            Decl::Class {
                 name, var, methods, ..
             } => {
                 assert_eq!(name, "Functor");
@@ -5011,7 +5011,7 @@ mod tests {
                     )
                 );
             }
-            other => panic!("expected Typeclass, got {other:?}"),
+            other => panic!("expected Class, got {other:?}"),
         }
     }
 
@@ -5021,7 +5021,7 @@ mod tests {
         // instances may omit. Params bind between `=` and the body.
         let p = prog("class Arrow a where { arr :: (b -> c) -> a b c; second :: a b c -> a (d, b) (d, c) = k (compose (first k)); both :: a b c -> a d e -> a (b, d) (c, e) = f g (compose (first f) (second g)); }; main = 1.0");
         match &p.decls[0] {
-            Decl::Typeclass { name, defaults, .. } => {
+            Decl::Class { name, defaults, .. } => {
                 assert_eq!(name, "Arrow");
                 assert_eq!(defaults.len(), 2);
                 // `second k = compose (first k)` — one param `k`, held as the
@@ -5037,7 +5037,7 @@ mod tests {
                 assert_eq!(ps1[0].name, "f");
                 assert_eq!(ps1[1].name, "g");
             }
-            other => panic!("expected Typeclass, got {other:?}"),
+            other => panic!("expected Class, got {other:?}"),
         }
     }
 
@@ -5048,7 +5048,7 @@ mod tests {
         // alone cannot catch a wrong desugar target.
         let p = prog("class T a where { m :: a (Double, Double) -> Double; }; main = 1.0");
         match &p.decls[0] {
-            Decl::Typeclass { methods, .. } => {
+            Decl::Class { methods, .. } => {
                 assert_eq!(
                     methods[0].1,
                     TypeExpr::TFunc(
@@ -5066,7 +5066,7 @@ mod tests {
                     )
                 );
             }
-            other => panic!("expected Typeclass, got {other:?}"),
+            other => panic!("expected Class, got {other:?}"),
         }
     }
 

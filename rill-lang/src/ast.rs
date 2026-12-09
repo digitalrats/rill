@@ -1154,7 +1154,7 @@ pub enum Decl {
     /// `D a` dictionary CONTAINS a `C1 a` and a `C2 a` dictionary (System FC:
     /// a superclass constraint is a field of the subclass dictionary). The
     /// context is empty for the plain form.
-    Typeclass {
+    Class {
         /// The module that declared this.
         ///
         /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
@@ -1324,7 +1324,7 @@ impl Decl {
             | Decl::Abstract { module, .. }
             | Decl::TypeAlias { module, .. }
             | Decl::Newtype { module, .. }
-            | Decl::Typeclass { module, .. }
+            | Decl::Class { module, .. }
             | Decl::Instance { module, .. }
             | Decl::Foreign { module, .. }
             | Decl::Builtin { module, .. } => *module = id,
@@ -1358,7 +1358,7 @@ impl Decl {
                     eq.adopt(id);
                 }
             }
-            Decl::Typeclass { defaults, .. } => {
+            Decl::Class { defaults, .. } => {
                 for (_, body) in defaults.iter_mut() {
                     body.adopt(id);
                 }
@@ -1402,7 +1402,7 @@ impl Decl {
             | Decl::Abstract { module, .. }
             | Decl::TypeAlias { module, .. }
             | Decl::Newtype { module, .. }
-            | Decl::Typeclass { module, .. }
+            | Decl::Class { module, .. }
             | Decl::Instance { module, .. }
             | Decl::Foreign { module, .. }
             | Decl::Builtin { module, .. } => *module,
@@ -1422,7 +1422,7 @@ impl Decl {
             Decl::Abstract { name, .. } => name,
             Decl::TypeAlias { name, .. } => name,
             Decl::Newtype { name, .. } => name,
-            Decl::Typeclass { name, .. } => name,
+            Decl::Class { name, .. } => name,
             Decl::Instance { class, .. } => class,
             Decl::Foreign { name, .. } => name,
             Decl::Builtin { name, .. } => name,
@@ -1524,7 +1524,7 @@ impl Decl {
                 | Decl::Abstract { .. }
                 | Decl::TypeAlias { .. }
                 | Decl::Newtype { .. }
-                | Decl::Typeclass { .. }
+                | Decl::Class { .. }
                 | Decl::Instance { .. }
                 | Decl::Foreign { .. }
                 // A BUILTIN is metadata for inference in exactly the way a

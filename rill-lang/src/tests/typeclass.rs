@@ -1,4 +1,4 @@
-//! Typeclass tests: `class`/`instance` declare polymorphic methods that
+//! Class tests: `class`/`instance` declare polymorphic methods that
 //! resolve **at compile time** to the concrete instance's body. The method
 //! argument's static type selects the instance; the body is β-substituted at
 //! compile time (zero runtime dispatch — typeclasses and instances produce no

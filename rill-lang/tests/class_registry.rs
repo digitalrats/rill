@@ -36,7 +36,7 @@ fn methods(env: &TypeEnv, class: &str) -> Vec<String> {
         .collect()
 }
 
-fn class_of<'a>(env: &'a TypeEnv, class: &str) -> &'a rill_lang::types::ty::TypeclassInfo {
+fn class_of<'a>(env: &'a TypeEnv, class: &str) -> &'a rill_lang::types::ty::ClassInfo {
     env.class_of(class, top_scope(env))
         .unwrap_or_else(|| panic!("class {class} must be declared"))
 }

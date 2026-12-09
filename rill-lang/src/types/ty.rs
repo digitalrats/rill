@@ -715,7 +715,7 @@ pub enum NameKind {
     /// `type N = T` — a transparent synonym.
     Alias(TypeExpr),
     /// `typeclass C a where { … }`.
-    Class(TypeclassInfo),
+    Class(ClassInfo),
     /// A compiler-supplied constructor (`List`, `Tuple2`, `Maybe`, …). Its arity
     /// stays in [`TypeEnv::ctor_kinds`], which is seeded by
     /// [`TypeEnv::with_builtins`] — a capability table, not a declaration.
@@ -980,7 +980,7 @@ pub struct ModuleInfo {
     /// An INSTANCE is not a row: it has no name. Measured, `Decl::Instance::
     /// name()` answers its CLASS (`"Show"`, `"Eq"`), which is why the Prelude's
     /// 114 declarations appear as 64 distinct names with 15 false collisions —
-    /// every one a `Typeclass` against its own `Instance`. §4.3.2 gives an
+    /// every one a `Class` against its own `Instance`. §4.3.2 gives an
     /// instance its identity, `(class, type)`, and
     /// [`ModuleSymbols::instances`] already keys it that way.
     pub values: HashMap<(String, NameSpace), ValueDecl>,
@@ -1336,7 +1336,7 @@ impl DataInfo {
 
 /// A `typeclass` declaration: its type variable and method dictionary.
 #[derive(Debug, Clone)]
-pub struct TypeclassInfo {
+pub struct ClassInfo {
     /// The class type variable (e.g. `a` in `typeclass Show a`).
     pub var: String,
     /// Kind arity of the class variable, inferred from its use in method
@@ -2132,7 +2132,7 @@ impl<'a> Module<'a> {
     }
 
     /// The class `name` denotes here.
-    pub fn class_of(&self, name: &str) -> Option<&'a TypeclassInfo> {
+    pub fn class_of(&self, name: &str) -> Option<&'a ClassInfo> {
         self.env.class_of(name, self.id)
     }
 
@@ -2177,7 +2177,7 @@ impl<'a> Module<'a> {
     }
 
     /// Every declared class `(name, info)` this module can see.
-    pub fn class_entries(&self) -> Vec<(String, TypeclassInfo)> {
+    pub fn class_entries(&self) -> Vec<(String, ClassInfo)> {
         self.env.class_entries_from(self.id)
     }
 
@@ -5626,7 +5626,7 @@ fn import_embedded_module(
         Some(only) => Some(only),
         None => {
             // Every name the module DECLARES — from its SYMBOL table, not from
-            // `Decl::name()`: a `Decl::Typeclass` is named by its CLASS, and its
+            // `Decl::name()`: a `Decl::Class` is named by its CLASS, and its
             // METHODS (`show`, `fmap`, …) are values a user program calls, so
             // reading declarations alone dropped them and `show` became
             // `unknown identifier`.
@@ -6436,7 +6436,7 @@ impl TypeEnv {
     ///    must exist before the instances are read. They must also exist before
     ///    any field is converted, so a declaration can name itself and its
     ///    siblings (Haskell 2010 allows recursive data types).
-    /// 3. **Typeclasses and instances.** Read the arity from step 2.
+    /// 3. **Classes and instances.** Read the arity from step 2.
     /// 4. **Data type BODIES.** Fill in the placeholders from step 2, now that
     ///    synonyms exist, so `data P = P { x: Angles }` resolves `Angles`.
     pub fn register_decls_into(
@@ -6494,7 +6494,7 @@ impl TypeEnv {
         self.register_data_type_names(module, decls)?;
         for decl in decls {
             match decl {
-                Decl::Typeclass {
+                Decl::Class {
                     name,
                     var,
                     supers,
@@ -6526,7 +6526,7 @@ impl TypeEnv {
                             },
                         )?;
                     }
-                    let info = TypeclassInfo {
+                    let info = ClassInfo {
                         var: var.clone(),
                         arity: methods
                             .iter()
@@ -8513,7 +8513,7 @@ impl TypeEnv {
         }
         // A METHOD is not a declaration: it is a name the CLASS declaration
         // introduced. Measured, `class C a where { m :: … }` produces a
-        // `Decl::Typeclass` whose `methods` list names `m`, and NO declaration
+        // `Decl::Class` whose `methods` list names `m`, and NO declaration
         // named `m` exists (0 of the Prelude's 56 method names appear in
         // `bodies`). So the record it answers is its CLASS's — the declaration
         // that introduced it — which is exactly "a name is how another body
@@ -9675,7 +9675,7 @@ impl TypeEnv {
     }
 
     /// Every declared CLASS `(name, info)` that `from` can see.
-    pub fn class_entries_from(&self, from: ModuleId) -> Vec<(String, TypeclassInfo)> {
+    pub fn class_entries_from(&self, from: ModuleId) -> Vec<(String, ClassInfo)> {
         let mut out = Vec::new();
         for id in self.visible_modules(from) {
             let Some(syms) = self.symbols.get(&id) else {
@@ -9700,7 +9700,7 @@ impl TypeEnv {
     /// NAME (from [`Self::class_of_method`], which scans declarations) needs the
     /// declaration's own contents, and the owner is the only module that has
     /// them.
-    pub fn class_owner_of(&self, name: &str) -> Option<(&TypeclassInfo, ModuleId)> {
+    pub fn class_owner_of(&self, name: &str) -> Option<(&ClassInfo, ModuleId)> {
         let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
@@ -9716,7 +9716,7 @@ impl TypeEnv {
     }
 
     /// The declared CLASS `name` denotes when read from `from`.
-    pub fn class_of(&self, name: &str, from: ModuleId) -> Option<&TypeclassInfo> {
+    pub fn class_of(&self, name: &str, from: ModuleId) -> Option<&ClassInfo> {
         match self.resolve(name, NameSpace::TyCon, from) {
             Resolution::Declared(b) => match &b.kind {
                 NameKind::Class(c) => Some(c),
@@ -11728,7 +11728,7 @@ impl TypeEnv {
                 self.validate_type_expr(target, tyvars, from, *span)?;
             }
             Decl::Abstract { .. } => {}
-            Decl::Typeclass {
+            Decl::Class {
                 var,
                 methods,
                 defaults,
@@ -12543,7 +12543,7 @@ impl TypeEnv {
     /// class declares this method name, superclass validation over every
     /// module). A query on behalf of a MODULE takes
     /// [`Self::class_entries_from`].
-    pub fn all_class_entries(&self) -> Vec<(String, TypeclassInfo)> {
+    pub fn all_class_entries(&self) -> Vec<(String, ClassInfo)> {
         let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
         ids.sort_unstable();
         let mut out = Vec::new();

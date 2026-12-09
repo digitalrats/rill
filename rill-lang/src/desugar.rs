@@ -282,7 +282,7 @@ fn collect_signatures(decls: &[Decl]) -> HashMap<String, TypeExpr> {
 /// passes through untouched.
 fn desugar_decl(decl: Decl, owner: crate::types::ty::ModuleId) -> Result<Decl, CompileError> {
     Ok(match decl {
-        Decl::Typeclass {
+        Decl::Class {
             module,
             name,
             var,
@@ -295,7 +295,7 @@ fn desugar_decl(decl: Decl, owner: crate::types::ty::ModuleId) -> Result<Decl, C
             for (mname, body) in defaults {
                 out.push((mname, desugar_expr(body, owner)?));
             }
-            Decl::Typeclass {
+            Decl::Class {
                 module,
                 name,
                 var,

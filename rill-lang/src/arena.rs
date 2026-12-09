@@ -118,7 +118,7 @@ impl PrimOp {
 /// One method slot of a [`DictDesc`](crate::ir::DictDesc).
 ///
 /// A slot is **positional**: its index is the method's index in
-/// [`TypeclassInfo::methods`](crate::types::ty::TypeclassInfo::methods), decided
+/// [`ClassInfo::methods`](crate::types::ty::ClassInfo::methods), decided
 /// statically by the compiler. There are no names here — names live in the
 /// compiler, never in the runtime value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
