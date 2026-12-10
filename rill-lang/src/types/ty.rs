@@ -3351,31 +3351,6 @@ fromIntegral a :: (Integral a, Num b) => a -> b = fromInteger (toInteger a);
 --  `Double` is not `Integral` (GHC's own reason, measured).
 (%) a b :: Integral a => a -> a -> Ratio a = __ratio_percent a b;
 
---  `Buffer` is a MARKER class and nothing more: it declares no method and has
---  no superclass. A block of samples is a VALUE, but it is not a NUMBER — you
---  cannot add two of them and get a number, `abs` of a block has no meaning
---  that a block's `Eq` or `Ord` could agree with, and the only sensible
---  element-wise reading would have to invent an `Eq` that is not structural.
---
---  So there is deliberately NO `Num` and no `Fractional` instance for a buffer:
---  `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` and the like are
---  type errors, exactly as they are for any other type that is not a number.
---  Whole-block arithmetic that the signal graph needs is EMITTED by the
---  lowering (`ValueBufferBin`/`ValueBufferUn`), never reached through a class
---  method, so it cannot be spelled by a program and cannot disagree with `Eq`.
---
---  `Buffer` survives as a MARKER because the FFI boundary and the buffer
---  element check need to ask "is this a block of samples" — a question about
---  the representation, which is exactly what a marker records.
-class Buffer b where { }
---
---  `Tape` is a SECOND buffer type, not a channel: a shared-buffer handle
---  reached by a resource argument, whose samples live outside the value. It is
---  a `Buffer` for the same reason `FixedBuffer` is — both are blocks of
---  samples — and for the same reason it is NOT a `Num`.
-data Tape a = Tape { };
-instance Buffer (FixedBuffer a) where { }
-instance Buffer (Tape a) where { }
 
 --  `Eq`/`Ord` FOR A BUFFER — EXPLICIT, over the samples.
 --
@@ -4610,6 +4585,7 @@ pub const INTERNAL_MODULES: &[&str] = &[COMPILER_MODULE, "RLC.prim", INTERNAL_ST
 pub const EXTENSION_MODULES: &[&str] = &[
     "Prelude",
     "Rill",
+    "Rill.Classes",
     "RLC.Classes",
     "Data.Array",
     "Data.Ix",
@@ -4634,6 +4610,7 @@ pub const COMPILER_MODULES: &[&str] = &[
     "RLC.Classes",
     "Data.Foldable",
     "Prelude",
+    "Rill.Classes",
     "Rill",
     "Data.Array",
     "Data.Ix",
@@ -4722,6 +4699,16 @@ pub fn compiler_modules(mode: Mode) -> Vec<Import> {
             // §9 minus the four functions that need it; Complete is Haskell 2010
             // proper and carries all of §9. See `prelude_sections`.
             source: Source::Sections(prelude_sections(mode)),
+            imported_in: None,
+            spec: None,
+        },
+        // THE BUFFER CLASS LAYER, a rill extension beside the signal
+        // vocabulary: `Buffer` describes a BLOCK of samples, which Haskell 2010
+        // does not have, so it lives with `sine` rather than in the Prelude.
+        // `Rill` imports it and re-exports `module Rill.Classes`.
+        Import {
+            name: "Rill.Classes".to_string(),
+            source: Source::Embedded(RILL_CLASSES),
             imported_in: None,
             spec: None,
         },
@@ -4895,7 +4882,82 @@ rev_go acc (y : ys) = rev_go (y : acc) ys;
 /// partial application to the buffer. The record-param builtins
 /// (`eq_parametric`/`dry_wet`) declare their record configs here too
 /// ([`crate::types::ffi::ffi_sig_from_typeexpr`] resolves the record type).
+
+/// THE BUFFER CLASS LAYER (`Rill.Classes`) — a rill EXTENSION, not Haskell 2010.
+///
+/// `Buffer` is the class of a BLOCK of samples. Haskell 2010 has no such type,
+/// just as it has no `sine`, so this belongs to the same layer as the signal
+/// vocabulary in `Rill` rather than to the Prelude: a program that works with
+/// buffers imports `Rill`, and `Rill` re-exports this module.
+///
+/// The class lives ABOVE the primitives (`RLC.base` declares `FixedBuffer` and
+/// `Tape`) and BESIDE the base class layer (`RLC.Classes`), exactly the position
+/// GHC gives a library class that a library module re-exports.
+///
+/// WHY IT IS NOT `class Buffer b` ANY MORE: the class variable stands for a TYPE
+/// CONSTRUCTOR (`FixedBuffer`, `Tape`), because a buffer is a CONTAINER — one
+/// block of `e`s, like `[]` is a list of `a`. A class over `*` could only mark
+/// whole types (`Buffer (FixedBuffer Double)`), which cannot express a method
+/// that works at every element type, and `instance Buffer (FixedBuffer a)` is
+/// not a legal instance head in a higher-kinded class (§4.3.2 wants `T t1 … tn`
+/// with `T` not a variable).
+///
+/// MEASURED: `class Buffer f` + `instance Buffer FixedBuffer` with a method
+/// mentioning `f a` type-checks and calls correctly, while the old
+/// `class Buffer b` + `instance Buffer (FixedBuffer a)` shape is rejected as an
+/// illegal instance declaration once the class is higher-kinded.
+pub(crate) const RILL_CLASSES: &str = r#"
+module Rill.Classes where
+
+--  The buffer TYPES are `RLC.base`'s declarations (`FixedBuffer`, `Tape` are
+--  type constructors the registry records), so this layer imports it: §5.3
+--  wants an imported entity in scope by name, and an instance head NAMES the
+--  type it is for.
+import RLC.base;
+
+--  THE BUFFER CLASS. A block of samples is a VALUE, but it is not a NUMBER:
+--  `b + b`, `negate b`, `abs b` and `5 :: FixedBuffer Double` are type errors,
+--  because the only element-wise `Eq`/`Ord` a block could invent is not the
+--  structural one its instances provide.
+--
+--  Operations over a block are therefore CONTAINER operations — the same
+--  category as `fmap` over a list — and they are emitted by the lowering as
+--  whole-block instructions (`ValueBufferBin`/`ValueBufferUn`), which run
+--  `rill-core`'s vector kernels. Nothing here is reached through a scalar
+--  class method, so a buffer cannot be spelled into an arithmetic expression
+--  and cannot disagree with `Eq`.
+--  ONE method carries the block's own algebra: `bufferZip` applies a SCALAR
+--  binary function to two blocks element by element. It is the container
+--  operation (`liftA2`'s shape), which is why the class variable is the
+--  constructor `f`, not a whole type: `bufferZip (\a -> \b -> a + b) x y`
+--  works at every element type, and the SCALAR function is an ordinary
+--  `e -> e -> e` — the same one a `Double` would take.
+--
+--  Declaring the method is also what makes the class variable HIGHER-KINDED:
+--  `ClassInfo::arity` is inferred from the method signatures (`f a` -> 1), and a
+--  method-less class would be kind `*` and could not be instanced at
+--  `FixedBuffer` (MEASURED: "`Buffer` expects a type constructor of kind `*`,
+--  but `FixedBuffer` has kind `* -> *`").
+class Buffer f where {
+    bufferZip :: (a -> a -> a) -> f a -> f a -> f a;
+}
+
+instance Buffer FixedBuffer where { }
+
+--  NO `instance Buffer Tape`: `Tape` is a name in the registry's
+--  `buffer_ctors` seed but declares no TYPE anywhere (`resolve("Tape", TyCon,
+--  RLC.base)` answers `Unknown`, MEASURED), so an instance head naming it is
+--  not a declaration and cannot be checked. It returns with the type, not
+--  before it.
+
+"#;
+
 pub(crate) const BUILTIN_FOREIGN_DECLS: &str = r#"
+--  THE BUFFER CLASS, re-exported (§5.2 form 3) so a program that imports
+--  `Rill` for `sine` also gets `Buffer` — one import for the signal extension.
+module Rill (module Rill.Classes) where
+import Rill.Classes;
+
 foreign sine : Double -> Double -> Double -> FixedBuffer Double;
 foreign saw : Double -> Double -> Double -> FixedBuffer Double;
 foreign square : Double -> Double -> Double -> FixedBuffer Double;

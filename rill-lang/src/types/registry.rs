@@ -197,7 +197,18 @@ pub fn builtin_dependencies(name: &str) -> Vec<String> {
         // The Arrow vocabulary names `Tuple2` and `Monad`, both of which the
         // Prelude declares.
         "Control.Arrow" => vec!["RLC.base".to_string(), "Prelude".to_string()],
-        "Rill" => vec!["RLC.base".to_string(), "Prelude".to_string()],
+        // `Rill` is the signal library's surface: the `foreign fn` catalog and,
+        // through `Rill.Classes`, the `Buffer` class. It re-exports that module
+        // the way a library module re-exports its own class layer.
+        "Rill" => vec![
+            "RLC.base".to_string(),
+            "Prelude".to_string(),
+            "Rill.Classes".to_string(),
+        ],
+        // The BUFFER class layer. `Buffer` is a class over a TYPE CONSTRUCTOR
+        // and its instances name `FixedBuffer`/`Tape`, which `RLC.base`
+        // declares; nothing above it is needed, which keeps the layer acyclic.
+        "Rill.Classes" => vec!["RLC.base".to_string()],
         _ => Vec::new(),
     }
 }
