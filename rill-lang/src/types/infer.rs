@@ -13899,58 +13899,6 @@ fn infer_apply_impl_scoped(
                 // unresolved `Num ?` (MEASURED: 8 tests fell over with "cannot
                 // resolve method `+` of `Num`: the argument type is not
                 // concrete").
-                None if {
-                    let resolved = ctx.subst.resolve_value(&match_target);
-                    // The container pattern is `Con(t, args)` with a
-                    // NON-EMPTY arg list: `t` applied. A bare class variable
-                    // has no application and keeps the old diagnostic.
-                    let applied_pattern = matches!(&pattern, ValueTy::Con(_, a) if !a.is_empty());
-                    applied_pattern
-                        && (matches!(
-                            resolved,
-                            ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)
-                        ) || matches!(
-                            &resolved,
-                            ValueTy::Con(h, _) if h.is(&ctx.env, &class_var)
-                        ))
-                } =>
-                {
-                    // THE CONTAINER'S OWN VARIABLE IS THE ONE THE RESIDUAL
-                    // MUST WATCH (Haskell 2010 §4.5).
-                    //
-                    // The argument's type is already the variable the call site
-                    // will later solve (`xs := [Double]`), so the class demand
-                    // has to name THAT variable. Minting a fresh one here left
-                    // the demand attached to nothing the application could
-                    // reach: MEASURED, `target=Var(1)` beside `cv=4`, and the
-                    // residual survived as "no instance of `Foldable` for type
-                    // `t`" however concretely the definition was applied.
-                    //
-                    // `class_var_pattern`'s `Con("t", …)` is a MATCHING device
-                    // for `match_ctor_pattern`'s name-first test, never a type —
-                    // recording it in the substitution is what once bound the
-                    // argument to an unsolvable name.
-                    let cv = ctx.fresh_id();
-                    let (param_tys, ret) = signature_param_and_result_tys_conv(
-                        &ctx.env,
-                        ctx.module,
-                        &class_var,
-                        &ClassVarSubst::Var(cv),
-                        sig,
-                        || ValueTy::Var(ctx.bump()),
-                    );
-                    let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
-                    let what = format!("method `{name}` of `{class_name}`");
-                    return apply_args_curried(
-                        ctx,
-                        &param_tys,
-                        &ret,
-                        args,
-                        span,
-                        &what,
-                        ArgUnify::Exact,
-                    );
-                }
                 None => {
                     return Err(CompileError::Type {
                         msg: format!(
