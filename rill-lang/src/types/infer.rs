@@ -3036,8 +3036,14 @@ pub(crate) fn method_dispatch_key(
     // evidence so the dictionary planner can name the pair it cannot build.
     let lead: Vec<ValueTy> = match selector_ty {
         ValueTy::Con(_, args) => {
+            // §4.3.2: the instance is a GLOBAL fact, and this body may be
+            // inlined from the class's own module (`RLC.Classes`), which sits
+            // BELOW the Prelude and cannot import it. A visible-only lookup
+            // answered `None` there and silently dropped the head arguments, so
+            // the evidence named the bare constructor.
             let n = env
                 .instance_of(class_name, head.as_str(), from)
+                .or_else(|| env.instance_anywhere(class_name, head.as_str()))
                 .map(|i| i.head_args.len())
                 .unwrap_or(0);
             args.iter().take(n).cloned().collect()

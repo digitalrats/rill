@@ -12898,17 +12898,49 @@ impl TypeEnv {
         from: ModuleId,
     ) -> Option<(String, Vec<String>, Expr, ModuleId)> {
         if let Some(cname) = self.class_of_method(method, from) {
-            // The instance is read through OWNERSHIP: a module can only use an
-            // instance its import chain declares (§5.5.2), and the flat table
-            // was a second copy of exactly this.
+            // INSTANCE SELECTION IS GLOBAL (Haskell 2010 §4.3.2: "instance
+            // declarations are not named, nor are they part of a module's export
+            // list; they are global facts"). A body being inlined from another
+            // module must select the SAME instance there, so the lookup asks the
+            // registry, not the import graph.
+            //
+            // MEASURED, and the reason this is not a §5.5.2 visibility question:
+            // `instance Eq Double` is declared in the PRELUDE, while the body of
+            // `Ord (Array i e)` is written in `Data.Array` and inlined from
+            // `RLC.base`; asking with `from = RLC.base` found nothing and the
+            // call reported "no instance of `Eq` for type `Double`", which made
+            // `compare` over two arrays unusable.
+            //
+            // The OWNER travels with the body (the module that DECLARED the
+            // instance), because that is the scope the body's free names must be
+            // qualified in when it is pasted elsewhere.
+            // VISIBILITY FIRST, THEN THE REGISTRY (§4.3.2).
+            //
+            // Instance SELECTION is global — "instance declarations are not
+            // named, nor are they part of a module's export list" — but the
+            // module asked here is not always the one that USES the instance:
+            // a class METHOD's body is inlined from the module that DECLARED the
+            // class (`RLC.Classes` for `Ord`), which sits BELOW the Prelude and
+            // cannot import it, so a visible-only lookup misses `Eq Double`
+            // (MEASURED: `class=Eq from=RLC.Classes`, then "no instance of `Eq`
+            // for type `Double`" for `compare` over two arrays).
+            //
+            // The import-graph answer is kept FIRST because it names the module
+            // that declared the instance in the reader's own scope — the scope a
+            // body's free names are qualified in. The global registry answers
+            // when that scope cannot see it, which is exactly the inlined-body
+            // case.
             let owner = self
                 .instance_sources(cname.as_str(), ty_name, from)
                 .into_iter()
                 .find(|(_, info)| info.methods.contains_key(method))
                 .map(|(m, _)| m);
-            if let Some(instance) = self.instance_of(cname.as_str(), ty_name, from) {
+            let visible = self.instance_of(cname.as_str(), ty_name, from);
+            let instance = visible.or_else(|| self.instance_anywhere(cname.as_str(), ty_name));
+            if let Some(instance) = instance {
                 if let Some((params, body)) = instance.methods.get(method).cloned() {
-                    return Some((cname, params, body, owner.unwrap_or(from)));
+                    let owner = owner.unwrap_or(instance.owner);
+                    return Some((cname, params, body, owner));
                 }
             }
         }
