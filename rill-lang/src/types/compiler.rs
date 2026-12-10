@@ -315,7 +315,7 @@ pub struct Compiler {
 /// answers `Defined in 'ghc-prim-0.12.0:GHC.Prim'`. The token is a primitive;
 /// the family is a library.
 pub fn is_st_family(name: &str) -> bool {
-    matches!(name, "ST" | "STRef" | "STArray")
+    matches!(name, "ST" | "STRef" | "STArray" | "STBuffer")
 }
 
 pub fn is_unlifted_primitive(name: &str) -> bool {
@@ -918,6 +918,37 @@ impl Compiler {
                 )),
             ),
         ));
+        // ---- STBuffer: a mutable BLOCK in an ST region ----
+        //
+        //   newBuffer         :: Int -> e -> ST s (STBuffer s e)
+        //   bufferFillInPlace :: e -> STBuffer s e -> ST s (STBuffer s e)
+        // The result names the SAME `STBuffer` these operations mutate: the
+        // block is the operand's own page, so `f a b` updates `a` and hands it
+        // back — the in-place rule the whole design rests on.
+        let sbuf = |args: Vec<crate::ast::TypeExpr>| {
+            crate::ast::TypeExpr::TApp("STBuffer".to_string(), args)
+        };
+        let sb_e = || sbuf(vec![tv("s"), tv("e")]);
+        out.push((
+            "newBuffer".to_string(),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string(), "e".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![tv("Int"), tv("e")],
+                    Box::new(st(vec![tv("s"), sb_e()])),
+                )),
+            ),
+        ));
+        out.push((
+            "bufferFillInPlace".to_string(),
+            crate::ast::TypeExpr::TForall(
+                vec!["s".to_string(), "e".to_string()],
+                Box::new(crate::ast::TypeExpr::TFunc(
+                    vec![tv("e"), sb_e()],
+                    Box::new(st(vec![tv("s"), sb_e()])),
+                )),
+            ),
+        ));
         // IO / io-streams primitives. `IO` is the state-threading monad
         // declared in `PRELUDE` (`IO a = { unIO: World -> Tuple2 World a }`);
         // `()` is `Con("()", [])` (`TName "()"` resolves to it in
@@ -1441,6 +1472,18 @@ impl Compiler {
         // no constructor, so no program text can build or project one.
         kinds.push(("STRef".to_string(), NameKind::Handle { arity: 2 }));
         kinds.push(("STArray".to_string(), NameKind::Handle { arity: 3 }));
+        // `data STBuffer s e;` — a MUTABLE block of `e` samples living in an
+        // `ST` region, the buffer counterpart of `STArray`.
+        //
+        // It is a handle by DECLARATION (nameable, with no constructor) but NOT
+        // by representation: an `STArray` is an index into the world's cell
+        // table, while an `STBuffer` is a `Value::Buffer` holding a
+        // `RegionHandle` — the typed, reference-counted view `rill-core`'s
+        // `region` module exists to provide ("so a buffer can be a typed,
+        // reference-counted value instead of an index into a side table").
+        // That is what lets every operation run a whole-block `rill-core` kernel
+        // over contiguous memory instead of walking per-sample refs.
+        kinds.push(("STBuffer".to_string(), NameKind::Handle { arity: 2 }));
         // ---- The `Show` primitives, as `Decl::Builtin` declarations ----
         //
         // A primitive is a DECLARATION here, not a reserved spelling a parser

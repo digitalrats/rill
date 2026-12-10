@@ -385,9 +385,9 @@ impl ValueEffectOp {
             | StreamToList | StreamFromList | StreamRead | StreamUnread | StreamAtEnd | ForkIO => 1,
             // Binary.
             WriteStRef | ModifyStRef | WriteTVar | OrElse | StreamWrite | StreamConnect
-            | ReadArrayFlat => 2,
+            | ReadArrayFlat | BufferFill => 2,
             // Ternary.
-            NewArrayFlat | NewArrayFromListFlat | WriteArrayFlat | ModifyArrayFlat => 3,
+            NewArrayFlat | NewArrayFromListFlat | WriteArrayFlat | ModifyArrayFlat | NewBuffer => 3,
         }
     }
 }
@@ -630,6 +630,8 @@ pub fn effect_op_of(name: &str) -> Option<ValueEffectOp> {
         "getBounds" => ValueEffectOp::GetArrayBounds,
         "getElems" => ValueEffectOp::GetArrayElems,
         "newArrayFromListFlat" => ValueEffectOp::NewArrayFromListFlat,
+        "newBuffer" => ValueEffectOp::NewBuffer,
+        "bufferFillInPlace" => ValueEffectOp::BufferFill,
         "fromList" => ValueEffectOp::StreamFromList,
         // `readAll`, NOT `toList`: the name belongs to `Data.Foldable`'s class
         // method (MEASURED on GHC 9.10.3: `toList` is `Variable not in scope`
@@ -689,6 +691,21 @@ pub enum ValueEffectOp {
     /// `STArray` result into an immutable `Array` (a refcount transfer — no
     /// element copies).
     RunSTArray,
+    /// `newBufferFlat n init`: allocate a mutable block of `n` samples in the
+    /// current region and return an `STBuffer s e` naming it.
+    ///
+    /// The block is a `Value::Buffer` over a `RegionHandle`, so it is a TYPED,
+    /// reference-counted value rather than an index into the world's cell
+    /// table — which is what `rill-core`'s `region` module exists for. Every
+    /// operation below therefore runs a whole-block kernel over contiguous
+    /// memory instead of walking per-sample refs.
+    NewBuffer,
+    /// `bufferFillInPlace v b`: write `v` into EVERY sample of `b`.
+    ///
+    /// In place: the block is the operand's own page, so no second page is
+    /// taken and no physical representation is copied. This is a buffer's
+    /// `pure` — the shape `liftA2 f b (pure v)` needs.
+    BufferFill,
     /// `atomically st`: run the transaction to completion, or restart it from
     /// the START if it reaches `retry`.
     ///

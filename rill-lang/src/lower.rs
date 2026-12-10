@@ -492,6 +492,9 @@ fn starray_op_arity(op: ValueEffectOp) -> usize {
         ValueEffectOp::NewArrayFlat | ValueEffectOp::NewArrayFromListFlat => 3,
         ValueEffectOp::ReadArrayFlat => 2,
         ValueEffectOp::WriteArrayFlat | ValueEffectOp::ModifyArrayFlat => 3,
+        // `newBuffer n init` takes two; `bufferFillInPlace v b` takes two.
+        ValueEffectOp::NewBuffer | ValueEffectOp::BufferFill => 2,
+        ValueEffectOp::BufferFill => 2,
         _ => 1,
     }
 }
@@ -2004,6 +2007,45 @@ impl<'a> Lowerer<'a> {
         } else {
             starray_handle_types(&self.env, arg_tys.first())
         };
+        // ---- STBuffer ----
+        //
+        // Every one of these returns `ST s (STBuffer s e)`: `newBuffer`
+        // allocates the block, and the two in-place operations hand the SAME
+        // block back after mutating it. `e` comes from the sample-position
+        // argument (`init` for `newBuffer`, the value for `bufferFillInPlace`,
+        // and the operand block for `bufferZipInPlace`).
+        let is_buffer_op = matches!(op, ValueEffectOp::NewBuffer | ValueEffectOp::BufferFill);
+        if is_buffer_op {
+            let elem = match op {
+                ValueEffectOp::NewBuffer => arg_tys
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
+                ValueEffectOp::BufferFill => arg_tys
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
+                _ => arg_tys
+                    .get(1)
+                    .and_then(|t| t.buffer_element_ty(&self.env))
+                    .cloned()
+                    .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
+            };
+            let payload = ValueTy::Con(
+                self.env.intern("STBuffer"),
+                vec![
+                    ValueTy::unit_ty(&self.env),
+                    concrete_or_double(&self.env, elem),
+                ],
+            );
+            let effect = self.fresh_value_reg();
+            self.emit_value(ValueInstr::ValueEffectOp {
+                dst: effect,
+                op,
+                args: regs,
+            });
+            return Ok(self.finish_st_effect(effect, payload));
+        }
         let payload = if allocates {
             ValueTy::Con(
                 self.env.intern("STArray"),
@@ -3607,6 +3649,8 @@ impl<'a> Lowerer<'a> {
                             | ValueEffectOp::ModifyArrayFlat
                             | ValueEffectOp::GetArrayBounds
                             | ValueEffectOp::GetArrayElems
+                            | ValueEffectOp::NewBuffer
+                            | ValueEffectOp::BufferFill
                     )
                 }) {
                     return self.lower_starray_effect(name, op, call_args, *span);

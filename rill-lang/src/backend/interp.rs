@@ -6627,6 +6627,26 @@ fn release_st_cell<T: Transcendental, const BUF: usize>(
 /// must be INTEGRAL (`fract() == 0.0`) — truncating `1.5` to `1` would silently
 /// address the wrong element. A non-numeric or fractional operand yields `None`;
 /// the caller latches the operation-specific fault.
+/// Read a SCALAR sample out of an `ArenaRef`.
+///
+/// The effect family receives ARENA refs (`exec_effect`'s convention), so the
+/// register-indexed `double_operand` cannot be used there: a lifted `Double` is
+/// `Sum(D#, [Double#])` and its payload is one projection down.
+fn sample_of_ref<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut WorldState<T, BUF>,
+    r: ArenaRef,
+    drops: &mut Vec<ArenaRef>,
+) -> Option<f64> {
+    let r = force(ir, world, r, drops);
+    match world.arena.get(r) {
+        Some(Value::DoubleHash(f)) => Some(*f),
+        Some(Value::IntHash(i)) => Some(*i as f64),
+        Some(Value::Sum(..)) => un_double_hash(&world.arena, r),
+        _ => None,
+    }
+}
+
 fn forced_i64<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -7140,6 +7160,43 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                 _ = world.arena.copy(*e);
             }
             alloc_cons_chain(ir, world, elems)
+        }
+        // ---- STBuffer: a mutable BLOCK living in an ST region ----
+        //
+        // The value is a `Value::Buffer` over a `RegionHandle` — a typed,
+        // reference-counted view of contiguous memory — so these operations run
+        // `rill-core`'s whole-block kernels instead of walking per-sample refs.
+        // Every one of them writes IN PLACE: the operand's own page is the
+        // destination, so no second page is taken and no physical
+        // representation is copied. Only the handle (`Rc`) ever travels.
+        crate::ir::ValueEffectOp::NewBuffer => {
+            let n = forced_i64(ir, world, *args.first()?, drops)?;
+            if n < 0 {
+                latch_fault(ir, world, "newBuffer: negative sample count");
+                return None;
+            }
+            let init = *args.get(1)?;
+            let Some(v) = sample_of_ref(ir, world, init, drops) else {
+                latch_fault(ir, world, "newBuffer: initial value is not a sample");
+                return None;
+            };
+            alloc_buffer_filled(ir, world, v)
+        }
+        crate::ir::ValueEffectOp::BufferFill => {
+            // `bufferFillInPlace v b`: `v` is the sample, `b` the block, in the
+            // order the signature writes them. The block is `b`'s OWN page.
+            let v_ref = *args.first()?;
+            let b = *args.get(1)?;
+            let Some(v) = sample_of_ref(ir, world, v_ref, drops) else {
+                latch_fault(ir, world, "bufferFillInPlace: value is not a sample");
+                return None;
+            };
+            let page = buffer_page(ir, world, Some(b));
+            let n = world.block_len;
+            let value = T::from_f64(v);
+            page.with_data_mut(|d| d[..n].fill(value));
+            // The SAME value: the operation mutated the page it was handed.
+            copy_owned(ir, world, b)
         }
         // `RunST`/`RunSTArray` are emitted directly as instructions, never as
         // effect closures: they consume the whole `ST` value.
