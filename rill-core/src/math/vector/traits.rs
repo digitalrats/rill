@@ -73,6 +73,21 @@ pub trait VectorTranscendental<T: Transcendental, const N: usize>: Vector<T, N> 
     fn cos(&self) -> Self;
     /// Lane-wise tangent (input in radians).
     fn tan(&self) -> Self;
+    /// Lane-wise `atan2(y, x)` — the angle of the point `(x, y)`.
+    ///
+    /// A TRANSITIONAL binary operation, unlike the unary members above: it takes
+    /// a second vector. It belongs here because it is the same CATEGORY — a
+    /// trigonometric function applied lane by lane — and having it on the trait
+    /// keeps `rill-lang`'s buffer operations going through this layer instead of
+    /// carrying a private scalar loop.
+    ///
+    /// There is no hardware `atan2` on any target (neither `std::simd` nor
+    /// `wide` exposes one), so an implementation is expected to be a plain
+    /// per-lane expression over the vector's own lanes. That is deliberate: the
+    /// project's measurements (see `AGENTS.md`) show LLVM's own vectorisation of
+    /// simple scalar loops beats hand-written SIMD, so writing the loop plainly
+    /// and letting the optimiser do its work is the correct form here.
+    fn atan2(&self, other: &Self) -> Self;
 }
 
 /// Scalar-vector arithmetic operations.

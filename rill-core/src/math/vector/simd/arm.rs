@@ -175,6 +175,13 @@ impl VectorTranscendental<f32, 4> for F32x4 {
         }
         F32x4(a)
     }
+    fn atan2(&self, other: &Self) -> Self {
+        let mut a = [0.0; 4];
+        for i in 0..4 {
+            a[i] = self.0[i].atan2(other.0[i]);
+        }
+        F32x4(a)
+    }
 }
 
 impl Default for F32x4 {

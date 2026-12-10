@@ -127,6 +127,9 @@ impl<T: Transcendental> VectorTranscendental<T, 4> for ScalarVector4<T> {
     fn tan(&self) -> Self {
         ScalarVector4(core::array::from_fn(|i| self.0[i].tan()))
     }
+    fn atan2(&self, other: &Self) -> Self {
+        ScalarVector4(core::array::from_fn(|i| self.0[i].atan2(other.0[i])))
+    }
 }
 
 impl<T: Scalar + PartialEq> VectorMask<T, 4> for ScalarVector4<T> {
@@ -323,6 +326,11 @@ impl<T: Transcendental> VectorTranscendental<T, 1> for ScalarVector1<T> {
         a[0] = self.0[0].tan();
         ScalarVector1(a)
     }
+    fn atan2(&self, other: &Self) -> Self {
+        let mut a = [T::ZERO; 1];
+        a[0] = self.0[0].atan2(other.0[0]);
+        ScalarVector1(a)
+    }
 }
 
 impl<T: Scalar> Default for ScalarVector1<T> {
@@ -419,6 +427,9 @@ impl<T: Transcendental> VectorTranscendental<T, 2> for ScalarVector2<T> {
     }
     fn tan(&self) -> Self {
         ScalarVector2(core::array::from_fn(|i| self.0[i].tan()))
+    }
+    fn atan2(&self, other: &Self) -> Self {
+        ScalarVector2(core::array::from_fn(|i| self.0[i].atan2(other.0[i])))
     }
 }
 

@@ -162,6 +162,9 @@ impl VectorTranscendental<f32, 4> for F32x4 {
     fn tan(&self) -> Self {
         F32x4(self.0.tan())
     }
+    fn atan2(&self, other: &Self) -> Self {
+        F32x4(self.0.atan2(other.0))
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -260,6 +263,9 @@ impl VectorTranscendental<f32, 8> for F32x8 {
     }
     fn tan(&self) -> Self {
         F32x8(self.0.tan())
+    }
+    fn atan2(&self, other: &Self) -> Self {
+        F32x8(self.0.atan2(other.0))
     }
 }
 
@@ -360,6 +366,9 @@ impl VectorTranscendental<f64, 2> for F64x2 {
     fn tan(&self) -> Self {
         F64x2(self.0.tan())
     }
+    fn atan2(&self, other: &Self) -> Self {
+        F64x2(self.0.atan2(other.0))
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -458,6 +467,9 @@ impl VectorTranscendental<f64, 4> for F64x4 {
     }
     fn tan(&self) -> Self {
         F64x4(self.0.tan())
+    }
+    fn atan2(&self, other: &Self) -> Self {
+        F64x4(self.0.atan2(other.0))
     }
 }
 

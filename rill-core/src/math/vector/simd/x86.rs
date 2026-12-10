@@ -132,6 +132,9 @@ impl VectorTranscendental<f32, 4> for F32x4 {
     fn tan(&self) -> Self {
         F32x4(core::array::from_fn(|i| self.0[i].tan()))
     }
+    fn atan2(&self, other: &Self) -> Self {
+        F32x4(core::array::from_fn(|i| self.0[i].atan2(other.0[i])))
+    }
 }
 
 // For now, implement remaining types as stubs (scalar versions)

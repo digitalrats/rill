@@ -12350,15 +12350,27 @@ fn infer_apply_impl_scoped(
     // `atan2` stays: it is NOT an `Ord` member (GHC: `atan2 :: RealFloat a =>
     // a -> a -> a`) and this language has no `RealFloat` class yet, so its
     // buffer-only spelling is the one path it has.
+    // `atan2` — a buffer algebra operation, typed as its DECLARED arrow.
+    //
+    // It used to be intercepted here as an n-ary check (`if args.len() != 2`),
+    // which contradicts application being unary: `atan2 a b` is
+    // `Apply(Apply(Ref atan2, a), b)`, so the first node supplies ONE argument
+    // and must receive the remaining arrow, exactly as `min`/`max` do now that
+    // they resolve through `Ord`.
+    //
+    // MEASURED before this: `atan2 (square …) (square …)` failed with
+    // "`atan2` expects 2 arguments, got 1" — the arity check saw the first
+    // node. `Ty::uniform(2, 1, s)` did not help either: it DISCARDS its arity
+    // arguments and returns the bare `s`, so the call typed as a plain variable
+    // with no arrow to apply.
+    //
+    // The buffer-only spelling stays (no `RealFloat` class exists yet), so the
+    // arrow names `FixedBuffer Double` directly; the element-wise body is the
+    // runtime's `ValueBufferBin`, which now goes through `rill-core`'s vector
+    // layer like every other buffer arithmetic.
     if name == "atan2" {
-        if args.len() != 2 {
-            return Err(CompileError::Type {
-                msg: format!("`{name}` expects 2 arguments, got {}", args.len()),
-                span,
-            });
-        }
-        let s = ctx.fresh_vty();
-        return Ok(ArrowTy::uniform(2, 1, s));
+        let buf = ValueTy::buffer_ty(&ctx.env, ValueTy::double_ty(&ctx.env));
+        return Ok(ArrowTy::value(nest_thunk(&[buf.clone(), buf.clone()], buf)));
     }
     if name == "param" {
         return infer_param(&ctx.env, args, span);

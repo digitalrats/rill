@@ -271,6 +271,37 @@ pub fn clamp_slice<T: Transcendental, const N: usize, V>(
     }
 }
 
+/// Element-wise `atan2(y, x)` of two slices.
+///
+/// `a` is the Y operand and `b` the X operand, in the order every language
+/// spells `atan2(y, x)`. The vector layer now carries the lane-wise operation
+/// ([`VectorTranscendental::atan2`]), so this is the same shape as `min_slice`:
+/// whole vectors in, whole vectors out.
+pub fn atan2_slice<T: Transcendental, const N: usize, V>(a: &[T], b: &[T], output: &mut [T])
+where
+    V: VectorTranscendental<T, N>,
+{
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), output.len());
+
+    let chunks = a.len() / N;
+    let remainder = a.len() % N;
+
+    for i in 0..chunks {
+        let start = i * N;
+        let y_vec = V::load(&a[start..start + N]);
+        let x_vec = V::load(&b[start..start + N]);
+        y_vec.atan2(&x_vec).store(&mut output[start..start + N]);
+    }
+
+    if remainder > 0 {
+        let start = chunks * N;
+        for i in 0..remainder {
+            output[start + i] = a[start + i].atan2(b[start + i]);
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
