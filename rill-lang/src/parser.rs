@@ -625,6 +625,33 @@ impl<'a> Parser<'a> {
                     self.bump();
                     return Ok(Pattern::Ctor("()".to_string(), 0, Vec::new()));
                 }
+                // `(,) a b`, `(,,) a b c` — a TUPLE CONSTRUCTOR in PREFIX
+                // position (Haskell 2010 §3.8: "Thus `(a,b,c)` and `(,,) a b c`
+                // denote the same value"). The same spelling is accepted in
+                // EXPRESSIONS already; a pattern needs it too, because a
+                // generated `deriving` body matches the components
+                // (`((,) a b, (,) qa qb)` is one way to write it).
+                //
+                // MEASURED before this arm: `case (1,2) of { (,) a b -> a }`
+                // reported `expected RParen, found Identifier`, because the
+                // parenthesised commas were read as a GROUPING and the
+                // component names then had nowhere to go. The silent cost was
+                // higher: `deriving (Eq)` for a tuple produced an instance with
+                // NO methods, since its generated body did not parse.
+                if self.peek().tok == Tok::Comma {
+                    let mut commas = 0usize;
+                    while self.peek().tok == Tok::Comma {
+                        self.bump();
+                        commas += 1;
+                    }
+                    self.eat(&Tok::RParen)?;
+                    let ctor = crate::types::ty::tuple_ctor_name(commas + 1);
+                    let mut args = Vec::new();
+                    while is_pattern_start(&self.peek().tok) {
+                        args.push(self.parse_pattern()?);
+                    }
+                    return Ok(Pattern::Ctor(ctor, 0, args));
+                }
                 // `((:) x xs)` — an OPERATOR used in PREFIX position as a
                 // CONSTRUCTOR. Haskell 2010 §4.4.1 lets any operator stand in
                 // prefix position when parenthesised, but in a PATTERN only a

@@ -5374,6 +5374,11 @@ fn infer_module_in(
         .map(|(id, _)| *id)
         .expect("the prelude is a compiled module");
     let mut prelude_out: Option<crate::types::tcx::ModuleOut> = None;
+    // A DECLARED TYPE'S INSTANCES COME FROM ITS `deriving` CLAUSE (§4.3.3),
+    // and that clause is a fact about the DECLARATION — so it is registered
+    // before any module's bodies are typed. The order is not observable in the
+    // language; typing a body against an instance that exists is.
+    env.derive_eq_ord();
     for module_id in env.compiler_module_order() {
         let bodies: Vec<Decl> = env
             .modules

@@ -403,6 +403,47 @@ fn lazy_call_arg_slots(f: &crate::ir::FragmentIr) -> usize {
         .count()
 }
 
+/// Resolve a builtin sum's PAYLOAD shape against the scrutinee's type
+/// arguments, structurally.
+///
+/// The shape a declaration carries is written in placeholders: `data List a =
+/// [] | a : [a]` spells `a` as `Var(1)`, and the tail as
+/// `Con(List, [Var(1)])`. The `k`-th position means "the scrutinee's k-th type
+/// argument", so a pattern matched at `[Tuple2 Integer Double]` must see
+/// `(Tuple2 Integer Double)` for the head and `[Tuple2 Integer Double]` for the
+/// tail.
+///
+/// The substitution is applied through EVERY constructor argument, not only at
+/// the top. A top-level-only rule resolved the head (`Var(1)`) and left the tail
+/// (`Con(List, [Var(1)])`) as `[Var(1)]`. Measured on the derived `Eq []`/`Ord
+/// []` body: `x : xs` at `[Tuple2 Integer Double]` bound `xs` to `[Var(1)]`, and
+/// comparing the tail reported "cannot resolve method `compare` of `Ord`: the
+/// argument type is not concrete" — the same PLACEHOLDER leaking out of a
+/// binding, twelve array tests failing through it.
+///
+/// A placeholder with no matching argument stays a variable. It is not an
+/// error: a scrutinee may legitimately be under-instantiated, and inventing a
+/// type for it (the old `Double`) states something the pattern never had.
+fn placeholders_resolved(shape: ValueTy, scrutinee_args: &[ValueTy]) -> ValueTy {
+    match shape {
+        ValueTy::Var(k) => scrutinee_args
+            .get(k.saturating_sub(1) as usize)
+            .cloned()
+            .unwrap_or(ValueTy::Var(k)),
+        ValueTy::Con(n, args) => ValueTy::Con(
+            n,
+            args.into_iter()
+                .map(|a| placeholders_resolved(a, scrutinee_args))
+                .collect(),
+        ),
+        ValueTy::Thunk(a, r) => ValueTy::Thunk(
+            Box::new(placeholders_resolved(*a, scrutinee_args)),
+            Box::new(placeholders_resolved(*r, scrutinee_args)),
+        ),
+        other => other,
+    }
+}
+
 fn bind_pattern_vars(
     pat: &ValueTy,
     actual: &ValueTy,
@@ -2912,30 +2953,73 @@ impl<'a> Lowerer<'a> {
                     // constructor belongs to the declaration of its type, so
                     // asking `type_owner_of_ctor` in each arm's OWN scope
                     // recovers the owner without inventing one.
+                    //
+                    // A CONSTRUCTOR DECLARES ITS TYPE, so the arms decide which
+                    // declaration this match is about; the scrutinee's type only
+                    // CONFIRMS it. A `Con` name is not automatically a sum name:
+                    // `Array` and `FixedBuffer` are CONTAINERS, declared with no
+                    // constructors at all, and a name that declares nothing is a
+                    // wrong answer that shows up as "`Array` is not a sum type"
+                    // from a match whose arms never mention `Array`.
+                    //
+                    // MEASURED: an inlined `ixmap` body binder matched
+                    // `Array (Tuple2 Integer Integer) Double` against the arm set
+                    // `[(,)]`, and naming the sum `Array` made the shape walk
+                    // report `` `Array` is not a sum type ``. The constructor
+                    // `(,)` declares `Tuple2`, and that is the shape the arm
+                    // needs.
                     ValueTy::Con(n, _) => {
                         let name = n.as_str(&self.env);
-                        let owner = arms
+                        let has_ctor_arms = arms
                             .iter()
-                            .find_map(|a| match a.pattern.strip_bang() {
-                                Pattern::Ctor(c, o, _) => {
-                                    let scope = if *o == crate::types::ty::ModuleId::default() {
-                                        self.module
+                            .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)));
+                        // An IRREFUTABLE match (no constructor arm) tests no
+                        // constructor, so it needs no shape whatever the
+                        // scrutinee's type says.
+                        if !has_ctor_arms {
+                            None
+                        } else {
+                            let owner = arms
+                                .iter()
+                                .find_map(|a| match a.pattern.strip_bang() {
+                                    Pattern::Ctor(c, o, _) => {
+                                        let scope = if *o == crate::types::ty::ModuleId::default() {
+                                            self.module
+                                        } else {
+                                            *o
+                                        };
+                                        self.env
+                                            .type_owner_of_ctor(c, scope)
+                                            .filter(|(of, _)| of.as_str() == name)
+                                            .map(|(_, m)| m)
+                                    }
+                                    _ => None,
+                                });
+                            match owner {
+                                // The arms name THIS type — the scrutinee's type
+                                // is confirmed, and its owner is the arm's.
+                                Some(m) => Some((name, m)),
+                                // The arms name a DIFFERENT type (or the name
+                                // declares no constructors at all): the
+                                // constructors decide, exactly as they do when
+                                // the scrutinee's type is not a `Con`.
+                                None => {
+                                    let newtype_arm = arms.iter().any(|a| {
+                                        matches!(a.pattern.strip_bang(),
+                                             Pattern::Ctor(c, _, _)
+                                                 if self.env.newtype_of_ctor(c).is_some())
+                                    });
+                                    if newtype_arm {
+                                        None
                                     } else {
-                                        *o
-                                    };
-                                    self.env
-                                        .type_owner_of_ctor(c, scope)
-                                        .filter(|(of, _)| of.as_str() == name)
-                                        .map(|(_, m)| m)
+                                        Some(self.resolve_match_sum(arms, *span)?)
+                                    }
                                 }
-                                _ => None,
-                            })
-                            .unwrap_or(self.module);
-                        Some((name, owner))
+                            }
+                        }
                     }
                     // A NEWTYPE scrutinee has no sum name; the `Newtype` arm of
                     // `lower_pattern_test` handles every arm as an unwrap.
-                    ValueTy::Con(..) => None,
                     _ if arms
                         .iter()
                         .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)))
@@ -5276,6 +5360,12 @@ impl<'a> Lowerer<'a> {
                             // A slot is exactly the case where the dictionary
                             // path applies, so it is decided FIRST and by a pure
                             // query — the arguments are lowered once, below.
+                            // A SPECIALIZED site may need a dictionary the
+                            // pre-computed plan could not know about: an
+                            // instance body's nested requirement exists only at
+                            // THIS call's concrete type. Building it here is
+                            // the one place that type is known (`ensure_dict`).
+                            self.ensure_dict(&class_name, ty_name.as_str(), &cv_subst);
                             let zz_avail = self.dict_slot_available(
                                 &class_name,
                                 name,
@@ -9613,10 +9703,6 @@ impl<'a> Lowerer<'a> {
         );
         self.current_slot = saved_slot;
         let (body_ty, record, selections) = r.ok()?;
-        // KEEP THE RECORD for the rest of this lowering pass: the body has been
-        // spliced in, so its subexpressions will be asked for a type — and for
-        // the INSTANCE their calls mean. The selections come first in that
-        // question, exactly as they do for the program's own.
         for (span, ty) in record {
             self.body_value_tys.insert(span, ty);
         }
@@ -9989,6 +10075,48 @@ impl<'a> Lowerer<'a> {
         self.dict_index
             .get(&(class_name.to_string(), ty_name.to_string()))
             .copied()
+    }
+
+    /// Make sure the dictionary a SPECIALIZED call site needs exists, building
+    /// it if the pre-computed plan could not know about it.
+    ///
+    /// The plan is built from the checker's top-level selections, and it is
+    /// built BEFORE any body is lowered. That is the right input for the call
+    /// sites the checker saw — but an INSTANCE BODY is specialized per call
+    /// site, and its nested requirements only exist once the head arguments are
+    /// concrete. `Ord [a]`'s body compares the tails at `[e]`, so the pair
+    /// `Ord [Tuple2 Integer Double]` is discovered while LOWERING the caller,
+    /// long after the plan was frozen.
+    ///
+    /// No earlier stage can answer it instead: the same body would have to be
+    /// typed once at the abstract `a`, and a plan over that names no instance
+    /// (there is none for `[a]` at the variable). Specialization is the only
+    /// place the type exists, so the table must grow here.
+    ///
+    /// This is not a second selection rule: `crate::dicts::plan` decides which
+    /// instance and which dependencies, exactly as it does for the seed set.
+    /// The table is APPEND-ONLY, so every index handed out earlier stays valid.
+    fn ensure_dict(
+        &mut self,
+        class_name: &str,
+        ty_name: &str,
+        cv_subst: &crate::types::infer::ClassVarSubst,
+    ) -> Option<usize> {
+        if let Some(found) = self.dict_for(class_name, ty_name, cv_subst) {
+            return Some(found);
+        }
+        // Only a CONCRETE type names an instance. A variable here says nothing,
+        // and inventing a dictionary for it would fix a guess into the table.
+        let ty = match cv_subst {
+            crate::types::infer::ClassVarSubst::Ty(t) if is_concrete_ty(t) => t.clone(),
+            _ => return None,
+        };
+        let plan =
+            crate::dicts::plan(self.env, self.module, &[(class_name.to_string(), ty)]).ok()?;
+        // The plan may still describe nothing (a gap for this pair); building it
+        // is then a no-op and the caller reports its own refusal.
+        let _ = self.build_dict_descriptors(&plan);
+        self.dict_for(class_name, ty_name, cv_subst)
     }
 
     /// Whether this method of this instance has a compiled dictionary SLOT.
@@ -10575,14 +10703,8 @@ impl<'a> Lowerer<'a> {
     /// compiled, or any superclass dictionary is missing, the pair becomes a
     /// [`DictGap`](crate::ir::DictGap) instead. A half-filled vtable would be a
     /// silent hole, which is exactly what this stage exists to prevent.
-    fn build_dict_descriptors(
-        &mut self,
-        plan: &crate::dicts::Plan,
-    ) -> (Vec<crate::ir::DictDesc>, Vec<crate::ir::DictGap>) {
+    fn build_dict_descriptors(&mut self, plan: &crate::dicts::Plan) -> Vec<crate::ir::DictGap> {
         let mut gaps = plan.gaps.clone();
-        let mut dicts: Vec<crate::ir::DictDesc> = Vec::new();
-        // Plan index → descriptor index, for resolving `supers`.
-        let mut desc_index: HashMap<usize, usize> = HashMap::new();
         for (plan_idx, entry) in plan.dicts.iter().enumerate() {
             // The entry's OWN row exists BEFORE its slots compile, so a body may
             // dispatch through the dictionary being built — the recursive shape
@@ -10598,8 +10720,8 @@ impl<'a> Lowerer<'a> {
             // The row is pushed here with EMPTY methods and filled in place
             // below; a slot that fails withdraws the row, so a half-built
             // dictionary never survives into `Ir::dicts`.
-            let own_row = dicts.len();
-            dicts.push(crate::ir::DictDesc {
+            let own_row = self.pending_dicts.len();
+            self.pending_dicts.push(crate::ir::DictDesc {
                 class: entry.class.clone(),
                 ty_key: entry.ty_key.clone(),
                 id: entry.id.clone(),
@@ -10630,7 +10752,6 @@ impl<'a> Lowerer<'a> {
                     .entry((entry.class.clone(), head))
                     .or_insert(own_row);
             }
-            self.pending_dicts = dicts.clone();
             // A dictionary is emitted whole or not at all. Code fragments
             // compiled for a descriptor that is then dropped are unreachable
             // (only its own slots could name them), so the fragment table is
@@ -10644,14 +10765,17 @@ impl<'a> Lowerer<'a> {
             // head name, and two instantiations of one would collide. The plan
             // orders dependencies first, so a missing one means that pair was
             // dropped as a gap.
+            // A superclass is resolved through the SAME index `dict_for` reads,
+            // so the arrow points at the row the dictionary actually occupies.
+            // The plan is a dependency-first order, so every superclass was
+            // registered before this entry is reached.
             let super_indexes: Vec<usize> = entry
                 .supers
                 .iter()
                 .filter_map(|sup| {
-                    plan.dicts
-                        .iter()
-                        .position(|p| (&p.class, &p.id) == (&sup.0, &sup.1))
-                        .and_then(|i| desc_index.get(&i).copied())
+                    self.dict_index
+                        .get(&(sup.0.clone(), sup.1.clone()))
+                        .copied()
                 })
                 .collect();
             if super_indexes.len() != entry.supers.len() {
@@ -10661,11 +10785,9 @@ impl<'a> Lowerer<'a> {
                     .supers
                     .iter()
                     .find(|(sup_class, sup_key)| {
-                        plan.dicts
-                            .iter()
-                            .position(|p| (&p.class, &p.id) == (sup_class, sup_key))
-                            .and_then(|i| desc_index.get(&i))
-                            .is_none()
+                        !self
+                            .dict_index
+                            .contains_key(&(sup_class.clone(), sup_key.clone()))
                     })
                     .map(|(sup_class, sup_key)| format!("`{sup_class} {sup_key}`"))
                     .unwrap_or_else(|| "a superclass".to_string());
@@ -10827,8 +10949,12 @@ impl<'a> Lowerer<'a> {
                 // by the next descriptor, so an index left pointing here would
                 // name the wrong dictionary. The fragments the row compiled stay
                 // (see above); only the descriptor goes.
-                debug_assert_eq!(dicts.len(), own_row + 1, "the withdrawn row is the last");
-                dicts.pop();
+                debug_assert_eq!(
+                    self.pending_dicts.len(),
+                    own_row + 1,
+                    "the withdrawn row is the last"
+                );
+                self.pending_dicts.pop();
                 let keys: Vec<(String, String)> = self
                     .dict_index
                     .iter()
@@ -10838,7 +10964,6 @@ impl<'a> Lowerer<'a> {
                 for k in keys {
                     self.dict_index.remove(&k);
                 }
-                self.pending_dicts = dicts.clone();
                 gaps.push(crate::ir::DictGap {
                     class: entry.class.clone(),
                     ty_key: Some(entry.ty_key.clone()),
@@ -10853,11 +10978,11 @@ impl<'a> Lowerer<'a> {
             // one — measured as `dictionary 1 (Applicative IO) references
             // superclass 1, which is not built yet`, i.e. the arrow pointed at
             // the dictionary itself.
-            desc_index.insert(plan_idx, own_row);
+            let _ = plan_idx;
             // Fill the row in place: `dicts` is the ONE table, and the row was
             // pushed before its own slots compiled so a body could name it. The
             // copy in `pending_dicts` is the visible snapshot, refreshed below.
-            dicts[own_row] = crate::ir::DictDesc {
+            self.pending_dicts[own_row] = crate::ir::DictDesc {
                 class: entry.class.clone(),
                 ty_key: entry.ty_key.clone(),
                 id: entry.id.clone(),
@@ -10866,9 +10991,8 @@ impl<'a> Lowerer<'a> {
                 methods,
                 method_names: entry.method_names.clone(),
             };
-            self.pending_dicts = dicts.clone();
         }
-        (dicts, gaps)
+        gaps
     }
 
     /// Lower a call to a primitive instance's method by emitting the
@@ -14417,19 +14541,28 @@ impl<'a> Lowerer<'a> {
                         )
                     });
                     let pty = if is_builtin {
-                        match raw {
-                            // `Var(k)` is the declaration's k-th type
-                            // parameter, so the scrutinee MUST carry it: the
-                            // instance was selected at a concrete type. Keeping
-                            // `Var(k)` here (rather than `Double` or a fresh
-                            // variable) is the least-invented answer — and it is
-                            // the placeholder the caller can still resolve.
-                            ValueTy::Var(k) => scrutinee_args
-                                .get(k.saturating_sub(1) as usize)
-                                .cloned()
-                                .unwrap_or(ValueTy::Var(k)),
-                            t => t,
-                        }
+                        // `Var(k)` is the declaration's k-th type parameter, so
+                        // the scrutinee MUST carry it: the instance was selected
+                        // at a concrete type. Keeping `Var(k)` here (rather than
+                        // `Double` or a fresh variable) is the least-invented
+                        // answer — and it is the placeholder the caller can
+                        // still resolve.
+                        //
+                        // The substitution is STRUCTURAL, not top-level. A
+                        // payload field's shape can CONTAIN a parameter rather
+                        // than BE one: `data List a = [] | a : [a]` spells the
+                        // tail `Con(List, [Var(1)])`, so resolving only a bare
+                        // `Var(k)` left the tail's element type a placeholder.
+                        // MEASURED on the derived `Eq []`/`Ord []` body: `x : xs`
+                        // at `[Tuple2 Integer Double]` bound `xs` to
+                        // `[Var(1)]`, and the recursive comparison of the tail
+                        // then reported "cannot resolve method `compare` of
+                        // `Ord`: the argument type is not concrete" — the array
+                        // subset of the suite (12 tests) failed through this one
+                        // binding. `placeholders_resolved` applies the same
+                        // `Var(k) → scrutinee_args[k-1]` rule through every
+                        // constructor argument.
+                        placeholders_resolved(raw, &scrutinee_args)
                     } else {
                         raw
                     };
@@ -16545,8 +16678,9 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         .map(|s| (s.class.clone(), s.evidence.clone()))
         .collect();
     let dict_plan = crate::dicts::plan(&tp.type_env, tp.module, &mentioned)?;
-    let (dicts, dict_gaps) = lw.build_dict_descriptors(&dict_plan);
-    lw.pending_dicts = dicts.clone();
+    // The plan seeds the table; `ensure_dict` appends what specialization finds
+    // later (see its own doc).
+    let dict_gaps = lw.build_dict_descriptors(&dict_plan);
 
     // Emit ONE value track per top-level declaration of `module Main`, so a
     // runner selects what it needs instead of the compiler deciding in advance.
@@ -16935,7 +17069,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         // lifetime (not per tick), so they are charged once here. Their
         // superclass refs are extra owners of already-charged slots, not new
         // ones, and `methods`/`supers` are plain `Vec`s outside the arena.
-        + dicts.len();
+        + lw.pending_dicts.len();
     let slot_capacity = value_capacity * Lowerer::POOL_SAFETY_MULTIPLIER;
     // Payload buffer budget: every live slot may hold one pooled payload
     // buffer (a Record/Sum/List/Set payload). `value_capacity` bounds the
@@ -17086,7 +17220,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
             buffer_budget,
         },
         num_buffers: lw.next_value_reg,
-        dicts,
+        dicts: lw.pending_dicts,
         dict_gaps,
     })
 }
@@ -17118,7 +17252,10 @@ mod tests {
         let mut p = parse(&tokenize(&src).unwrap(), src.as_bytes()).unwrap();
         crate::add_catalog_import(&mut p);
         let tp = infer_module(&p, p.mode).unwrap();
-        lower(&tp).unwrap()
+        match lower(&tp) {
+            Ok(ir) => ir,
+            Err(e) => panic!("lower failed: {e}"),
+        }
     }
 
     /// The value track of the declaration `name`.

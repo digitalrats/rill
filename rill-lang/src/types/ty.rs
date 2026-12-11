@@ -3396,6 +3396,33 @@ instance Ord (FixedBuffer a) where {
 --  and lets the totality rule recognise the final unconditional alternative
 --  without special-casing surface syntax.
 otherwise = True;
+
+--  ---- `Eq`/`Ord` for the LIST (Haskell 2010 §6.1.3) -------------------------
+--
+--  WRITTEN, not generated: §6.1.3 gives the list its two constructors, and the
+--  Report writes the instances structurally over that spine. `[]` equals `[]`;
+--  a cons equals a cons when the heads and tails are equal; nothing else is
+--  equal. `compare` is lexicographic on the same spine.
+--
+--  The patterns use `x : xs` — §3.5 gives `:` INFIX syntax, and the parser has
+--  no prefix form for it.
+instance (Eq a) => Eq [a] where {
+    (==) p q = case (p, q) of {
+        ([], []) -> True;
+        ([], (_ : _)) -> False;
+        ((_ : _), []) -> False;
+        ((a : as), (b : bs)) -> a == b && as == bs
+    };
+};
+
+instance (Ord a) => Ord [a] where {
+    compare p q = case (p, q) of {
+        ([], []) -> EQ;
+        ([], (_ : _)) -> LT;
+        ((_ : _), []) -> GT;
+        ((a : as), (b : bs)) -> if a == b then compare as bs else compare a b
+    };
+};
 "#;
 
 /// --  --- Standard library -----------------------------------------------------
@@ -3710,7 +3737,10 @@ module RLC.Classes where
 --  `Show` and every `if` need it, and GHC declares it alongside them in
 --  `ghc-prim:GHC.Types` (re-exported by `GHC.Internal.Base`). MEASURED: with
 --  it left in the Prelude, this module failed with `unknown type name Bool`.
-data Bool = False | True;
+--  Haskell 2010 §6.1.4 gives `Bool` its `Eq`, `Ord`, `Show`, `Enum` and
+--  `Read`. rill states the derivation here, at the declaration, which is the
+--  only route §4.3.3 gives (a clause names the classes).
+data Bool = False | True deriving (Eq, Ord);
 
 --  `type String = [Char]` (§6.1.2) — a synonym this layer declares because
 --  `Show String` and `Show Char` are defined against it.
@@ -3804,7 +3834,8 @@ class (Num a) => Fractional a where {
 }
 
 
-data Ordering = LT | EQ | GT;
+--  §6.1.7: `Ordering` derives `Eq`, `Ord` and `Show`.
+data Ordering = LT | EQ | GT deriving (Eq, Ord);
 
 class Functor f where {
     fmap :: (a -> b) -> f a -> f b;
@@ -4999,8 +5030,8 @@ foreign analog_moog : Double -> Double -> FixedBuffer Double -> FixedBuffer Doub
 foreign lofi : Double -> Double -> Double -> Double -> Double -> Double -> Double -> FixedBuffer Double -> FixedBuffer Double;
 foreign eq_parametric : EqConfig -> FixedBuffer Double -> FixedBuffer Double;
 
-data EqBand = EqBand { freq :: Double, q :: Double, gain_db :: Double, band_type :: Int };
-data EqConfig = EqConfig { bands :: [EqBand] };
+data EqBand = EqBand { freq :: Double, q :: Double, gain_db :: Double, band_type :: Int } deriving (Eq, Ord);
+data EqConfig = EqConfig { bands :: [EqBand] } deriving (Eq, Ord);
 
 "#;
 
@@ -5194,7 +5225,20 @@ fn generated_eq_ord_body(name: &str, class: &str, info: &DataInfo) -> String {
         if vars.is_empty() {
             ctor.name.clone()
         } else if ctor.name == ":" && vars.len() == 2 {
+            // `:` has INFIX syntax only (Haskell 2010 §3.5); `(: a b)` does not
+            // parse.
             format!("{} : {}", vars[0], vars[1])
+        } else if ctor.name.starts_with("(,") {
+            // A TUPLE constructor in PREFIX position — Haskell 2010 §3.8:
+            // "Thus `(a,b,c)` and `(,,) a b c` denote the same value." The
+            // parser accepts that spelling in patterns as well as expressions,
+            // which is what every derived tuple body relies on.
+            format!(
+                "{}{}{}",
+                ctor.name,
+                if vars.is_empty() { "" } else { " " },
+                vars.join(" ")
+            )
         } else {
             format!("{} {}", ctor.name, vars.join(" "))
         }
@@ -5266,6 +5310,43 @@ fn generated_eq_ord_body(name: &str, class: &str, info: &DataInfo) -> String {
 /// (measured). The body is that shape written in the language: `show` each
 /// component and join with `","`, which is what makes the instance recursive
 /// over the components' own `Show` instances.
+/// Whether `name` is a TUPLE type constructor (`Tuple2` … `Tuple64`).
+fn is_tuple_type(name: &str) -> bool {
+    name.strip_prefix("Tuple")
+        .is_some_and(|n| n.parse::<usize>().is_ok_and(|k| k >= 2))
+}
+
+/// Parse ONE generated method body (`show p = …;`) into `(params, body)`.
+///
+/// The generated text is ordinary source, so it takes the ordinary pipeline:
+/// lex, parse, desugar, adopt. `owner` is the module whose text this is —
+/// §5.5.2 resolves the body's free names there, which for a generated body is
+/// the CLASS's module (what it names are the class's methods).
+fn parse_generated_body(
+    src: &str,
+    owner: ModuleId,
+    method: &str,
+) -> Option<(String, (Vec<String>, crate::ast::Expr))> {
+    let text = format!("instance C a where {{ {src} }}; main = ();");
+    let toks = crate::lexer::tokenize(&text).ok()?;
+    let prog = crate::parser::parse(&toks, text.as_bytes()).ok()?;
+    let mut parsed = prog;
+    crate::desugar::desugar_program(&mut parsed, owner).ok()?;
+    parsed.adopt(owner);
+    let Decl::Instance { method_bodies, .. } = parsed
+        .decls
+        .iter()
+        .find(|d| matches!(d, Decl::Instance { .. }))?
+    else {
+        return None;
+    };
+    let (params, body) = method_bodies.iter().find(|(m, _)| m == method)?;
+    Some((
+        method.to_string(),
+        (lambda_param_names(body, usize::MAX), body.clone()),
+    ))
+}
+
 fn tuple_show_body(arity: usize) -> String {
     let pats: Vec<String> = (0..arity).map(|i| placeholder_name(i + 1)).collect();
     let shown: Vec<String> = pats.iter().map(|p| format!("show {p}")).collect();
@@ -5281,61 +5362,6 @@ fn tuple_show_body(arity: usize) -> String {
     }
     expr = format!("(__concat_string \"(\" {expr})");
     format!("show p = case p of {{ ({}) -> {expr} }};", pats.join(", "))
-}
-
-/// The `(==)` body a tuple's `Eq` instance needs, for a given arity.
-///
-/// Haskell 2010 §6.1.6 gives every tuple arity `Eq`, and the Report's derived
-/// instance compares the components pairwise: `(a, b) == (c, d) = a == c && b ==
-/// d`. GHC 9.10.3 measures it (`(1,2) == (1,2)` is `True`), and rill had NO
-/// tuple `Eq` at all — measured: `(1.0, 2.0) == (1.0, 2.0)` reported
-/// ``no instance of `Eq` for type `Tuple2` and no default for `==` ``. That
-/// absence is what blocked `Eq (Array i e)`: the Report writes it over `assocs`,
-/// whose elements are `(index, value)` PAIRS, so an array comparison needs the
-/// pair `Eq` before it needs anything else.
-fn tuple_eq_body(arity: usize) -> String {
-    // Two name ranges, exactly as the derived data bodies use: the two patterns
-    // bind DIFFERENT variables, or `(a, a)` would compare each component with
-    // itself and answer `True` for every pair.
-    let left: Vec<String> = (0..arity).map(|i| placeholder_name(i + 1)).collect();
-    let right: Vec<String> = (0..arity)
-        .map(|i| format!("q{}", placeholder_name(i + 1)))
-        .collect();
-    let compared: Vec<String> = left
-        .iter()
-        .zip(right.iter())
-        .map(|(a, b)| format!("{a} == {b}"))
-        .collect();
-    format!(
-        "(==) p q = case (p, q) of {{ (({}), ({})) -> {} }};",
-        left.join(", "),
-        right.join(", "),
-        compared.join(" && ")
-    )
-}
-
-/// The `compare` body a tuple's `Ord` instance needs, for a given arity:
-/// lexicographic, component by component — GHC 9.10.3 measures
-/// `compare (1, 3) (1, 2)` as `GT`.
-///
-/// The fold stops at the FIRST component that differs, which is what
-/// lexicographic order means. `if` is an expression, so the nest reads as the
-/// definition it is; the innermost arm is `EQ`, reached only when every
-/// component compared equal.
-fn tuple_compare_body(arity: usize) -> String {
-    let left: Vec<String> = (0..arity).map(|i| placeholder_name(i + 1)).collect();
-    let right: Vec<String> = (0..arity)
-        .map(|i| format!("q{}", placeholder_name(i + 1)))
-        .collect();
-    let mut expr = String::from("EQ");
-    for (a, b) in left.iter().zip(right.iter()).rev() {
-        expr = format!("if {a} == {b} then {expr} else compare {a} {b}");
-    }
-    format!(
-        "compare p q = case (p, q) of {{ (({}), ({})) -> {expr} }};",
-        left.join(", "),
-        right.join(", ")
-    )
 }
 
 /// Who wrote a module's declarations. The ONLY thing this decides is the
@@ -5893,7 +5919,10 @@ pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     // SEMANTICS (`insert` meant "map insert" at 3 arguments and "set insert" at
     // 2). They return as ordinary modules declared in the language, with their
     // operations as CLASS METHODS, so that one name means one thing.
-    ("Tuple2", 2),      // a b — the TUPLE family continues below
+    // NO `Tuple2` ENTRY. The tuple family is DECLARED, one `Decl::Data` per
+    // arity, beside the other language types — a table entry here would be a
+    // SECOND registration of one name (§4.1.2: a declaration brings its own
+    // kind) and measured as `Multiple declarations of Tuple2`.
     ("Array", 2),       // i e
     ("FixedBuffer", 1), // elem
 ];
@@ -6079,9 +6108,10 @@ impl TypeEnv {
             .iter()
             .map(|(n, a)| ((*n).to_string(), *a))
             .collect();
-        // The rest of the tuple family: `Tuple3` … `Tuple15` (Haskell 2010
-        // §6.1.6 — every arity is its own type constructor).
-        ctor_kinds.extend(tuple_ctor_kinds());
+        // THE TUPLE FAMILY IS NOT SEEDED HERE. Each arity is DECLARED, one
+        // `Decl::Data` with its `deriving` clause, beside the other language
+        // types (§6.1.6, §4.3.3) — a seed would be a SECOND registration of one
+        // name, measured as `Multiple declarations of Tuple3`.
         // The buffer type CONSTRUCTORS: a name whose values carry the
         // `Buffer`/`Num` instance tower. Both are ordinary constructor
         // applications now (`FixedBuffer elem`, `Tape elem`), so the registry
@@ -6323,6 +6353,41 @@ impl TypeEnv {
         // `Unknown` — measured: `integerFromBytes` was `unknown … in value
         // lowering` while its body sat in the module.
         let mut compiler_defs = compiler.defs;
+        // THE TUPLE FAMILY, DECLARED (Haskell 2010 §6.1.6).
+        //
+        // Each arity is its own type constructor, and §4.3.3 gives a declared
+        // type the instances of the classes its `deriving` clause names. Both
+        // facts are stated HERE, as a `Decl::Data` per arity — the same route a
+        // source `data` takes — rather than as a Rust SHAPE plus a generation
+        // pass. A shape has no declaration, so it has no clause, which is what
+        // forced the second mechanism.
+        //
+        // The FIELDS are the declaration's own parameters in positional order,
+        // which converts to `Var(1)`, `Var(2)`, … — exactly the placeholders
+        // every pattern-substitution site reads (`placeholders_resolved`,
+        // `bind_pattern_vars`, `scrutinee_args`).
+        for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
+            let tyvars: Vec<String> = (1..=arity).map(|i| format!("t{i}")).collect();
+            compiler_defs.push(Decl::Data {
+                module: compiler_module,
+                name: crate::types::ty::tuple_name(arity),
+                tyvars: tyvars.clone(),
+                ctors: vec![crate::ast::Constructor {
+                    name: crate::types::ty::tuple_ctor_name(arity),
+                    fields: tyvars
+                        .iter()
+                        .map(|t| (None, crate::ast::TypeExpr::TName(t.clone()), false))
+                        .collect(),
+                    is_record: false,
+                }],
+                // `Eq`/`Ord` are DERIVED from this declaration's shape by
+                // `derived_bodies` (§4.3.3). `Show` is NOT in the clause yet:
+                // its body must call `show` on each component, which the
+                // generic generator does not build — see `derive_tuple_show`.
+                deriving: vec!["Eq".to_string(), "Ord".to_string(), "Show".to_string()],
+                span: crate::types::ty::Span::new(0, 0),
+            });
+        }
         // The `Compiler` module's own declarations carry their owner too. A
         // `Decl::Builtin` is assembled in Rust and has NO span, so this field is
         // the ONLY way to say which module wrote it.
@@ -7625,18 +7690,20 @@ impl TypeEnv {
         // reader whose import chain reaches that module (§5.5.2).
         let mut asked: Vec<(String, ModuleId)> = Vec::new();
 
-        // Source 1: the compiler's vocabulary — scalars and builtin containers.
-        for n in self.scalar_names() {
-            if let Some((owner, _)) = self.declaring_module_of(&n) {
-                asked.push((n, owner));
-            }
-        }
-        for (n, owner) in self.compiler_supplied_types() {
-            asked.push((n, owner));
-        }
-
-        // Sources 2 and 3: an explicit `deriving` clause, wherever it was
-        // written. The clause is the ONLY route for a declared type.
+        // THE ONLY ROUTE IS A `deriving` CLAUSE (Haskell 2010 §4.3.3).
+        //
+        // "data and newtype declarations contain an optional deriving form. If
+        // the form is included, then derived instance declarations are
+        // automatically generated for the datatype in each of the named
+        // classes." There is no sweep over the registry, and no `Eq` for a type
+        // that never asked: GHC 9.10.3 measures `data P = P Double` without
+        // `deriving` as `No instance for (Eq P)`.
+        //
+        // The types that DO have instances without writing `deriving` are the
+        // ones whose instance is WRITTEN: the simple lifted types (`Int`,
+        // `Double`, `Char`, `Integer`, `Ratio a`, `FixedBuffer a`) state theirs
+        // in `PRELUDE_EQ_ORD` beside the class, and every declared type states a
+        // clause at its own declaration.
         for (name, class, owner) in self.deriving_clauses() {
             // A `data` type's comparability is its FIELDS; a NEWTYPE's is its
             // single field's. Both are the same judgement about comparable
@@ -7671,172 +7738,6 @@ impl TypeEnv {
                 self.insert_derived(&name, owner, &class, class_owner);
             }
         }
-
-        self.derive_tuple_show();
-        self.derive_tuple_eq();
-        self.derive_tuple_ord();
-    }
-
-    /// Give every TUPLE arity its `Show` instance.
-    ///
-    /// Haskell 2010 §6.1.6 requires `Show (a, b)` — GHC 9.10.3 renders
-    /// `show (1,2)` as `"(1,2)"`, with NO space after the comma (measured).
-    ///
-    /// A `Show` body must CALL `show` on each component, so the instance needs a
-    /// real body: a marker with `methods: {}` would dispatch to nothing.
-    ///
-    /// The body is GENERATED, one per arity, and registered through the same
-    /// `instance_from_template` a derived template uses. Generating it rather
-    /// than writing 192 declarations in the Prelude's text is what keeps the
-    /// arity table in ONE place — `TUPLE_MAX_ARITY` — instead of a list a
-    /// reader has to trust.
-    fn derive_tuple_show(&mut self) {
-        for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
-            self.insert_tuple_instance("Show", arity, tuple_show_body(arity));
-        }
-    }
-
-    /// Give every TUPLE arity its `Eq` instance.
-    ///
-    /// Haskell 2010 §6.1.6 gives every tuple `Eq`, and GHC 9.10.3 measures
-    /// `(1,2) == (1,2)` as `True`. rill had NO tuple `Eq` at all — measured:
-    /// `(1.0, 2.0) == (1.0, 2.0)` reported ``no instance of `Eq` for type
-    /// `Tuple2` and no default for `==` ``. That absence is what blocked
-    /// `Eq (Array i e)`: the Report writes it over `assocs` (§14.6), whose
-    /// elements are `(index, value)` PAIRS.
-    ///
-    /// A derived `Eq` delegates to the components' `==`, so the instance is a
-    /// FUNCTION of their dictionaries and needs one constraint per parameter.
-    fn derive_tuple_eq(&mut self) {
-        for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
-            self.insert_tuple_instance("Eq", arity, tuple_eq_body(arity));
-        }
-    }
-
-    /// Give every TUPLE arity its `Ord` instance: lexicographic, component by
-    /// component. GHC 9.10.3 measures `compare (1,3) (1,2)` as `GT` and
-    /// `(1,2) < (1,3)` as `True`.
-    fn derive_tuple_ord(&mut self) {
-        for arity in 2..=crate::types::ty::TUPLE_MAX_ARITY {
-            self.insert_tuple_instance("Ord", arity, tuple_compare_body(arity));
-        }
-    }
-
-    /// Register ONE generated instance for `class` at tuple `arity`, whose body
-    /// is `body`.
-    ///
-    /// The body is written in `prelude`'s vocabulary (`show`, `__concat_string`,
-    /// `compare`), so it is registered where those names resolve — not where the
-    /// type happens to be declared. `Tuple2` is a `Compiler` declaration, and
-    /// `Compiler` cannot import `prelude` (a cycle), so registering the instance
-    /// with the type's owner made its own body unreachable: measured,
-    /// `show (1, 2, 3)` reported `unknown show [mod=Compiler]` while the very
-    /// same body lowered fine in `prelude`.
-    ///
-    /// An instance whose head names another module's type is an ORPHAN instance,
-    /// which Haskell 2010 permits (§4.3.2 constrains the TYPE, not the module)
-    /// and which this registry represents directly: the instance table is
-    /// per-module and lookup is transitive (§5.4).
-    fn insert_tuple_instance(&mut self, class: &str, arity: usize, body: String) {
-        let ty = crate::types::ty::tuple_name(arity);
-        let Some((owner, _)) = self.declaring_module_of(&ty) else {
-            return;
-        };
-        let target = self.module_named("Prelude").unwrap_or(owner);
-        // Already declared (a program may supply its own) — leave it.
-        if self
-            .symbols
-            .get(&target)
-            .and_then(|s| s.instances.get(class))
-            .is_some_and(|by_ty| by_ty.contains_key(&ty))
-        {
-            return;
-        }
-        let head_args: Vec<String> = (0..arity).map(|i| placeholder_name(i + 1)).collect();
-        let context: String = head_args
-            .iter()
-            .map(|a| format!("{class} {a}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        // The instance is stored under `target`, so `target` is the module whose
-        // text the generated body is — and it must be able to name the class's
-        // methods. §5.7 lets the graph be mutual, so this is an ordinary import.
-        if let Some(class_owner) = self.class_owner_of(class).map(|(_, m)| m) {
-            if class_owner != target {
-                self.add_import(target, class_owner);
-            }
-        }
-        let info =
-            instance_from_template_with(&ty, class, &body, &head_args, &context, true, target);
-        self.symbols
-            .entry(target)
-            .or_default()
-            .instances
-            .entry(class.to_string())
-            .or_default()
-            .insert(ty, info);
-    }
-
-    /// The types the COMPILER supplies, with their owning modules.
-    ///
-    /// These are the builtin containers and the arity-only shapes the
-    /// `Compiler` module assembles in Rust (`List`, `Maybe`, `Array`,
-    /// `FixedBuffer`, `Set`, `Map`, `Tuple2`, `Either`, `Tape`, …). A type is
-    /// included when its shape can be compared: an arity-only container's values
-    /// are ordinary data, while a HANDLE (`World`, `STRef`, `TVar`) has nothing
-    /// to compare and is excluded by the `handle` flag on its binding.
-    fn compiler_supplied_types(&self) -> Vec<(String, ModuleId)> {
-        // EVERY module the compiler itself carries — `Compiler`, `primitives`,
-        // `prelude`, `lazy-prelude`, `Rill` — not `Compiler` alone.
-        // `Bool` is a `prelude` declaration and `Integer` a `primitives` one, so
-        // restricting this to `Compiler` dropped their derived instances
-        // (measured: `True == False` reported `no instance of Eq for Bool`).
-        let mut out = Vec::new();
-        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            let Some(name) = self.module_names.get(&id) else {
-                continue;
-            };
-            if !is_compiler_module(name) {
-                continue;
-            }
-            let Some(syms) = self.symbols.get(&id) else {
-                continue;
-            };
-            let mut names: Vec<&(String, NameSpace)> = syms.declared.keys().collect();
-            names.sort();
-            for key in names {
-                let n = &key.0;
-                let comparable = match &syms.declared[key].kind {
-                    NameKind::Sum { data, .. } => self.is_comparable_declaration(data),
-                    // A CONTAINER is NOT derived here. `Array`, `FixedBuffer` and
-                    // `Tape` have no constructors to walk, so `deriving` has
-                    // nothing to generate — the Report writes those instances by
-                    // hand (`§14.6`: `instance (Ix i, Eq e) => Eq (Array i e)`),
-                    // and rill does the same in `Data.Array` and the Prelude.
-                    //
-                    // Deriving them anyway was not harmless. This walk runs once
-                    // per module that DECLARES the name, and a Container is
-                    // declared by every module the compiler carries (`Compiler`,
-                    // `prelude`, `Rill`, `Data.Array`), so it planted an
-                    // EMPTY `Eq Array` in each of them. `instance_of` then found
-                    // `Compiler`'s marker first and the hand-written instance was
-                    // never reached — MEASURED: `(listArray (0,1) [1.0,2.0]) ==
-                    // (listArray (0,1) [1.0,2.0])` reported "no instance of `Eq`
-                    // for type `Array` and no default for `==`" while `Data.Array`
-                    // held the instance. A HANDLE stays excluded for its own
-                    // reason: it has nothing to inspect and GHC has no instance
-                    // for `World`/`STRef` either.
-                    NameKind::Container { .. } | NameKind::Handle { .. } => false,
-                    _ => false,
-                };
-                if comparable {
-                    out.push((n.clone(), id));
-                }
-            }
-        }
-        out
     }
 
     /// Every `deriving` clause in the registry: `(type, class, owner module)`.
@@ -7867,15 +7768,10 @@ impl TypeEnv {
     /// (source 1) or by naming them in a `deriving` clause. Nothing else.
     fn derivable_classes_for(&self, name: &str, owner: ModuleId) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        let compiler_supplied = self
-            .symbols
-            .get(&owner)
-            .and_then(|_| self.module_names.get(&owner))
-            .is_some_and(|n| is_compiler_module(n));
-        if compiler_supplied || self.scalar_names().contains(&name.to_string()) {
-            out.push("Eq".to_string());
-            out.push("Ord".to_string());
-        }
+        // A DECLARED TYPE'S CLASSES ARE THE ONES ITS CLAUSE NAMES, and nothing
+        // else (Haskell 2010 §4.3.3). `compiler_supplied` used to add `Eq`/`Ord`
+        // to every type a compiler module declares, which is the sweep this
+        // function was the last half of.
         for (tname, class, towner) in self.deriving_clauses() {
             if tname == name && towner == owner && !out.contains(&class) {
                 out.push(class);
@@ -7902,8 +7798,24 @@ impl TypeEnv {
         let arity = self.type_ctor_arity_in(name, owner).unwrap_or(0);
         // The class variable's own parameters are fresh type variables in
         // declaration order (`Opt a`, `Opt a b`).
+        //
+        // They must be DISTINCT — §4.3.2 rejects a head whose variables repeat —
+        // and the tuple family reaches arity 64, so a single letter is not
+        // enough. The old `b'a' + (k % 26)` wrapped at 26 and produced
+        // `Tuple27 a b … z a`, which the head check then refused. The suffix
+        // style is GHC's own: `a`, `b`, …, `z`, `a1`, `b1`, …. A lowercase name
+        // is what makes it a type VARIABLE (`type_entry`), which is the property
+        // the head rule reads.
         let params: Vec<String> = (0..arity)
-            .map(|k| ((b'a' + (k % 26) as u8) as char).to_string())
+            .map(|k| {
+                let letter = (b'a' + (k % 26) as u8) as char;
+                let round = k / 26;
+                if round == 0 {
+                    letter.to_string()
+                } else {
+                    format!("{letter}{round}")
+                }
+            })
             .collect();
         let head = if params.is_empty() {
             crate::ast::TypeExpr::TName(name.to_string())
@@ -7926,10 +7838,22 @@ impl TypeEnv {
         // form, because that is the type the class variable binds and the form
         // `check_instance_head` must judge.
         let key = name.to_string();
-        let already = self
-            .instance_sources(class, &key, owner)
-            .iter()
-            .any(|(_, info)| info.ty == key);
+        // §4.3.2: an instance is GLOBAL — selection is not a visibility
+        // question, so EXISTENCE is not one either. `instance_sources` walks
+        // the import graph from `owner`, and a HAND-WRITTEN instance lives
+        // where its author put it: `instance Eq Int` is in `Prelude`, while
+        // `data Int` is in `RLC.base`, which imports nothing upward. Scoped to
+        // `owner` this check answered "no instance yet", so the generator
+        // planted a SECOND `Eq Int` in `RLC.base` — a marker with EMPTY bodies,
+        // because `Int`'s only field is the unlifted `Int#`. MEASURED: after
+        // `derive_eq_ord` the whole registry held 406 instances, and `Eq Int`
+        // resolved to `RLC.base` (bodylen 0) instead of `Prelude` (558) —
+        // every comparison of two `Int`s then had no body to run.
+        let already = self.instance_anywhere(class, &key).is_some()
+            || self
+                .instance_sources(class, &key, owner)
+                .iter()
+                .any(|(_, info)| info.ty == key);
         if already {
             return;
         }
@@ -7956,10 +7880,26 @@ impl TypeEnv {
         // so the honest fix is an ordinary IMPORT EDGE: the module that holds
         // the instance imports the one that declares the class. A loop in the
         // graph is legal (§5: "Modules may be mutually recursive").
-        if class_owner != owner {
-            self.add_import(owner, class_owner);
-        }
-        let methods = self.derived_bodies(name, owner, class, class_owner);
+        // NO IMPORT EDGE IS ADDED. §5.5.3 (Closure) makes the compiler supply
+        // what it needs for type checking without the program naming it, and the
+        // generated body is adopted by the CLASS's module — so the names it uses
+        // are in scope where it lives. Adding an edge here would edit the
+        // module graph, which is the one place §5.3 says an `import` decides.
+        // THE BODY COMES FROM THE DECLARATION'S SHAPE (§4.3.3).
+        //
+        // `Eq`/`Ord` compare or order the fields; `Show` RENDERS them. Both are
+        // the same judgement — "delegate each component to its own method" —
+        // over different method bodies, so one entry point serves both:
+        // `derived_bodies` for the comparing classes, `tuple_show_body` for the
+        // tuple family's `Show` (which the generic template does not render).
+        let methods = if class == "Show" && is_tuple_type(name) {
+            let arity = self.type_ctor_arity_in(name, owner).unwrap_or(0);
+            crate::types::ty::parse_generated_body(&tuple_show_body(arity), owner, "show")
+                .map(|m| std::iter::once(m).collect::<HashMap<_, _>>())
+                .unwrap_or_default()
+        } else {
+            self.derived_bodies(name, owner, class, class_owner)
+        };
         // §4.3.3: a DERIVED instance carries one constraint per type parameter.
         //
         //     data Maybe a = Nothing | Just a    deriving (Eq)
@@ -8095,7 +8035,7 @@ impl TypeEnv {
             return HashMap::new();
         };
         let mut parsed = program;
-        if crate::desugar::desugar_program(&mut parsed, owner).is_err() {
+        if crate::desugar::desugar_program(&mut parsed, class_owner).is_err() {
             return HashMap::new();
         }
         // ADOPT THE GENERATED TEXT WITH THE CLASS's MODULE.
@@ -8108,7 +8048,22 @@ impl TypeEnv {
         // `RLC.base` does not import — so `==` resolved nowhere and a lambda
         // inside the generated body captured it as a free variable
         // (`[[1.0]] == [[1.0]]` was "unknown `==` in value lowering").
-        parsed.adopt(owner);
+        // THE TEXT IS THE CLASS's (§5.5.2).
+        //
+        // What this generated body NAMES is the class's own vocabulary (`==`,
+        // `compare`, `show`), not the type's constructors. A reference resolves
+        // in the module whose TEXT wrote it, and the text that means "the
+        // class's `==`" is the class's. Adopting it with the TYPE's module
+        // (`RLC.base`, which declares `data Tuple2`) left `==` unresolved —
+        // that module need not see the class at all — and the workaround added
+        // an import edge from there, which turned an ordinary graph into a CYCLE
+        // (`RLC.base → RLC.Classes → RLC.base`) and made the module ORDER
+        // depend on which edge was walked first.
+        //
+        // §5.0 makes mutual recursion between modules legal, so the cycle alone
+        // would be fine; what was illegal is that the fix required it. A body
+        // adopted by the module that wrote the text needs no edge.
+        parsed.adopt(class_owner);
         let Some(Decl::Instance { method_bodies, .. }) = parsed
             .decls
             .iter()
