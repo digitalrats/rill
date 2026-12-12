@@ -2173,6 +2173,68 @@ impl<'a> Lowerer<'a> {
     /// is not a name is compiled, which is the point of the single-node merge:
     /// the old code had a whole second arm whose guards drifted from the named
     /// arm's.
+    /// Whether `name` denotes a form whose lowering takes an OPERAND LIST —
+    /// the Rust boundary: a builtin primitive, a `foreign` call, or a
+    /// constructor whose payload is a fixed field list.
+    ///
+    /// Haskell 2010 §4.3.3 makes application curried, so these are the ONLY
+    /// places a list is legitimate: below them the call is not a chain of
+    /// one-argument applications but ONE operation over its operands (a
+    /// builtin's `arity`, a foreign signature's parameters, a constructor's
+    /// fields). A user definition is not one of them — its specialisation
+    /// happens per argument, so the spine must stay unary.
+    fn is_operand_list_head(&self, name: &str) -> bool {
+        match self.lookup(name, self.module) {
+            Some(crate::ast::Decl::Builtin { .. }) | Some(crate::ast::Decl::Foreign { .. }) => true,
+            _ => self.data_of(name).is_some() || self.env.is_constructor(name, self.module),
+        }
+    }
+
+    /// Apply ONE argument to an already-lowered callee value — the second half
+    /// of a unary spine (`f a b` lowers `f a`, then applies `b` here).
+    ///
+    /// A callee whose value type is a one-argument `Thunk` consumes it; a callee
+    /// still typed as a variable takes fresh ones, exactly as the type side
+    /// does in `infer_apply_expr`.
+    fn lower_apply_one_to_value(
+        &mut self,
+        callee_reg: usize,
+        callee_ty: ValueTy,
+        arg: &Expr,
+        expected: Option<&ValueTy>,
+        span: Span,
+    ) -> Result<(usize, ValueTy), CompileError> {
+        let (param_ty, ret_ty) = match callee_ty {
+            ValueTy::Thunk(p, r) => ((*p).clone(), (*r).clone()),
+            ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => {
+                (self.fresh_sig_var(), self.fresh_sig_var())
+            }
+            other => {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "applied expression must be a function value: `{}`",
+                        self.env.type_spelling(&other)
+                    ),
+                    span,
+                })
+            }
+        };
+        // A CONCRETE expectation describes the RESULT of this application; it
+        // never replaces the argument's parameter type.
+        let result_ty = match expected {
+            Some(e) if is_concrete_ty(e) => e.clone(),
+            _ => ret_ty,
+        };
+        let arg_expected = is_concrete_ty(&param_ty).then_some(param_ty);
+        let (arg_reg, _arg_ty) = match &arg_expected {
+            Some(exp) => self.lower_value_expected(arg, Some(exp))?,
+            None => self.lower_value(arg)?,
+        };
+        let dst = self.fresh_value_reg();
+        self.emit_call_one(dst, callee_reg, Some(arg_reg));
+        Ok((dst, result_ty))
+    }
+
     fn lower_apply_value(
         &mut self,
         callee: &Expr,
@@ -3259,6 +3321,64 @@ impl<'a> Lowerer<'a> {
                 // out of another module carries `Some(owner)`, and every
                 // name-dispatched arm below resolves the callee in THAT module's
                 // scope — not the caller's (§5.5.2).
+                //
+                // A USER DEFINITION IS NOT AN OPERAND LIST.
+                //
+                // The flattening above is the RUST-BOUNDARY read: a builtin, a
+                // `foreign` call and a constructor take their operands as ONE
+                // call (`ValueBuiltinOp::arity`, a signature's parameters, a
+                // fixed field list), so those must see the whole spine. A
+                // source-language definition does not: `f a b` is `(f a) b`
+                // (Haskell 2010 §4.3.3), and the SPECIALISATION that makes a
+                // recursive body typeable happens PER ARGUMENT — `apply_decl`
+                // solves one parameter from the argument that fills it.
+                //
+                // MEASURED, and the reason this branch exists: `summ acc xs =
+                // case xs of { [] -> acc; y : ys -> summ (acc + y) ys }` used
+                // at `Double` reached lowering as `summ/2`, matched none of the
+                // one-argument specialisation paths, and its body was compiled
+                // from the RECURSIVE reference — which carries no expectation —
+                // so `Num a` stayed unsolved and `+` became integer arithmetic
+                // ("`Integer` arithmetic needs `Integer` operands") while the
+                // call site was `Double`.
+                //
+                // Reading it unarily puts the OUTER call in front of the body:
+                // `summ 0.0` is lowered with the call's expectation, `[1.0, 2.0]`
+                // is applied to its result, and the body is compiled by - and
+                // only by - that first specialised application.
+                if let Expr::Apply { callee, arg, .. } = e {
+                    if let Some(head) = callee.as_ref().callee_ref_name() {
+                        let head_owner = match callee.as_ref() {
+                            Expr::Ref(_, owner, _) => *owner,
+                            _ => self.module,
+                        };
+                        let is_user_decl = matches!(
+                            self.resolve_head(&Expr::Ref(head.to_string(), head_owner, *span)),
+                            Head::Decl(_)
+                        ) && !self.is_operand_list_head(head);
+                        let shadowed = self.value_locals.iter().any(|s| s.contains_key(head))
+                            || self.fragment_captures.iter().any(|(n, _)| n == head);
+                        // The spine must actually be longer than this node for
+                        // the split to mean anything: a single application is
+                        // already unary and takes the arms below.
+                        let deeper = matches!(callee.as_ref(), Expr::Apply { .. });
+                        if is_user_decl && !shadowed && deeper {
+                            // ONE NODE, ONE APPLICATION (Haskell 2010 §4.3.3):
+                            // `nth [1.0, 2.0] 1.0` is `(nth [1.0, 2.0]) 1.0`, so
+                            // THIS node lowers `nth [1.0, 2.0]` and applies `1.0`.
+                            //
+                            // The inner node is lowered as a VALUE, with no
+                            // expectation invented for it: the argument it still
+                            // lacks is not this node's concern, and inventing a
+                            // remainder type here would be the "type flows through
+                            // the chain" model — which is not how a dictionary is
+                            // chosen. The dictionary is a TABLE (a vtable): the
+                            // body is compiled once and its `+`/`==` are slots.
+                            let (creg, cty) = self.lower_value(callee)?;
+                            return self.lower_apply_one_to_value(creg, cty, arg, expected, *span);
+                        }
+                    }
+                }
                 let (name, call_args, call_owner): (String, Vec<Expr>, crate::types::ty::ModuleId) =
                     match uncurry_apply_chain_owned(e) {
                         #[allow(unreachable_patterns)]
@@ -4339,6 +4459,7 @@ impl<'a> Lowerer<'a> {
                     }
                     unreachable!("the loop returns on its last iteration")
                 }
+
                 // Record constructor: `Point { x: 1.0 }`. The lookup is by
                 // CONSTRUCTOR: `data R = Mk { x }` spells its constructor `Mk`
                 // while the registry is keyed by `R` (Haskell 2010 §4.1.2), so
@@ -11991,13 +12112,42 @@ impl<'a> Lowerer<'a> {
                 // stored in a SHARED cell; references capture the cell, not a
                 // recompiled closure, so the recursion never re-enters this
                 // arm at compile time.
-                if self.policy.allow_cycles {
+                //
+                // RECURSION IS NEVER INLINED. A definition whose body names
+                // itself — directly or through a partner — is compiled ONCE into
+                // a SHARED CELL (the STG model), and every reference, INCLUDING
+                // the one inside its own body, reads that cell. Inlining is the
+                // opposite operation: it substitutes the body at the call site,
+                // so a self-reference re-enters this arm while COMPILING.
+                //
+                // MEASURED, and the reason this is not gated on `allow_cycles`:
+                // `Data.Foldable`'s
+                // `foldlOverList f acc xs = case xs of { [] -> acc; y : ys ->
+                // foldlOverList f (f acc y) ys }` is declared in an IMPORTED
+                // module, and `check_recursion` judges the PROGRAM's
+                // declarations, so the import never reached it. Every reference
+                // re-compiled the body — 1320 times in
+                // `length (arrayElems (array ((0, 999)) [(999, 3.5)]))` — until
+                // the compiler aborted with `stack overflow`; the same test
+                // passed on `e73e326`, where `length` was still a builtin.
+                //
+                // A shared cell is an ORDINARY ARENA VALUE, so this is also
+                // correct for `lazy_calls: false`: Realtime's contract is "no
+                // thunk cells on the hot path", and a cell is not a thunk.
+                // What Realtime forbids is INFINITE recursion — a cycle with no
+                // base case, which `check_recursion` reports at compile time —
+                // not recursion with a terminating case.
+
+                if self.policy.allow_cycles
+                    || crate::reduce::is_self_recursive(&decl)
+                    || self.recursive_locals.contains(name)
+                {
                     let reg = self.compile_anchor_closure_typed(name, span, expected)?;
                     let ty = self
                         .anchor_types
                         .get(name)
                         .cloned()
-                        .unwrap_or(ValueTy::double_ty(&self.env));
+                        .unwrap_or_else(|| ValueTy::double_ty(&self.env));
                     return Ok((reg, ty));
                 }
                 // A λ parameter is bound inside its own fragment; leaving it out
@@ -13324,9 +13474,18 @@ impl<'a> Lowerer<'a> {
         let polymorphic = self
             .fn_param_tys(name)
             .is_some_and(|tys| !tys.iter().all(|t| is_concrete_ty(t)));
+        // A `Rec` BINDING HAS EXACTLY ONE BODY, SO IT HAS EXACTLY ONE KEY.
+        //
+        // A polymorphic `NonRec` definition may be compiled once per concrete
+        // type its positions ask for (`twice` at `Double` and at `Integer` are
+        // two specialisations, as GHC does at the use site). A RECURSIVE one
+        // cannot: its body names itself, so the reference INSIDE the body must
+        // read the very cell the body is being compiled into.
+        let recursive = self.recursive_locals.contains(name);
+
         let key = match expected
             .filter(|&e| sig_ty_is_concrete(e))
-            .filter(|_| polymorphic)
+            .filter(|_| polymorphic && !recursive)
         {
             Some(e) => format!("{name}\u{1}{}", crate::dicts::type_id(self.env, e)),
             None => name.to_string(),
@@ -13475,6 +13634,20 @@ impl<'a> Lowerer<'a> {
                         other => other,
                     })
                     .collect(),
+                // A RECURSIVE BODY IS NOT DEFAULTED (§4.3.4 answers AMBIGUITY).
+                //
+                // The body of a `Rec` binding is compiled ONCE, so its parameter
+                // types must be the SCHEME's variables: the call that caused
+                // this compile supplies the instance (see `ctx_map` below), and
+                // defaulting them to `Integer` would make `+` integer arithmetic
+                // while the call site uses `Double` — MEASURED as
+                // "`Integer` arithmetic needs `Integer` operands" on
+                // `summ 0.0 [1.0, 2.0]`.
+                //
+                // A genuinely AMBIGUOUS recursive use (`f x = f x` with no type
+                // anywhere) still reaches defaulting through the caller's own
+                // path — it is not this compile that decides it.
+                None if recursive => raw.clone(),
                 None => raw
                     .iter()
                     .map(|t| self.default_ambiguous(t, &constraints))
@@ -13501,6 +13674,116 @@ impl<'a> Lowerer<'a> {
         // reach it, and `f :: Double -> Double; f p = 1234…890` otherwise
         // lowered the literal on the `Int` track.
         let declared_result = self.declared_result_leaf(name);
+        // A RECURSIVE BODY IS COMPILED AGAINST THE CALL'S DICTIONARY.
+        //
+        // The body of a `Rec` binding is compiled ONCE, and its class context
+        // is a SCHEME (`summ` infers `forall a. Num a => a -> [a] -> a`), so a
+        // method call inside it (`acc + y`) cannot pick an instance from the
+        // operand — that is the scheme's variable. GHC compiles such a body
+        // against `$dNum`, a PARAMETER; here the same fact is the
+        // `inlining_def` map, which every method dispatch already consults
+        // (`recorded_selection_of` falls back to it).
+        //
+        // MEASURED, and the reason this exists: `summ`'s body reached the
+        // `+` dispatch with `a` still a variable, and lowering answered
+        // "cannot resolve method `+` of `Num`: the argument type is not
+        // concrete" — while inference had already recorded `Num := Double` for
+        // the CALL (`summ 0.0 [1.0, 2.0]`). The call site is where the instance
+        // is decided (§4.1.4 instantiation), so it is what the one compile of
+        // the body must be given.
+        //
+        // Only a CONCRETE expectation can supply it; the recursive reference
+        // inside the body arrives without one (`expected: None`) and reuses the
+        // memoized compile through [`Self::anchor_closures`], so it never
+        // re-decides.
+        let saved_body_inlining = if recursive {
+            // THE CONTEXT'S NAME->TYPE, read from the signature and the PINNED
+            // parameters: `sig_var_ty` answers `a := Double` for `summ`'s `a`
+            // from `[Double, List Double]`, which is the call's own
+            // instantiation (Haskell 2010 §4.1.4). `constrained_sig_owned` is
+            // the WRITTEN or INFERRED signature, so a definition with no `::` —
+            // the case this path exists for — still has a context to read.
+            let ctx_map: HashMap<String, ValueTy> = match self
+                .env
+                .constrained_sig_owned(name, self.module)
+                .filter(|sig| !crate::types::infer::sig_constraints(sig).is_empty())
+            {
+                Some(sig) => {
+                    let cons = crate::types::infer::sig_constraints(&sig).to_vec();
+                    let mut out: HashMap<String, ValueTy> = HashMap::new();
+                    for (class, var) in cons.iter() {
+                        if let Some(ty) = self.sig_var_ty(&sig, var, &param_tys) {
+                            if is_concrete_ty(&ty) {
+                                out.insert(class.clone(), ty);
+                            }
+                        }
+                    }
+                    // A class variable that occurs ONLY in the result
+                    // (`g :: Num b => b`) is not answerable from the
+                    // parameters; the call's expectation is the one other
+                    // source, exactly as the nullary case in the constrained
+                    // path reads it.
+                    if out.len() < cons.len() {
+                        if let Some(e) = expected {
+                            let e = match e {
+                                ValueTy::Thunk(_, ret) => ret.as_ref().clone(),
+                                other => other.clone(),
+                            };
+                            if is_concrete_ty(&e) {
+                                for (class, _) in cons.iter() {
+                                    out.entry(class.clone()).or_insert_with(|| e.clone());
+                                }
+                            }
+                        }
+                    }
+                    // THE TYPE CHECKER'S OWN ANSWER, FOR THE CLASSES STILL OPEN.
+                    //
+                    // `record_selection` writes `(class, evidence)` for every
+                    // dispatch it RESOLVED, and skips the ones it did not — so
+                    // the body's `Eq b` (b abstract) records nothing, while the
+                    // APPLICATION that reached this compile recorded
+                    // `Eq := Double`. That record is inference's statement about
+                    // the instantiation (§4.1.4), which is exactly the fact a
+                    // one-shot body compile needs.
+                    //
+                    // A `Rec` body compiled at `Double` is the SAME body wherever
+                    // it is asked for, so the record needs no key beyond the
+                    // class: `Eq Double` is `Eq Double`. MEASURED without this:
+                    // `nth xs k = if k == 0.0 then …` reached `==` with `b` still
+                    // a variable and lowering refused it as "the argument type is
+                    // not concrete" while `Eq := Double` sat in the selections.
+                    for (class, _) in cons.iter() {
+                        if out.contains_key(class) {
+                            continue;
+                        }
+                        let found = self
+                            .dict_selections
+                            .iter()
+                            .filter(|s| &s.class == class)
+                            .map(|s| &s.evidence)
+                            .find(|e| is_concrete_ty(e))
+                            .cloned();
+                        if let Some(ty) = found {
+                            out.insert(class.clone(), ty);
+                        }
+                    }
+                    out
+                }
+                None => HashMap::new(),
+            };
+
+            if ctx_map.is_empty() {
+                None
+            } else {
+                let mut merged = self.inlining_def.clone().unwrap_or_default();
+                for (k, v) in ctx_map {
+                    merged.entry(k).or_insert(v);
+                }
+                Some(self.inlining_def.replace(merged))
+            }
+        } else {
+            None
+        };
         let frag = self.lower_fragment(
             &decl_params,
             &body,
@@ -13510,6 +13793,9 @@ impl<'a> Lowerer<'a> {
             declared_result.as_ref(),
             dspan,
         );
+        if let Some(saved) = saved_body_inlining {
+            self.inlining_def = saved;
+        }
         self.pending_param_tys = saved_pending;
         let (fragment_id, ret_ty) = frag?;
         let (env_fields, _) = self.emit_env_snapshot(&free, dspan, Some(name))?;
@@ -16584,11 +16870,40 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
     // `decls` now holds LEXICAL bindings only, starting empty: a `where`/`let`
     // group installs its own names for the duration of its body.
     let decls: HashMap<String, Decl> = HashMap::new();
-    // Recursive LOCAL bindings are a lexical property, so they are computed from
-    // the bodies this module declares (the only place a `let`/`where` group can
-    // be written).
-    let recursive_locals =
-        Lowerer::compute_recursive_locals_from(&tp.type_env.own_bodies(tp.module));
+    // RECURSIVE BINDINGS, as GHC Core's `Rec` group.
+    //
+    // The set is computed over EVERY BODY THE PROGRAM CAN REACH, not only the
+    // module it declares: "recursive" is a property of the call graph, and an
+    // IMPORTED body that names itself is exactly as recursive as a local one.
+    // MEASURED, and the reason this is not `own_bodies(tp.module)` alone:
+    // `Data.Foldable`'s `foldlOverList` is declared in an import, so a local-only
+    // set called it `NonRec`, lowering put its body in place at every reference,
+    // and `length (arrayElems (array ((0, 999)) [(999, 3.5)]))` compiled it 1320
+    // times until the compiler aborted with `stack overflow`.
+    //
+    // The local `let`/`where` groups stay in the set through the module's own
+    // bodies (`binding_groups` walks `let`-declarations too, see
+    // `fragment_valued_names`), so nothing lexical is lost.
+    // RECURSIVE BINDINGS, as GHC Core's `Rec` group, over EVERY body the
+    // program can reach.
+    //
+    // "Recursive" is a property of the call graph, and an IMPORTED body that
+    // names itself is exactly as recursive as a local one. MEASURED: with only
+    // the module's own bodies, `Data.Foldable`'s `foldlOverList` looked
+    // `NonRec`, lowering pasted its body at every reference, and
+    // `length (arrayElems (array ((0, 999)) [(999, 3.5)]))` compiled it 1320
+    // times until the compiler aborted with `stack overflow`.
+    let mut recursive_locals: HashSet<String> = HashSet::new();
+    {
+        use crate::types::infer::{binding_groups, BindingGroup};
+        for module_id in tp.type_env.reachable_modules(tp.module) {
+            for (name, group) in binding_groups(tp.type_env.own_bodies(module_id)) {
+                if group == BindingGroup::Rec {
+                    recursive_locals.insert(name);
+                }
+            }
+        }
+    }
     // `main` is an ordinary value definition; `?name` / `SetParameter` remains
     // for dynamic builtin params only.
     //
@@ -17250,7 +17565,7 @@ mod tests {
 
     fn ir_of(src: &str) -> Ir {
         let mut p = parse(&tokenize(&src).unwrap(), src.as_bytes()).unwrap();
-        crate::add_catalog_import(&mut p);
+        crate::add_import(&mut p, crate::tests::CATALOG_MODULE);
         let tp = infer_module(&p, p.mode).unwrap();
         match lower(&tp) {
             Ok(ir) => ir,
@@ -17275,7 +17590,7 @@ mod tests {
 
     fn ir_with_cafs(src: &str) -> Ir {
         let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        crate::add_catalog_import(&mut p);
+        crate::add_import(&mut p, crate::tests::CATALOG_MODULE);
         let typed = infer_module(&p, p.mode).unwrap();
         let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
@@ -17404,7 +17719,7 @@ mod tests {
         // pinned directly rather than through a golden value.
         let src = r"main = let { f = __gcd f 1; } in f";
         let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        crate::add_catalog_import(&mut p);
+        crate::add_import(&mut p, crate::tests::CATALOG_MODULE);
         let decls: HashMap<String, Decl> = {
             let main = p.decl_named("main").unwrap();
             let Expr::Let { decls, .. } = main.body() else {
@@ -17469,7 +17784,7 @@ mod tests {
         // method's other parameter and is free in the body.
         let src = r"t = (\m -> m) 1.0 + 2.0; main = 1.0";
         let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        crate::add_catalog_import(&mut p);
+        crate::add_import(&mut p, crate::tests::CATALOG_MODULE);
         let decl = p.decl_named("t").unwrap();
         let mut renames = HashMap::new();
         renames.insert("m".to_string(), "$m0_0".to_string());
@@ -17640,7 +17955,7 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         // this test exists for.
         let src = r"x = param 1.0; osc = x; entry = lowpass osc 0.7 (sine 440.0 1.0 0.0);";
         let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        crate::add_catalog_import(&mut p);
+        crate::add_import(&mut p, crate::tests::CATALOG_MODULE);
         let typed = infer_module(&p, p.mode).unwrap();
         let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
             typed.type_env.is_caf(n, typed.module)
@@ -17893,7 +18208,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         let src = "module Test where\ndata Shape = Circle Double | Rect Double Double; entry = case (Circle 1.5) of { Circle r | r > 0.0 -> r; Circle r -> r; Rect w h -> w; };";
         let toks = tokenize(src).unwrap();
         let mut p = parse(&toks, src.as_bytes()).unwrap();
-        crate::add_catalog_import(&mut p);
+        crate::add_import(&mut p, crate::tests::CATALOG_MODULE);
         let tp = infer_module(&p, p.mode).unwrap();
         let ir = lower(&tp).unwrap();
         assert!(
@@ -17910,7 +18225,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         let src = "module Test where\nentry = case 0 of { 0 -> 1.0; _ -> 2.0; };";
         let toks = tokenize(src).unwrap();
         let mut p = parse(&toks, src.as_bytes()).unwrap();
-        crate::add_catalog_import(&mut p);
+        crate::add_import(&mut p, crate::tests::CATALOG_MODULE);
         let tp = infer_module(&p, p.mode).unwrap();
         let ir = lower(&tp).unwrap();
         assert!(

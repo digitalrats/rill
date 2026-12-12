@@ -13,6 +13,15 @@
 
 mod common;
 
+/// The FFI catalog module a fixture that parses its source BY HAND names.
+///
+/// `compile_eval` states this dependency itself (it appends `import Rill` to the
+/// AST it builds, §5.1 makes `impdecls` a module field). A suite that parses a
+/// fragment directly does the same thing through the same production helper
+/// ([`crate::add_import`]) — there is no second way to declare an import, so
+/// there is no test-only entry point that could drift from the real one.
+pub(crate) const CATALOG_MODULE: &str = "Rill";
+
 #[path = "accessor_first_class.rs"]
 mod accessor_first_class;
 #[path = "arg_checking.rs"]
@@ -33,6 +42,8 @@ mod arrow;
 mod atan2_lang_op;
 #[path = "bang_patterns.rs"]
 mod bang_patterns;
+#[path = "binding_groups.rs"]
+mod binding_groups;
 #[path = "bool_data_type.rs"]
 mod bool_data_type;
 #[path = "bool_values.rs"]

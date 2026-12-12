@@ -3773,9 +3773,22 @@ impl<'a> Parser<'a> {
                 // language has one representation of a list value: the
                 // constructors. Nothing downstream needs a list-literal node.
                 let start = t.span.start;
-                let span = self.span_from(start);
+                // THE SPAN IS COMPUTED AFTER THE CLOSING BRACKET, not after the
+                // opening one.
+                //
+                // `span_from` ends at the LAST CONSUMED TOKEN, so taking it here
+                // gave the whole literal the span of `[` alone — `[1.0, 2.0,
+                // 3.0]` in `… (listArray ((0, 2)) [1.0, 2.0, 3.0])` measured as
+                // `(108, 109)` where the text is 15 characters long. A span is
+                // how inference records "what this position's type is", so the
+                // aliased span made the list, its cons links and the enclosing
+                // application's LINK all share one key: the last write won, and
+                // lowering read a type that belonged to another node (measured
+                // as `ixmap` binding its index variable to the ELEMENT array,
+                // `no instance of Ix for Array Integer Double`).
                 if self.peek().tok == Tok::RBracket {
                     self.bump();
+                    let span = self.span_from(start);
                     return Ok(Expr::Ref(
                         crate::types::ty::LIST_TY.to_string(),
                         self.module_id,
@@ -3804,6 +3817,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.eat(&Tok::RBracket)?;
+                // THE WHOLE LITERAL'S SPAN, taken now that `]` has been consumed
+                // (see the comment on the empty-list branch above).
+                let span = self.span_from(start);
                 // Build right to left: the tail is `Ref("[]")`, and each element
                 // wraps it in `cons`. The span of a link is its own ARGUMENT's
                 // (`apply_chain` documents why), so each element keeps the

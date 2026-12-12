@@ -5205,7 +5205,89 @@ pub fn infer_module(m: &Module, mode: Mode) -> Result<TypedModule, CompileError>
 /// name set) and in [`check_recursion`] (a recursive DFS that reports the first
 /// offending edge with its span). The two could in principle disagree about a
 /// pathological graph, so a change to the notion of "recursive" must touch both.
-fn decl_call_graph(decls: &[Decl]) -> (HashSet<String>, Vec<(String, String)>) {
+/// How a declaration's body relates to its own name — GHC Core's
+/// `NonRec`/`Rec` split, as a value a lowering pass can branch on.
+///
+/// A `NonRec` binding's body does not name the binding itself, so the body can
+/// be put IN PLACE of every reference: compile it once, hand the result over,
+/// and never look the name up again. A `Rec` binding's body does name it (itself
+/// or through a partner), so putting the body in place would expand forever —
+/// it must be compiled ONCE into a SHARED cell and every reference, including
+/// the one in its own body, reads that cell.
+///
+/// The distinction is not a performance hint. It decides WHERE a body is
+/// compiled:
+///
+/// * `NonRec` — at the binding, before any reference exists;
+/// * `Rec` — in the shared cell, which is created BEFORE the body compiles so
+///   the body's self-reference reads it.
+///
+/// MEASURED, and the reason this exists: lowering had no such answer, so every
+/// reference lowered the body again. `Data.Foldable`'s `foldlOverList` — a body
+/// that names itself — was compiled 1320 times in one program
+/// (`length (arrayElems (array ((0, 999)) [(999, 3.5)]))`) until the compiler
+/// aborted with `stack overflow`.
+///
+/// The split is computed from the CALL GRAPH the type checker already builds
+/// ([`decl_call_graph`]) rather than from a name list: "recursive" is a property
+/// of the edges, so it cannot drift from the one definition of an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingGroup {
+    /// The body never names the binding: it may be compiled (and put) in place.
+    NonRec,
+    /// The body names the binding, directly or through a partner: one shared
+    /// cell, read by every reference.
+    Rec,
+}
+
+/// Which group each of `decls`' bindings belongs to.
+///
+/// A name is `Rec` when it lies on a cycle of the call graph — including a
+/// one-node cycle (`f x = f x`) — and `NonRec` otherwise. Names that are not
+/// call-graph NODES at all (a constant, a data type, an instance) are absent:
+/// asking about them is a caller error, and inventing an answer would hide it.
+///
+/// The traversal is an explicit-stack reachability search, so a deep chain
+/// cannot overflow the compiler's own stack — the failure mode this whole
+/// facility exists to remove.
+pub(crate) fn binding_groups(decls: &[Decl]) -> HashMap<String, BindingGroup> {
+    let (nodes, edges) = decl_call_graph(decls);
+    let mut out: HashMap<String, BindingGroup> = HashMap::new();
+    // Adjacency, built once: a reachability query per node over a flat edge list
+    // would be O(n²·e) on a Prelude-sized module.
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (src, dst) in &edges {
+        adj.entry(src.as_str()).or_default().push(dst.as_str());
+    }
+    for start in &nodes {
+        // Reaching `start` again from its own body means `start` is on a cycle.
+        let mut stack: Vec<&str> = adj.get(start.as_str()).cloned().unwrap_or_default();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut recursive = false;
+        while let Some(cur) = stack.pop() {
+            if cur == start.as_str() {
+                recursive = true;
+                break;
+            }
+            if !seen.insert(cur) {
+                continue;
+            }
+            if let Some(next) = adj.get(cur) {
+                stack.extend(next.iter().copied());
+            }
+        }
+        out.insert(
+            start.clone(),
+            if recursive {
+                BindingGroup::Rec
+            } else {
+                BindingGroup::NonRec
+            },
+        );
+    }
+    out
+}
+pub(crate) fn decl_call_graph(decls: &[Decl]) -> (HashSet<String>, Vec<(String, String)>) {
     let nodes = fragment_valued_names(decls);
     let mut edges: Vec<(String, String)> = Vec::new();
     // Every node contributes its OWN outgoing edges — including a `let`-bound
@@ -14865,7 +14947,7 @@ mod tests {
         let mut program = parse(&tokenize(&src).unwrap(), src.as_bytes()).unwrap();
         // `Rill` is an ordinary module the source IMPORTS (§5.3); a fixture that
         // spells only its own declarations states it here.
-        crate::add_catalog_import(&mut program);
+        crate::add_import(&mut program, crate::tests::CATALOG_MODULE);
         infer_module(&program, mode)
     }
 
@@ -15865,7 +15947,7 @@ mod tests {
         // `h`, which appears ONLY as an argument.
         let src = r"f = __gcd (h 1) (h 2); h x = x; foo = f";
         let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        crate::add_catalog_import(&mut p);
+        crate::add_import(&mut p, crate::tests::CATALOG_MODULE);
         let body = p.decl_named("f").unwrap().body();
         let mut refs = HashSet::new();
         collect_ref_names(body, &mut refs);

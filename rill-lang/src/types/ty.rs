@@ -2493,12 +2493,16 @@ pub(crate) const PRELUDE_FOLDABLE_IMPORT: &str = r#"
 --  those automatically because the header states no list of them.
 --
 --  WHY THE HEADER IS NOT `module Prelude (…)` WITH EVERY NAME IN IT: §5.2
---  allows a written list to name an entity the module IMPORTS, so the omission
---  of a written list is not a shortcut here — it is the rule that keeps a
---  private helper out of the surface (`show_char_atom` and the other
---  camelCase helpers are called ACROSS modules but are not the Prelude's
---  interface, and an auto-derived list states exactly that).
-module Prelude (module RLC.Classes, Foldable(foldMap, foldr, foldl, foldl', foldr1, foldl1, null, length, elem, maximum, minimum, sum, product)) where
+module Prelude (
+    module RLC.Classes,
+    Foldable(foldMap, foldr, foldl, foldl', foldr1, foldl1, null, length, elem, maximum, minimum, sum, product),
+    --  §9.1 `PreludeList`. §5.2 makes a written export list the ONLY surface
+    --  ("values DEFINED are exported, but NOT those imported"), and these five
+    --  are `RLC.base`'s builtins -- so naming them HERE is the one mechanism
+    --  §5.2 gives. MEASURED: without them `map`/`filter`/`head`/`tail`/
+    --  `concatMap` resolved to `Unknown` from a module importing `Prelude`.
+    map, filter, head, tail, concatMap
+) where
 import RLC.Classes;
 import Data.Foldable;
 --  A CLASS WITH ITS OWN METHOD SUBSET (§5.2 form 2), stated as an IMPORT SPEC
@@ -8831,6 +8835,33 @@ impl TypeEnv {
     ///
     /// A single-module lookup: it never follows imports. An EXPORT is such a
     /// question — a module exports what it itself declares.
+    /// Every module reachable from `from` through the import graph — `from`
+    /// itself FIRST, then its imports depth-first, each visited once.
+    ///
+    /// This is the set a lowering pass must look at when it asks a question
+    /// about BODIES rather than about names: a program can reach an imported
+    /// declaration, so a property that decides how that declaration is compiled
+    /// (recursive or not) cannot be answered from one module. Returning `from`
+    /// first keeps the module being compiled at the head, which is the order a
+    /// caller that stops early expects.
+    pub fn reachable_modules(&self, from: ModuleId) -> Vec<ModuleId> {
+        let mut out: Vec<ModuleId> = Vec::new();
+        let mut seen: HashSet<ModuleId> = HashSet::new();
+        fn walk(env: &TypeEnv, m: ModuleId, seen: &mut HashSet<ModuleId>, out: &mut Vec<ModuleId>) {
+            if !seen.insert(m) {
+                return;
+            }
+            out.push(m);
+            if let Some(module) = env.modules.get(&m) {
+                for dep in module.imports.clone() {
+                    walk(env, dep, seen, out);
+                }
+            }
+        }
+        walk(self, from, &mut seen, &mut out);
+        out
+    }
+
     pub fn own_bodies(&self, module: ModuleId) -> &[Decl] {
         self.modules
             .get(&module)

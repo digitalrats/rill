@@ -211,9 +211,8 @@ pub(crate) fn compile_eval<T: Transcendental, const BUF: usize>(
 
 /// The module a fixture names but is not asked to import.
 ///
-/// The FFI catalog (`sine`, `lowpass`, `onepole`, …) is an ordinary module; this
-/// constant exists so the test scaffold can state the dependency for fixtures
-/// that only spell their own declarations.
+/// The FFI catalog (`sine`, `lowpass`, `onepole`, …) is an ordinary module
+/// (§5.3), so the test scaffold states the dependency in the AST it builds.
 #[cfg(any(test, feature = "test-support"))]
 const EVAL_CATALOG: &str = "Rill";
 
@@ -432,7 +431,7 @@ fn compile_to_ir_selecting(src: &str, mode: Mode, probe: Option<&str>) -> Result
 /// depends on `name`" is a list entry, never a text edit. An existing import of
 /// the same module is kept as written — its `as`/`hiding` spec is the source's
 /// own statement and a second entry would duplicate, not strengthen, it.
-fn add_import(module: &mut crate::ast::Module, name: &str) {
+pub(crate) fn add_import(module: &mut crate::ast::Module, name: &str) {
     if module.imports.iter().any(|i| i.module == name) {
         return;
     }
@@ -443,17 +442,6 @@ fn add_import(module: &mut crate::ast::Module, name: &str) {
         spec: None,
         span: crate::error::Span::new(0, 0),
     });
-}
-
-/// State a fixture's dependency on the FFI catalog — TEST SUPPORT.
-///
-/// Test code builds programs by parsing a fragment directly, so it does not go
-/// through [`compile_eval`] and must name the catalog itself. This is the same
-/// operation that function performs, exposed for the tests that run
-/// parse → infer by hand.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn add_catalog_import(module: &mut crate::ast::Module) {
-    add_import(module, EVAL_CATALOG);
 }
 
 /// [`compile_to_ir_selecting`] with import declarations ADDED to the parsed

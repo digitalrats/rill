@@ -1854,7 +1854,7 @@ mod tests {
         let mut program = parser::parse(&tokens, src.as_bytes()).unwrap();
         // `Rill` is an ordinary module the source IMPORTS (§5.3); these fixtures
         // spell only their own declarations.
-        crate::add_catalog_import(&mut program);
+        crate::add_import(&mut program, crate::tests::CATALOG_MODULE);
         let typed = infer_module(&program, program.mode).unwrap();
         let reduced = reduce(&program, &typed.type_env, typed.module);
         let main = reduced.decl_named("main").unwrap();
@@ -1883,7 +1883,7 @@ mod tests {
         let mut program = parser::parse(&tokens, src.as_bytes()).unwrap();
         // `Rill` is an ordinary module the source IMPORTS (§5.3); these fixtures
         // spell only their own declarations.
-        crate::add_catalog_import(&mut program);
+        crate::add_import(&mut program, crate::tests::CATALOG_MODULE);
         let typed = infer_module(&program, program.mode).unwrap();
         // The CAF set as a test fixture: a projection of THIS module's schemes.
         let names: Vec<String> = typed
@@ -1907,7 +1907,7 @@ mod tests {
         let mut program = parser::parse(&tokens, src.as_bytes()).unwrap();
         // `Rill` is an ordinary module the source IMPORTS (§5.3); these fixtures
         // spell only their own declarations.
-        crate::add_catalog_import(&mut program);
+        crate::add_import(&mut program, crate::tests::CATALOG_MODULE);
         let typed = infer_module(&program, program.mode).unwrap();
         let cafs = caf_names(
             src.strip_prefix("{-# MODE realtime #-}\nmodule Test where\n")

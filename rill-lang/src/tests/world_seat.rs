@@ -24,7 +24,7 @@ fn compile_ir(src: &str, mode: Mode) -> Ir {
     let mut program = crate::parser::parse(&tokens, src.as_bytes()).expect("parse");
     // A catalog name in a fixture states its dependency here (§5.3); `Rill` is
     // an ordinary module, not an implicit one.
-    crate::add_catalog_import(&mut program);
+    crate::add_import(&mut program, crate::tests::CATALOG_MODULE);
     program.mode = mode;
     let mut typed = crate::types::infer::infer_module(&program, mode).expect("infer");
     typed.ast = crate::reduce::reduce_with_cafs_mode(

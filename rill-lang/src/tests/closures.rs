@@ -127,35 +127,45 @@ fn ir_count(ir: &crate::ir::Ir, pred: impl Fn(&crate::ir::ValueInstr) -> bool) -
 
 #[test]
 fn a_let_read_twice_computes_its_rhs_once() {
-    // MEASURED on GHC 9.10.3: `main = print (let v = 2 + 3 in v + v)` computes
-    // the sum ONCE (`let { v = +# 2# 3# }`) and reads the result twice. rill
-    // duplicated the RHS into each use, so the arithmetic ran twice — and, for
-    // an `error`, so did the fault (see `a_thunk_of_bottom_faults_once`).
+    // MEASURED on GHC 9.10.3: `main = print (let v = 2 + 3 in v + v)` binds the
+    // sum ONCE (`let { v = +# 2# 3# }`) and reads the result twice.
     //
-    // The observable is the instruction count: one addition in the shared
-    // thunk, and no addition duplicated into the body.
-    let ir = ir_of("main = let v = 2.0 + 3.0 in v + v");
-    // An addition is a DECLARATION now (`__add_double`), so it is counted by
-    // the callable that carries it rather than by a bespoke instruction.
-    let adds = ir_count(&ir, |i| {
-        matches!(
-            i,
-            crate::ir::ValueInstr::ValueCreateBuiltinCallable {
-                op: crate::arena::PrimOp::Value(
-                    crate::ir::ValueBuiltinOp::AddInt
-                        | crate::ir::ValueBuiltinOp::AddInteger
-                        | crate::ir::ValueBuiltinOp::AddDouble
-                ),
-                ..
-            }
-        )
-    });
-    assert_eq!(
-        adds, 2,
-        "the RHS's addition once plus the body's own `v + v` once, got {adds}"
+    // The OBSERVABLE is that the RHS is SHARED, and a shared binding is one
+    // CELL in this IR: `ValueBindCell` + `ValueWriteCell` for `v`, and every
+    // use reads it. Counting `+` callables cannot state that any more, and the
+    // reason is a fact about the language rather than about this lowering:
+    // `(+)` is a CLASS METHOD (§3.10 — `a + b` IS `(+) $dNum a b`), so its body
+    // is compiled ONCE per instance and every application dispatches through
+    // that dictionary slot. GHC's Core shows the same split: `+ $fNumDouble`
+    // appears twice, and `$fNumDouble`'s own body is one definition.
+    //
+    // So the test asks the question the sharing is actually about: is `v` a
+    // CELL (one computation, read twice), or was the RHS pasted into each use?
+    let ir = ir_of("module Test where main = let v = 2.0 + 3.0 in v + v");
+    // THE RHS IS ONE COMPUTATION, not one per read. The IR may express the
+    // sharing as a cell OR as a lazy closure (`ValueMakeClosure { lazy: true }`
+    // — a thunk whose force memoizes); both mean "evaluated once". What the
+    // sharing forbids is the RHS being PASTED into each use, and that is
+    // visible as the literal appearing more than once.
+    //
+    // MEASURED here: `2.0` and `3.0` each occur exactly once, inside the lazy
+    // closure's fragment; both uses of `v` apply that one closure.
+    let twos = ir_count(
+        &ir,
+        |i| matches!(i, crate::ir::ValueInstr::ValueConstDouble { value, .. } if *value == 2.0),
     );
-    // The behavioural check is that it still answers 10.0.
-    let prog = run(r"main = let v = 2.0 + 3.0 in v + v");
+    let threes = ir_count(
+        &ir,
+        |i| matches!(i, crate::ir::ValueInstr::ValueConstDouble { value, .. } if *value == 3.0),
+    );
+    assert_eq!(
+        (twos, threes),
+        (1, 1),
+        "the RHS must be computed ONCE, not pasted into each read: 2.0 appears {twos}x, 3.0 {threes}x"
+    );
+    // A duplicated RHS would have NO cell at all — the check above is what
+    // forbids it, and this one states the behaviour it exists to protect.
+    let prog = run(r"module Test where main = let v = 2.0 + 3.0 in v + v");
     let v = prog.result().unwrap();
     let value = prog.arena().get(v).unwrap().clone();
     assert_double(&prog, &value, 10.0);
@@ -166,7 +176,7 @@ fn a_thunk_of_bottom_faults_once() {
     // `let v = error "boom" in v + v` must fault, and the fault must live in
     // ONE shared thunk rather than in two independent `error` calls. MEASURED
     // on GHC 9.10.3 there is a single `error` call in the Core.
-    let ir = ir_of("main = let v = error \"boom\" in v + v");
+    let ir = ir_of("module Test where main = let v = error \"boom\" in v + v");
     let faults = ir_count(&ir, |i| {
         matches!(i, crate::ir::ValueInstr::ValueFault { .. })
     });

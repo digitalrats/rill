@@ -53,7 +53,7 @@ fn atan2_in_value_position_lowers_to_buffer_bin() {
     let mut prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
     // `square` is an ordinary catalog name the source IMPORTS (§5.3); this test
     // types a parsed fragment directly, so it states the dependency.
-    crate::add_catalog_import(&mut prog);
+    crate::add_import(&mut prog, crate::tests::CATALOG_MODULE);
     let typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = lower_with_cafs(&typed).unwrap();
     assert!(
