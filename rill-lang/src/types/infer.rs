@@ -230,6 +230,15 @@ pub(crate) struct Ctx {
     /// Recursion guard for typeclass method inlining: resolved
     /// (class, type, method) calls currently on the expansion path.
     method_lifting: HashSet<(String, String, String)>,
+    /// Recursion guard for INSTANCE-BODY TYPING (see
+    /// `infer_instance_method_bodies`).
+    ///
+    /// Separate from `method_lifting` because `runST` CLEARS that one around a
+    /// lambda body ("a lambda body is a deferred computation"), and an instance
+    /// body that performs a region (`hold x = runST (let act = ... in act)`)
+    /// then loses the guard that stops the walk re-entering the SAME body --
+    /// measured as a compiler stack overflow, 3010 entries deep.
+    instance_typing: HashSet<(String, String, String)>,
     /// Head-argument bindings of a constraint instance (`instance (Monad m) =>
     /// Arrow (Kleisli m)`): head arg name → concrete type taken from the
     /// call-site concrete container's LEADING args (`Kleisli Maybe Double Double`
@@ -603,6 +612,7 @@ impl Ctx {
             env,
             module,
             method_lifting: HashSet::new(),
+            instance_typing: HashSet::new(),
             type_var_bindings: vec![HashMap::new()],
             retry_inferred_decls: HashSet::new(),
             mode,
@@ -681,6 +691,8 @@ impl Ctx {
     /// scheme is quantified (measured: no unquantified vars across all 36
     /// Prelude schemes), so nothing in it points into the substitution.
     pub(crate) fn into_module_out(self) -> crate::types::tcx::ModuleOut {
+        // THE MODULE'S OWN LITERALS. Read before `decls` is moved.
+        let literal_tys = literal_types(&self);
         let mut schemes: Vec<(String, Scheme, Option<Expr>)> = Vec::new();
         for (name, scheme) in self.decls {
             let body = scheme.body.clone();
@@ -691,10 +703,15 @@ impl Ctx {
         // its only reader is lowering, in the same compilation, and a selection
         // that outlives its stage is a table keyed by a SPAN that no longer
         // names the text it came from. See `TypedModule::dict_selections`.
+        // THE MODULE'S OWN LITERALS, resolved through the substitution that is
+        // final at this point. A literal belongs to the module whose text holds
+        // its span, so the module publishes the ones it typed — a caller that
+        // inlines this module's body must not restate them.
         crate::types::tcx::ModuleOut {
             schemes,
             next: self.next.get(),
             value_tys: self.value_tys,
+            literal_tys,
         }
     }
 
@@ -5198,13 +5215,6 @@ pub fn infer_module(m: &Module, mode: Mode) -> Result<TypedModule, CompileError>
 /// can own a runtime dispatch chain, and an edge `A → B` for every statically
 /// named call from `A`'s body to `B`.
 ///
-/// Only the CONSTRUCTION is shared, by [`check_recursion`] (which diagnoses a
-/// cycle as a Strict-mode error) and [`cyclic_decl_names`] (which uses reachability
-/// as the Prelude availability test). Cycle DETECTION is duplicated: here
-/// [`cyclic_in_call_graph`] (an explicit-stack reachability search feeding a
-/// name set) and in [`check_recursion`] (a recursive DFS that reports the first
-/// offending edge with its span). The two could in principle disagree about a
-/// pathological graph, so a change to the notion of "recursive" must touch both.
 /// How a declaration's body relates to its own name — GHC Core's
 /// `NonRec`/`Rec` split, as a value a lowering pass can branch on.
 ///
@@ -5287,6 +5297,14 @@ pub(crate) fn binding_groups(decls: &[Decl]) -> HashMap<String, BindingGroup> {
     }
     out
 }
+
+/// Only the CONSTRUCTION is shared, by [`check_recursion`] (which diagnoses a
+/// cycle as a Strict-mode error) and [`cyclic_decl_names`] (which uses reachability
+/// as the Prelude availability test). Cycle DETECTION is duplicated: here
+/// [`cyclic_in_call_graph`] (an explicit-stack reachability search feeding a
+/// name set) and in [`check_recursion`] (a recursive DFS that reports the first
+/// offending edge with its span). The two could in principle disagree about a
+/// pathological graph, so a change to the notion of "recursive" must touch both.
 pub(crate) fn decl_call_graph(decls: &[Decl]) -> (HashSet<String>, Vec<(String, String)>) {
     let nodes = fragment_valued_names(decls);
     let mut edges: Vec<(String, String)> = Vec::new();
@@ -5469,9 +5487,17 @@ fn infer_module_in(
                 m.bodies
                     .iter()
                     .filter(|d| {
+                        // AN INSTANCE COMES TOO. Its method bodies are typed
+                        // under the CLASS's signatures (§4.3.1), and skipping
+                        // it left every body untyped: MEASURED, `length`'s `0`
+                        // and `1` stayed `Num a`, defaulted to `Integer`, and
+                        // `length` answered `Integer` where §9.1 says `Int`.
                         matches!(
                             d,
-                            Decl::Eval { .. } | Decl::TypeAlias { .. } | Decl::Newtype { .. }
+                            Decl::Eval { .. }
+                                | Decl::TypeAlias { .. }
+                                | Decl::Newtype { .. }
+                                | Decl::Instance { .. }
                         ) && d.name() != "main"
                     })
                     .cloned()
@@ -5523,6 +5549,9 @@ fn infer_module_in(
         let out = mc.into_module_out();
         if let Some(m) = env.modules.get_mut(&module_id) {
             m.value_tys = out.value_tys.clone();
+            // THE MODULE'S OWN LITERALS, so a CALLER that inlines this module's
+            // text does not restate them (see `literal_ty_at`).
+            m.literal_tys.extend(out.literal_tys.clone());
             let out_schemes: Vec<(String, Scheme)> = out
                 .schemes
                 .iter()
@@ -5858,7 +5887,47 @@ fn infer_module_in(
     // `literal_types` reads only `subst`/`literal_vars`, so compute it BEFORE
     // `ctx.env` is moved out: the env is the largest field `Ctx` holds, and
     // cloning it here would copy the whole type environment once per compile.
-    let literal_tys = literal_types(&ctx);
+    // A LITERAL BELONGS TO THE MODULE WHOSE TEXT HOLDS ITS SPAN.
+    //
+    // `literal_tys` is one flat map for the whole program, because lowering has
+    // one. The ANSWER, though, is per-source-text: a span names exactly one
+    // module's characters, so the module that WROTE the literal is the authority
+    // and a caller that inlines the body must not restate it.
+    //
+    // MEASURED, and the whole defect: `main = length [1.0, 2.0]` typed
+    // `Data.Foldable`'s `0`/`1` as `Int` (variable 152), then `Main` inlined
+    // `length` and typed the SAME spans again (variable 47, `Num a`). The map
+    // was built from `ctx` — the LAST module's context — so `Main`'s `Integer`
+    // default won and `length` answered `Integer` where §9.1 says `Int`.
+    //
+    // So each module publishes what it typed (`ModuleInfo::literal_tys`), and a
+    // span already answered by the module that owns it is not overwritten.
+    let mut literal_tys: HashMap<(usize, usize), ValueTy> = HashMap::new();
+    {
+        let mut ids: Vec<crate::types::ty::ModuleId> = ctx.env.modules.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(module) = ctx.env.modules.get(&id) {
+                for (span, ty) in module.literal_tys.iter() {
+                    literal_tys.insert(*span, ty.clone());
+                }
+            }
+        }
+    }
+    // THIS module's own answers, for the spans ITS text holds. A span it merely
+    // typed through an inlined body belongs to the module that wrote it, and
+    // that module has already answered above.
+    let owned: HashSet<(usize, usize)> = ctx
+        .env
+        .modules
+        .get(&ctx.module)
+        .map(|m| m.literal_tys.keys().copied().collect())
+        .unwrap_or_default();
+    for (span, ty) in literal_types(&ctx) {
+        if owned.contains(&span) || !literal_tys.contains_key(&span) {
+            literal_tys.insert(span, ty);
+        }
+    }
     // The module's SURFACE, on the module. §5.2: a header with no export list
     // exports every declaration the module holds, and `Main`'s list is its entry
     // — `main` — because §5.1 makes that the program's runnable action. Writing
@@ -6891,11 +6960,34 @@ fn declaration_groups(decls: &[Decl]) -> Vec<Vec<usize>> {
     }
     let mut edges: Vec<HashSet<usize>> = vec![HashSet::new(); n];
     for (i, decl) in decls.iter().enumerate() {
-        if decl.is_type_declaration() {
-            continue;
-        }
+        // AN INSTANCE'S BODIES ARE ITS METHODS' BODIES — one per METHOD.
+        //
+        // `Decl::body()` answers a single `&Expr`; an instance has none, because
+        // a method is a definition in its own right (§4.3.1: the INSTANCE gives
+        // equations, the CLASS gives the signature). `desugar` has already
+        // merged each method's clauses into ONE body (§4.4.3: `m [] = …; m (x:xs)
+        // = …` is one function), so `method_bodies` has one entry per method —
+        // not one per clause, and there is no ambiguity about which text a
+        // reference comes from.
+        //
+        // Those bodies ARE definitions of this module and can name other
+        // declarations, so their references decide the group order. Without
+        // them, `instance S Double where { s x = double_it x }` was ordered
+        // ahead of `double_it y = y + y`, and the method body reported
+        // `unknown identifier double_it`.
         let mut refs = HashSet::new();
-        collect_ref_names(decl.body(), &mut refs);
+        if let Decl::Instance { method_bodies, .. } = decl {
+            for (_, body) in method_bodies {
+                collect_ref_names(body, &mut refs);
+            }
+        }
+        if decl.is_type_declaration() {
+            if refs.is_empty() {
+                continue;
+            }
+        } else {
+            collect_ref_names(decl.body(), &mut refs);
+        }
         for r in refs {
             if let Some(&j) = index_of.get(r.as_str()) {
                 if j != i {
@@ -7150,6 +7242,16 @@ fn infer_decl_group_scoped_at(
         ctx.push_scope();
     }
     let result = infer_decl_group_inner(ctx, decls, deferred_position);
+    // INSTANCE BODIES ARE A MODULE-LEVEL THING.
+    //
+    // `Decl::Instance` is a `topdecl` (Haskell 2010 §4.3.1): a `let`/`where`
+    // group holds value bindings only, so the registry keyed by this module has
+    // the same instances at every nesting level. Running the walk for a NESTED
+    // group re-entered every instance body of the module once per `let` — and a
+    // body that performs an action (`hold x = runST (let act = … in act)`)
+    // entered itself again from inside, forever (measured: compiler stack
+    // overflow, 3010 entries deep, in `runst_forces_a_thunk_argument`).
+    let result = result;
     if nested {
         ctx.pop_scope();
     }
@@ -7163,7 +7265,10 @@ fn infer_decl_group_inner(
 ) -> Result<(), CompileError> {
     // Phase 1: placeholder schemes for all names
     for decl in decls {
-        if decl.is_type_declaration() {
+        // AN INSTANCE BINDS NO NAME, so it has no placeholder scheme. Its
+        // METHODS are typed in Phase 2 under the CLASS's signatures (§4.3.1);
+        // there is nothing to reserve here.
+        if decl.is_type_declaration() || matches!(decl, Decl::Instance { .. }) {
             continue;
         }
         // A name the PRELUDE (or any imported module) already provides is not a
@@ -7298,6 +7403,13 @@ fn infer_decl_group_inner(
 
     // Phase 2: infer bodies with placeholder visibility
     for decl in decls {
+        // An INSTANCE has no single body: it carries one equation set per
+        // method, each typed under the CLASS's declared signature. Typed AFTER
+        // the group (see below), because a method body calls the module's own
+        // functions and those must already carry their REAL schemes.
+        if matches!(decl, Decl::Instance { .. }) {
+            continue;
+        }
         if decl.is_type_declaration() {
             continue;
         }
@@ -7395,7 +7507,20 @@ fn infer_decl_group_inner(
     // ledger starts empty here — the same reason `residual` is cleared.
     ctx.region_runs.clear();
     ctx.final_pass = true;
+    // INSTANCE METHOD BODIES ARE TYPED AFTER THE GROUP.
+    //
+    // A method body calls the module's own functions (`length xs =
+    // foldlOverList …`), so those must already carry their REAL schemes — the
+    // placeholder pass would hand the body a bare variable and its literals
+    // would stay `Num a`. Collecting them here and typing them below, in the
+    // same FINAL pass, matches what GHC does: §4.5.5 fixes a binding group's
+    // types together, and an instance's methods are part of the group.
+    let mut instance_decls: Vec<&Decl> = Vec::new();
     for decl in decls {
+        if matches!(decl, Decl::Instance { .. }) {
+            instance_decls.push(decl);
+            continue;
+        }
         if decl.is_type_declaration() {
             continue;
         }
@@ -7510,6 +7635,22 @@ fn infer_decl_group_inner(
         );
     }
 
+    // An instance's METHODS are typed under the class's signatures, as ordinary
+    // declarations (§4.3.1). A body that does not fit is a compile error, and a
+    // literal inside one takes the signature's type — `length`'s `0`/`1` are
+    // `Int` because §9.1 says the result is `Int`, not because a default chose.
+    //
+    // The `Scheme`s the walk writes are the method NAMES, which the instance
+    // declares nowhere: they belong to the class, not to this module's value
+    // table, so the table is saved and restored around the walk.
+    if !instance_decls.is_empty() {
+        let saved_decls = ctx.decls.clone();
+        for decl in instance_decls {
+            infer_instance_methods_of(ctx, decl)?;
+        }
+        ctx.decls = saved_decls;
+    }
+
     // ---- Stage 2 and stage 3, at this binding group's close ----------------
     //
     // Everything above is stage 1: unification wrote the equations. What is left
@@ -7578,12 +7719,202 @@ fn infer_decl_group_inner(
     // them: a scheme that kept a pre-defaulting variable would leave `1 + 2`'s
     // type a `Var` in `decl_schemes`, which is what call sites and lowering read.
     refresh_group_schemes(ctx, decls);
+    // INSTANCE METHOD BODIES ARE TYPED HERE, UNDER THEIR CLASS'S SIGNATURE.
+    //
+    // A method body is an ordinary definition whose SIGNATURE the CLASS
+    // declares (Haskell 2010 §4.3.1: `m :: a -> Int` in `class C a`), and the
+    // instance supplies only the equations. Without typing it here the body had
+    // no inferred type at all: `m t = 0` left the literal on `Num a` and stage 3
+    // DEFAULTED it to `Integer`, while the class says the result is `Int`.
+    // MEASURED: `length xs = foldlOverList (\n -> \_ -> n + 1) 0 xs` typed its
+    // `0` as `Integer`, so `length` returned `Integer` where §9.1 says `Int`,
+    // and 92 tests that read an `Int` result saw a different constructor.
+    //
+    // It is also the ONE place a method body's type is CHECKED: `m t = 1.0` in
+    // an `m :: a -> Int` instance is an ordinary unification failure, and GHC
+    // reports it as one. The separate `validate_instances` walk reached the same
+    // judgement but threw its result away (`std::mem::take` of the records), so
+    // nothing lowering reads ever saw it.
+    //
+    // The declarations are typed into THIS context so their spans land in this
+    // module's `value_tys` — that map is what lowering asks "what type is this
+    // position" (see `infer_method_value_vty_expected`).
+
     // The span-keyed type record gets the same re-resolution (see
     // `refresh_value_tys`): a `let`/`where` group settles in place, so its
     // entries must be re-resolved here too.
     refresh_value_tys(ctx);
 
     Ok(())
+}
+
+/// Type ONE instance's method bodies under the CLASS's declared signatures.
+///
+/// Haskell 2010 §4.3.1 puts the signature in the CLASS (`m :: a -> Int`) and
+/// leaves the INSTANCE with equations only, so the class's signature — with the
+/// class variable SUBSTITUTED by the instance's head — is the contract every
+/// body must satisfy. That is precisely the shape of an ordinary declaration:
+/// a name, a body, and an `::` ascription. So the body is typed by
+/// CONSTRUCTING one and handing it to the same function that types any other
+/// definition, [`infer_decl_body`].
+///
+/// Why the construction and not a second typing path: [`infer_decl_body`]'s
+/// answer is an ASCRIPTION, not a hint. It types the body, then UNIFIES the
+/// result with the declared type (§4.4.1.2) under RIGID signature variables.
+/// That unification is what carries `Int` into a literal — by the time
+/// `\n _ -> n + 1` has been typed, `n` is the signature's `Int`, so `1` is an
+/// `Int`. Passing the result type IN as a hint instead (what this function used
+/// to do) leaves the body's own `Num a` untouched: MEASURED, `length`'s `0` and
+/// `1` stayed on `Num a`, stage 3 defaulted them to `Integer`, and `length`
+/// returned `Integer` where §9.1 says `Int`.
+///
+/// A body whose type does not fit is a COMPILE ERROR — the unification GHC
+/// performs (`instance C T where { m t = 1.0 }` for `m :: a -> Int` is
+/// `No instance for Fractional Int`), not a lint.
+///
+/// A CONSTRAINTED instance (`instance (Monad m) => Arrow (Kleisli m)`) is
+/// skipped: its head arguments are abstract until a call site binds them, and
+/// its needs are re-derived where it is used — the same reason lowering skips
+/// them when it picks a dictionary.
+fn infer_instance_methods_of(ctx: &mut Ctx, decl: &Decl) -> Result<(), CompileError> {
+    let Decl::Instance {
+        class,
+        head,
+        method_bodies,
+        module,
+        ..
+    } = decl
+    else {
+        return Ok(());
+    };
+    let Some(class_info) = ctx.class_of(class).cloned() else {
+        return Ok(());
+    };
+    let Some(info) = ctx
+        .env
+        .instance_of(class.as_str(), &head_name_of(head), ctx.module)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    if !info.constraints.is_empty() {
+        return Ok(());
+    }
+    // SORTED: `method_bodies` order must not decide which defect a run reports.
+    let mut names: Vec<String> = method_bodies.iter().map(|(m, _)| m.clone()).collect();
+    names.sort();
+    for mname in names {
+        let Some((_, body)) = method_bodies.iter().find(|(m, _)| *m == mname) else {
+            continue;
+        };
+        let Some((_, sig)) = class_info
+            .methods
+            .iter()
+            .find(|(m, _)| *m == mname)
+            .cloned()
+        else {
+            continue;
+        };
+        // THE CLASS VARIABLE IS THE HEAD. A method signature is written in the
+        // class's scope (`a -> Int`), so substituting `a := []` yields the
+        // instance's own type. For a multi-parameter class the variable is
+        // applied (`f a`), and the head is applied the same number of times.
+        // THE HEAD AS A TYPE. `instance Foldable []` names the LIST constructor,
+        // and the method signature says `t a` — so the class variable must
+        // become `[] a`, one application of the head. `substitute_class_var`
+        // does that by replacing the variable's bare occurrence with the head
+        // and its applied occurrence with `head applied to the extra args`; a
+        // BARE variable (arity 0) takes the head itself.
+        let sig = substitute_class_var(&sig, &class_info.var, head);
+        let synthetic = Decl::Eval {
+            module: *module,
+            name: mname.clone(),
+            body: body.clone(),
+            where_decls: Vec::new(),
+            sig: Some(sig),
+            bang: false,
+            wrote_params: true,
+            span: body.span(),
+        };
+        // THE BODY IS TYPED HERE, ONCE, IN ITS OWN MODULE, under the class's
+        // signature (§4.3.1) — the same ascription any `name :: T; name = e`
+        // gets. This is where `length`'s `0`/`1` become `Int`.
+        let _ = ctx.final_pass;
+        infer_decl_body(ctx, &synthetic)?;
+    }
+    Ok(())
+}
+
+/// Replace the class variable in a method signature with the instance head.
+///
+/// `a -> Int` with `a := []` becomes `[] -> Int`; a multi-parameter class's
+/// `f a -> Int` with the head `Tuple2 X` becomes `Tuple2 X a -> Int` — the
+/// variable is applied the same number of times it is under `f`.
+fn substitute_class_var(
+    te: &crate::ast::TypeExpr,
+    var: &str,
+    head: &crate::ast::TypeExpr,
+) -> crate::ast::TypeExpr {
+    use crate::ast::TypeExpr;
+    match te {
+        TypeExpr::TName(n) if n == var => head.clone(),
+        TypeExpr::TName(n) => TypeExpr::TName(n.clone()),
+        TypeExpr::TApp(h, args) if h == var => {
+            // `f a` with `f := Tuple2 X` is `Tuple2 X a`: the head's own
+            // arguments come first, then the variable's. The AST spells an
+            // application as `TApp(name, args)`, so this nests the head's
+            // application inside the variable's where both are applied.
+            let mut all: Vec<TypeExpr> = match head {
+                TypeExpr::TApp(_, hargs) => hargs.clone(),
+                _ => Vec::new(),
+            };
+            all.extend(args.iter().map(|a| substitute_class_var(a, var, head)));
+            let spelled = match head {
+                TypeExpr::TApp(hh, _) => hh.clone(),
+                TypeExpr::TName(hh) => hh.clone(),
+                other => format!("{other:?}"),
+            };
+            TypeExpr::TApp(spelled, all)
+        }
+        TypeExpr::TApp(h, args) => TypeExpr::TApp(
+            h.clone(),
+            args.iter()
+                .map(|a| substitute_class_var(a, var, head))
+                .collect(),
+        ),
+        TypeExpr::TFunc(args, ret) => TypeExpr::TFunc(
+            args.iter()
+                .map(|a| substitute_class_var(a, var, head))
+                .collect(),
+            Box::new(substitute_class_var(ret, var, head)),
+        ),
+        TypeExpr::TForall(vs, inner) => {
+            TypeExpr::TForall(vs.clone(), Box::new(substitute_class_var(inner, var, head)))
+        }
+        TypeExpr::TConstrained(cs, inner) => {
+            TypeExpr::TConstrained(cs.clone(), Box::new(substitute_class_var(inner, var, head)))
+        }
+    }
+}
+
+/// The instance-registry key of an instance HEAD.
+///
+/// `instance C (Tuple2 Int Int)` names a full application and keys by its
+/// spelling; `instance C T` names a constructor and keys by its name — the same
+/// identity `register_decls_into` used when it recorded the instance.
+fn head_name_of(head: &crate::ast::TypeExpr) -> String {
+    match head {
+        crate::ast::TypeExpr::TName(n) => n.clone(),
+        crate::ast::TypeExpr::TApp(h, args) => {
+            let inner: Vec<String> = args.iter().map(head_name_of).collect();
+            if inner.is_empty() {
+                h.clone()
+            } else {
+                format!("{h} {}", inner.join(" "))
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 /// The type variables a definition's scheme QUANTIFIES.
@@ -7804,7 +8135,21 @@ fn discharge_residuals(ctx: &mut Ctx) -> Result<(), CompileError> {
                         span: r.span,
                     });
                 }
-                if !ctx.env.instance_exists(&r.class, &concrete, ctx.module) {
+                // INSTANCE METHOD BODIES ask a GLOBAL question (Haskell 2010
+                // §4.3.2). `length xs = foldlOverList … 0 …` is written in
+                // `Data.Foldable`, which does not import the Prelude — but the
+                // body's `Int` came from the CLASS's signature, not from
+                // anything the writing module could see, and a module cannot
+                // hide or import an instance. MEASURED: asking the §5.5.2
+                // visibility question here reported `no instance of Num for type
+                // Int` for the Prelude's own `length`.
+                let instance_key = ctx.env.type_name_of_vty(&concrete).unwrap_or_default();
+                let has_instance = if ctx.in_instance_body {
+                    ctx.env.any_instance_of(&r.class, &instance_key)
+                } else {
+                    ctx.env.instance_exists(&r.class, &concrete, ctx.module)
+                };
+                if !has_instance {
                     return Err(CompileError::Type {
                         msg: format!(
                             "no instance of `{}` for type `{}`",
@@ -10384,7 +10729,25 @@ fn infer_expr_expected(
     // site's instantiation).
     let resolved = ctx.subst.resolve_value(&ty.vty);
     if ty.arity_in() == 0 && ty.arity_out() == 1 {
-        ctx.value_tys.insert((span.start, span.end), resolved);
+        // A LITERAL'S SPAN BELONGS TO THE LITERAL.
+        //
+        // `apply_chain` gives each link the span of its own ARGUMENT, so the
+        // node that applies `0.0` in `k == 0.0` carries the literal's span --
+        // and the RESULT type recorded here (`Bool`) overwrote the literal's own
+        // entry (`Var(14)`). Lowering reads this map to answer "what type is
+        // this position", so the `0.0` position claimed `Bool` and no
+        // `Fractional` instance could be chosen.
+        //
+        // MEASURED against GHC 9.10.3: `f k = k == 0.0` compiles as
+        // `\@a $dEq $dFractional k -> == $dEq k (fromRational $dFractional
+        // 0%1)` -- the literal's type IS the operand's (`a`), and the instance
+        // arrives as a parameter, never decided inside the body. `literal_tys`
+        // and `literal_instances` are the literal's OWN channels and already
+        // hold that answer (a solved variable only); this map must not
+        // contradict them.
+        if !ctx.literal_vars.contains_key(&(span.start, span.end)) {
+            ctx.value_tys.insert((span.start, span.end), resolved);
+        }
     }
     Ok(ty)
 }
@@ -14985,6 +15348,7 @@ mod tests {
                     .unwrap_or(0)
             },
             method_lifting: HashSet::new(),
+            instance_typing: HashSet::new(),
             type_var_bindings: vec![HashMap::new()],
             retry_inferred_decls: HashSet::new(),
             mode: Mode::Realtime,

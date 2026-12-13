@@ -1647,8 +1647,31 @@ impl<'a> Lowerer<'a> {
     /// `decl_schemes` remains as a fallback for a Lowerer built without the
     /// module-graph record (a hand-seeded unit fixture); every production path
     /// has the record, so the fallback is the exception, not the rule.
+    /// The scheme of `name`, read through the module that DECLARES it.
+    ///
+    /// A bare name is an identity only inside the module that wrote it: rill's
+    /// `Lowerer` lowers ONE module's text, but that text may INLINE a body from
+    /// another module `m` (§5.5.2 — the reference's qualifier is the scope its
+    /// free names resolve in). Asking `self.module` for such a name is asking the
+    /// wrong module, and the answer is `None`.
+    ///
+    /// MEASURED, and the defect this fixes: lowering `Data.Foldable`'s
+    /// `foldlOverList` from a program in `Test` asked `Test` for the scheme and
+    /// got NOTHING, so its parameters fell back to `Double` — `f` was typed as a
+    /// number, `f acc y` became an arithmetic application, the recursive call
+    /// lost its arguments, and the program answered `Cons(2.0, Nil)` instead of
+    /// the fold. The scheme WAS there, in module 5, and correct:
+    /// `(a -> b -> a) -> a -> [b] -> a`.
+    ///
+    /// The fallback chain is the same one every other qualified lookup uses:
+    /// the module the caller asks, then the DECLARING module, then the flat
+    /// map (a hand-seeded unit fixture has no module graph).
     fn scheme_of(&self, name: &str) -> Option<&crate::types::ty::Scheme> {
-        self.scheme_of_from(name, self.module)
+        if let Some(s) = self.scheme_of_from(name, self.module) {
+            return Some(s);
+        }
+        let declaring = self.env.declaring_module_of_any(name, self.module)?;
+        self.scheme_of_from(name, declaring)
     }
 
     /// [`Self::scheme_of`] with a QUALIFIER: an inlined body's definition is
@@ -13334,7 +13357,28 @@ impl<'a> Lowerer<'a> {
     /// standalone-track pass, and it is fixed THERE (`materialize` skips a
     /// declaration whose scheme is not concrete).
     fn is_shared_cell_def(&self, name: &str) -> bool {
-        match self.lookup(name, self.module).cloned() {
+        // THE DECLARATION MAY LIVE IN ANOTHER MODULE, and its identity is
+        // `(module, name)` (§5.5.2) — so "not declared HERE" is not "not
+        // declared". A body inlined from an imported module (`foldlOverList` from
+        // `Data.Foldable`) names definitions of ITS OWN module, and those are
+        // exactly as shareable as a local one.
+        //
+        // MEASURED, and the defect this fixes: with only `self.module`,
+        // `foldlOverList` answered `false`, so `emit_env_snapshot` created a
+        // FRESH binding cell for its self-reference instead of using the shared
+        // one. The entry block then bound TWO cells (0 and 1), the closure
+        // captured cell 1, and nothing ever wrote it — the recursive call read an
+        // UNINITIALISED cell, so `foldlOverList f acc xs` produced `xs`'s tail
+        // (`Cons(2.0, Nil)`) instead of the fold. The same body written in the
+        // program's own module worked, which is what made this look like a
+        // difference in the METHOD rather than in this lookup.
+        let declaring = self
+            .lookup(name, self.module)
+            .is_none()
+            .then(|| self.env.declaring_module_of_any(name, self.module))
+            .flatten()
+            .unwrap_or(self.module);
+        match self.lookup(name, declaring).cloned() {
             Some(decl @ Decl::Eval { .. }) => {
                 decl.arity() > 0 || self.recursive_locals.contains(name)
             }

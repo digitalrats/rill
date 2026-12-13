@@ -950,6 +950,12 @@ pub struct ModuleInfo {
     /// Keys are source spans, so entries from different modules cannot collide:
     /// each module is its own text.
     pub value_tys: std::collections::HashMap<(usize, usize), ValueTy>,
+    /// The type each LITERAL in this module's text was given, keyed by span.
+    ///
+    /// A literal's type decides its representation, and a span names exactly one
+    /// module's source text — so the module that WROTE the literal is the
+    /// authority, and a caller that inlines the body must not restate it.
+    pub literal_tys: std::collections::HashMap<(usize, usize), ValueTy>,
     /// The COMPILED form of a body, keyed by its index in [`Self::bodies`].
     ///
     /// `bodies` stays the text every [`Span`](crate::error::Span) points at: the
@@ -8177,6 +8183,7 @@ impl TypeEnv {
                 import_specs: HashMap::new(),
                 bodies: Vec::new(),
                 value_tys: std::collections::HashMap::new(),
+                literal_tys: std::collections::HashMap::new(),
                 values: HashMap::new(),
                 reduced: HashMap::new(),
             },

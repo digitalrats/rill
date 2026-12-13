@@ -47,17 +47,25 @@ fn run(src: &str) -> WorldState<f32, 256> {
 
 #[test]
 fn typeclass_method_resolves_at_compile_time() {
-    // `probe: a` declares the method over the class variable. `probe f = f` is
-    // the Double instance's identity body: `probe (1.0 :: Double)` resolves to
-    // it, binds `f := 1.0`, and the value output is Double(1.0). If resolution
-    // did not happen (or the param binding were lost), the call could not
-    // compile.
+    // `probe :: a -> a` declares the method over the class variable. `probe f
+    // = f` is the Double instance's identity body: `probe (1.0 :: Double)`
+    // resolves to it, binds `f := 1.0`, and the value output is Double(1.0). If
+    // resolution did not happen (or the param binding were lost), the call
+    // could not compile.
+    //
+    // THE ARITY MATTERS, and GHC 9.10.3 measures why: the same body under a
+    // NULLARY signature (`probe :: a`) is `Couldn't match expected type
+    // 'Double' with actual type 't0 -> t0': the equation for 'probe' has one
+    // visible argument, but its type 'Double' has none` — an instance body is
+    // checked AGAINST the class's signature (§4.3.1), so a signature with no
+    // arrow cannot take a parameter. This test stated the nullary form with a
+    // one-argument body, which is the program GHC rejects.
     //
     // The argument is ANNOTATED because `Probe` is a user class: an unpinned
     // literal stays ambiguous, as Haskell 2010 §4.3.4 defaults only the
     // Prelude's class set (GHC 9.10.3: `Ambiguous type variable`).
     let src = r#"
-        class Probe a where { probe :: a; }
+        class Probe a where { probe :: a -> a; }
         instance Probe Double where { probe f = f; }
         probe = probe (1.0 :: Double);
     "#;

@@ -226,6 +226,7 @@ pub fn module_info(name: &str, imports: Vec<ModuleId>) -> ModuleInfo {
         export_members: Vec::new(),
         bodies: Vec::new(),
         value_tys: std::collections::HashMap::new(),
+        literal_tys: std::collections::HashMap::new(),
         values: std::collections::HashMap::new(),
         reduced: std::collections::HashMap::new(),
     }

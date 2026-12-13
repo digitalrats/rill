@@ -68,6 +68,13 @@ pub struct ModuleOut {
     /// The keys are source spans, so two modules can only collide on text they
     /// share — and they do not share text (each module is its own source).
     pub value_tys: std::collections::HashMap<(usize, usize), crate::types::ty::ValueTy>,
+    /// The type each LITERAL in this module's text was given, keyed by span.
+    ///
+    /// A literal's type DECIDES its representation (`I# 0#` versus `IS 0#`), and
+    /// a span names exactly one module's characters — so the module that wrote
+    /// the literal is the authority. Published here so an applying module's
+    /// inlined copy cannot override the owner's answer with a default.
+    pub literal_tys: std::collections::HashMap<(usize, usize), crate::types::ty::ValueTy>,
 }
 
 impl TyCtxt {
