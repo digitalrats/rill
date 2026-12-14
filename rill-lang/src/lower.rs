@@ -13461,7 +13461,28 @@ impl<'a> Lowerer<'a> {
             // `(\ys -> foldl cat2 "Z" ["1"]) ["x"]` in `q1 xs = …` gave `""`
             // where `xs`-less top-level `foldl cat2 "Z" ["1"]` gave `"Z1"`.
             // The question is about ONE name, not about being in a fragment.
-            let in_fragment = self.fragment_captures.iter().any(|(f, _)| f == name);
+            // A name IS local to this frame when this fragment CAPTURES it or a
+            // value scope BINDS it. The other names are compiled in THIS frame's
+            // anchor space, where `anchor_cell`'s register is valid.
+            //
+            // The old check asked "does ANY enclosing fragment have ANY
+            // capture", which made a self-recursive anchor compiled inside a
+            // fragment (`q1`'s body calling `foldlOverList`) take the fresh-cell
+            // branch: it bound a second cell and captured THAT, while the
+            // anchor's `WriteCell` wrote the first — so the recursive closure
+            // read an uninitialised cell and the fold answered its seed.
+            // MEASURED: `(\ys -> foldl cat2 "Z" ["1"]) ["x"]` in `q1 xs = …`
+            // gave `""` where the top-level call gave `"Z1"`.
+            //
+            // The question is about ONE NAME, not about being in a fragment —
+            // AND IT MUST ASK ABOUT LOCALS TOO. `foldlOverList f acc xs` binds a
+            // parameter named `f`, which is also the name of a top-level
+            // declaration (`f :: [Int] -> Int` in a test): asking only
+            // `fragment_captures` sent that `f` to `anchor_cell`, the TOP-LEVEL
+            // `f`'s cell, instead of the local parameter — measured as
+            // `length [1, 2]` answering 0 when the caller was named `f`.
+            let in_fragment = self.fragment_captures.iter().any(|(f, _)| f == name)
+                || self.value_locals.iter().any(|s| s.contains_key(name));
             let is_shared_here =
                 self.policy.allow_cycles && self.is_shared_cell_def(name) && !in_fragment;
             if self_name == Some(name.as_str()) {
