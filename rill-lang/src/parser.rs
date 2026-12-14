@@ -3829,9 +3829,8 @@ impl<'a> Parser<'a> {
                 // (see the comment on the empty-list branch above).
                 let span = self.span_from(start);
                 // Build right to left: the tail is `Ref("[]")`, and each element
-                // wraps it in `cons`. The span of a link is its own ARGUMENT's
-                // (`apply_chain` documents why), so each element keeps the
-                // position inference recorded it at.
+                // wraps it in `cons`. Each link's span covers callee and
+                // argument (`apply_chain` documents why).
                 let mut acc =
                     Expr::Ref(crate::types::ty::LIST_TY.to_string(), self.module_id, span);
                 for elem in elems.into_iter().rev() {

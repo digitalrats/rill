@@ -658,20 +658,27 @@ impl Expr {
         };
         let mut chain = Expr::apply(name, first, owner, span);
         for a in it {
-            // THE SPAN OF A LINK IS ITS OWN ARGUMENT'S, not the whole
-            // expression's. Inference records what a POSITION is by the span it
-            // was visited at, and the outer `Apply` of a chain IS the
-            // application of that last argument — so `f a b`'s outer node is
-            // spanned at `b`. Giving every link the whole expression's span made
-            // a later lookup miss: measured on `readArray a 1`, where the
-            // recorded `Ix` selection for `index b ix` was keyed at the argument
-            // and the node carried the call's span instead, so the `Ix`
-            // instance was never found ("no instance of `Ix` for type `Tuple2`").
-            let arg_span = a.span();
+            // A LINK'S SPAN COVERS CALLEE AND ARGUMENT — never just the
+            // argument, and never the whole enclosing expression.
+            //
+            // It used to be the ARGUMENT's span alone ("so the outer node is
+            // spanned at `b`"), which gave an `Apply` and its argument the SAME
+            // key in inference's `value_tys` map (keyed by span). When the
+            // argument was a lambda, the application's RESULT type overwrote
+            // the lambda's own: MEASURED on `ixmap bounds (\p -> (snd p, fst
+            // p)) a`, the lambda and the Apply both sat at (54,72), the Apply
+            // recorded `(Array (Integer,Integer) Double) -> Array (...)` over
+            // the lambda's `(Integer,Integer) -> (Integer,Integer)`, and
+            // lowering bound the index `i` to the ARRAY — `no instance of Ix
+            // for type Array (Tuple2 Integer Integer) Double`. Whole-expression
+            // spans were the earlier bug in the other direction (`readArray a
+            // 1`, where the selection was keyed at the argument). The merge is
+            // distinct from BOTH the argument and the callee.
+            let link_span = chain.span().merge(a.span());
             chain = Expr::Apply {
                 callee: Box::new(chain),
                 arg: Box::new(a),
-                span: arg_span,
+                span: link_span,
             };
         }
         chain
@@ -692,13 +699,13 @@ impl Expr {
             span,
         };
         for a in it {
-            // A link's span is its own argument's, for the same reason as
-            // [`Self::apply_chain`].
-            let arg_span = a.span();
+            // A link's span covers callee and argument, for the same reason
+            // as [`Self::apply_chain`].
+            let link_span = chain.span().merge(a.span());
             chain = Expr::Apply {
                 callee: Box::new(chain),
                 arg: Box::new(a),
-                span: arg_span,
+                span: link_span,
             };
         }
         chain
