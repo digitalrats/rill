@@ -252,13 +252,13 @@ fn foreign_fn_types_as_signal_arrow() {
 
 #[test]
 fn foreign_fn_wrong_arity_is_error() {
-    // `onepole` takes 1 scalar + 1 signal = 2 args. Supplying a SECOND scalar is
-    // a type error: the declaration has no slot for it. (A trailing run of
-    // omitted SIGNALS is still a legal partial application, so omitting the
-    // signal is not the arity error — supplying an extra scalar is.)
+    // `onepole` takes 1 scalar + 1 signal = 2 args. Supplying a THIRD argument
+    // is the over-application: the surplus meets the result, which is not a
+    // function. (Supplying a scalar in the signal slot is a separate mismatch —
+    // `Double` vs `FixedBuffer Double` — and is not the arity error.)
     let src = r"
         foreign onepole : Double -> FixedBuffer Double -> FixedBuffer Double;
-        main = onepole 200.0 0.7 (square 0.0 1.0 0.0);
+        main = onepole 200.0 (bufferFromDouble 0.7) (bufferFromDouble 0.5);
     ";
     let toks = crate::lexer::tokenize(src).unwrap();
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
@@ -274,7 +274,8 @@ fn foreign_fn_wrong_arity_is_error() {
             let msg = e.to_string();
             assert!(
                 msg.contains("more arguments than its type takes")
-                    || msg.contains("expects at most 2"),
+                    || msg.contains("expects at most 2")
+                    || msg.contains("must be a function value"),
                 "expected the over-application diagnostic, got: {msg}"
             );
         }

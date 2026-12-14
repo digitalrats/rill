@@ -18052,9 +18052,13 @@ mod tests {
 
     #[test]
     fn gain_lowers_to_const_and_mul() {
+        // The scalar operand reaches the buffer through its NAMED constructor:
+        // `FixedBuffer Double` has no `Num` instance, so a bare `Double` literal
+        // in that position is a type error (Haskell 2010 has no coercion from
+        // `Double` into a buffer).
         let ir = ir_of(
             r"module Test where
-entry = bufferMul (sine 440.0 1.0 0.0) 0.5;",
+entry = bufferMul (sine 440.0 1.0 0.0) (bufferFromDouble 0.5);",
         );
         assert!(has_instr(&ir, |i| matches!(
             i,

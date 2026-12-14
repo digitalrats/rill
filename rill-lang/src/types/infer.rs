@@ -1231,32 +1231,7 @@ fn infer_method_under_given(
         || ValueTy::Var(ctx.bump()),
     );
     let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
-    apply_args_curried(ctx, &param_tys, &ret, args, span, "method", ArgUnify::Exact)
-}
-
-/// How [`apply_args_curried`] unifies one argument against its parameter.
-///
-/// The distinction is a property of the CALL, not of the application rule.
-/// Two call families read a numeric LITERAL in a `Buffer` parameter position as
-/// that buffer's constant — the spelling lowering's `buffer_operand` emits:
-/// an operator/method operand (`sine 440.0 0.5 0.0 * 0.5`, where `0.5` fills
-/// the block) and a foreign builtin's signal slot (`arrayFromBuffer 1`, where
-/// `1` is the block's constant). Both are Haskell 2010 §6.4.1
-/// `fromInteger`-polymorphism: the literal takes the type its position demands.
-///
-/// Every OTHER application demands the argument inhabit the parameter exactly,
-/// and `((\b -> b) 1.0) :: Buffer` is rejected as GHC rejects it — a
-/// non-literal does NOT widen into a `Buffer` anywhere. Carrying the choice as
-/// a parameter keeps the shared rule's arity/currying judgement in ONE place.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ArgUnify {
-    /// The argument's type must be the parameter's type, exactly
-    /// ([`unify_value`]).
-    Exact,
-    /// A numeric literal in a `Buffer` parameter position is that buffer's
-    /// constant ([`literal_fills_buffer`]) — the operator/method path and the
-    /// builtin signature catalog.
-    BufferConstant,
+    apply_args_curried(ctx, &param_tys, &ret, args, span, "method")
 }
 
 /// THE application rule's ARITY judgement, split out so a caller can reject a
@@ -1337,7 +1312,6 @@ fn apply_args_curried(
     args: &[Expr],
     span: Span,
     what: &str,
-    rule: ArgUnify,
 ) -> Result<ArrowTy, CompileError> {
     // ARITY IS NOT A SEPARATE JUDGEMENT. Haskell 2010 §4.3.3 makes application
     // curried, so `(f a b) c` is "apply `f a b`, then apply the result to `c`" —
@@ -1374,32 +1348,7 @@ fn apply_args_curried(
                 }
             }
         }
-        // A NUMERIC LITERAL IN A BUFFER POSITION IS THE BUFFER'S ELEMENT.
-        //
-        // `bufferMul b 0.5` declares `bufferMul :: FixedBuffer Double ->
-        // FixedBuffer Double -> FixedBuffer Double`, and the scalar operand is
-        // legal because lowering's `buffer_operand` FILLS the block with it. The
-        // literal must therefore be typed as the ELEMENT (`Double`), not as the
-        // buffer: typing it against `FixedBuffer Double` gives it a
-        // `Fractional (FixedBuffer Double)` demand, and no such instance exists
-        // (and must not — a buffer is not a number, so `(+)`'s "fresh value"
-        // contract cannot hold for it).
-        //
-        // MEASURED before this: `bufferMul (sine …) 0.5` failed with "no
-        // instance of `Fractional` for type `FixedBuffer Double`" while
-        // `bufferMul (sine …) (sine …)` compiled, so the scalar form was simply
-        // unreachable.
-        let elem_expected = |pt: &ValueTy| -> Option<ValueTy> {
-            let pt = ctx.subst.resolve_value(pt);
-            pt.buffer_element_ty(&ctx.env).cloned()
-        };
-        let lit_expected: Option<ValueTy> = match a {
-            Expr::IntegerLit(..) | Expr::FractionalLit(..) if rule == ArgUnify::BufferConstant => {
-                elem_expected(pt).or_else(|| Some(pt.clone()))
-            }
-            _ => Some(pt.clone()),
-        };
-        let at = infer_method_value_vty_expected(ctx, a, "argument", lit_expected)?;
+        let at = infer_method_value_vty_expected(ctx, a, "argument", Some(pt.clone()))?;
         // A LITERAL argument's class variable is its `fromInteger` /
         // `fromRational` target, and this unification just decided it. Record
         // the decision AT ITS OWN SPAN so lowering converts the exact payload to
@@ -1411,26 +1360,15 @@ fn apply_args_curried(
         if let Expr::IntegerLit(..) | Expr::FractionalLit(..) = a {
             record_literal_instance(ctx, a.span());
         }
-        match rule {
-            // An ordinary application: the argument must inhabit the parameter,
-            // exactly. In particular a numeric literal does NOT widen into a
-            // `Buffer` parameter here (`((\b -> b) 1.0) :: Buffer` is rejected,
-            // as GHC rejects it). The argument's own type is the LEFT operand so
-            // the diagnostic reads "cannot unify value type Double with Int" —
-            // the mismatch's subject first, as every routed site reported it.
-            ArgUnify::Exact => unify_value(&ctx.env, &at, pt, &mut ctx.subst, a.span())?,
-            // A `Buffer`-constant position: a numeric literal here is the
-            // buffer's constant, exactly what lowering's `buffer_operand`
-            // emits (`sine 440.0 0.5 0.0 * 0.5`, `arrayFromBuffer 1`). The
-            // ARGUMENT stays the left operand, so the diagnostic keeps each
-            // caller's `cannot unify value type Double with Int` ordering.
-            ArgUnify::BufferConstant => {
-                if literal_fills_buffer(ctx, pt, &at, a) {
-                    continue;
-                }
-                unify_value(&ctx.env, &at, pt, &mut ctx.subst, a.span())?;
-            }
-        }
+        // An ordinary application: the argument must inhabit the parameter,
+        // exactly. In particular a numeric literal does NOT widen into a
+        // `Buffer` parameter — `FixedBuffer Double` has no `Num`/`Fractional`
+        // instance, so `bufferMul b 0.5` is the type error GHC reports; the
+        // conversion has a name of its own (`bufferFromDouble 0.5`). The
+        // argument's own type is the LEFT operand so the diagnostic reads
+        // "cannot unify value type Double with Int" — the mismatch's subject
+        // first, as every routed site reported it.
+        unify_value(&ctx.env, &at, pt, &mut ctx.subst, a.span())?;
     }
     // A partial application keeps the remaining parameters as a function value
     // (Haskell 2010 §4.3.3); a full application yields the result. Both are
@@ -2601,21 +2539,6 @@ fn infer_method_value_vty_expected(
         },
         vty => Ok(vty.clone()),
     }
-}
-
-/// The literal carve-out both `Buffer`-constant positions share: a numeric
-/// LITERAL in a `Buffer` parameter position is that buffer's constant, exactly
-/// what lowering's `buffer_operand` emits. Haskell 2010 §6.4.1
-/// `fromInteger`-polymorphism, read against the `Buffer` the position demands.
-///
-/// The rule is deliberately NARROW — only a LITERAL, and only when the parameter
-/// is a `Buffer`. A non-literal never widens into a `Buffer`
-/// (`((\b -> b) 1.0) :: Buffer` is rejected, as GHC rejects it), and a literal
-/// never stands in for a different SCALAR type (`1 == 1.0` stays an error).
-fn literal_fills_buffer(ctx: &Ctx, param: &ValueTy, actual: &ValueTy, arg: &Expr) -> bool {
-    matches!(arg, Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _))
-        && ctx.subst.resolve_value(param).is_buffer(&ctx.env)
-        && !ctx.subst.resolve_value(actual).is_buffer(&ctx.env)
 }
 
 /// Whether `e` is a bare reference to a nullary method of `class_name` (e.g./// `mempty` in `mappend xs mempty`) — such an argument resolves by the selector
@@ -10982,15 +10905,7 @@ fn infer_ref_owned(
                     let param_tys = first;
                     let ret = ret.unwrap_or_else(|| resolved_exp.clone());
                     let what = format!("method `{name}` of `{class_name}`");
-                    return apply_args_curried(
-                        ctx,
-                        &param_tys,
-                        &ret,
-                        &[],
-                        span,
-                        &what,
-                        ArgUnify::Exact,
-                    );
+                    return apply_args_curried(ctx, &param_tys, &ret, &[], span, &what);
                 } else {
                     match method_dispatch_key(
                         &ctx.env,
@@ -11045,15 +10960,7 @@ fn infer_ref_owned(
                     );
                     let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
                     let what = format!("method `{name}` of `{class_name}`");
-                    return apply_args_curried(
-                        ctx,
-                        &param_tys,
-                        &ret,
-                        &[],
-                        span,
-                        &what,
-                        ArgUnify::Exact,
-                    );
+                    return apply_args_curried(ctx, &param_tys, &ret, &[], span, &what);
                 }
                 let (_, params, body) = match ctx.env.resolve_method(name, ty_name.as_str(), from) {
                     Some(r) => r,
@@ -11152,15 +11059,7 @@ fn infer_ref_owned(
                         );
                         let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
                         let what = format!("method `{name}` of `{class_name}`");
-                        return apply_args_curried(
-                            ctx,
-                            &param_tys,
-                            &ret,
-                            &[],
-                            span,
-                            &what,
-                            ArgUnify::Exact,
-                        );
+                        return apply_args_curried(ctx, &param_tys, &ret, &[], span, &what);
                     }
                     let (_, params, body) =
                         match ctx.env.resolve_method(name, ty_name.as_str(), from) {
@@ -11217,15 +11116,7 @@ fn infer_ref_owned(
                     // function-shaped one is the unapplied arrow.
                     if let Some(ret) = ret_ty {
                         let what = format!("method `{name}` of `{class_name}`");
-                        return apply_args_curried(
-                            ctx,
-                            &arg_tys,
-                            &ret,
-                            &[],
-                            span,
-                            &what,
-                            ArgUnify::Exact,
-                        );
+                        return apply_args_curried(ctx, &arg_tys, &ret, &[], span, &what);
                     }
                     return Ok(ArrowTy::value_channel(
                         arg_tys
@@ -11291,7 +11182,7 @@ fn infer_ref_inner_owned(
         // unbuildable (`Maybe a` "is not a function").
         let (params, ret) = sum_ctor_scheme_from(ctx, &owner, name, owner_module);
         let what = format!("constructor `{name}`");
-        return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
+        return apply_args_curried(ctx, &params, &ret, &[], span, &what);
     }
     // Data-type names are checked before builtins/user decls: `Point` (record
     // type) is a value channel.
@@ -11320,7 +11211,7 @@ fn infer_ref_inner_owned(
                 // because the reference resolved back to itself.
                 let (params, ret) = sum_ctor_scheme_from(ctx, name, name, from);
                 let what = format!("constructor `{name}`");
-                return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
+                return apply_args_curried(ctx, &params, &ret, &[], span, &what);
             }
             DataInfo::Data(ctors) if ctors.is_empty() => {
                 return Err(CompileError::Type {
@@ -11386,7 +11277,7 @@ fn infer_ref_inner_owned(
         // for the prelude's `Just`, giving a zero-payload scheme).
         let (params, ret) = sum_ctor_scheme_from(ctx, &sum_name, name, owner_module);
         let what = format!("constructor `{name}`");
-        return apply_args_curried(ctx, &params, &ret, &[], span, &what, ArgUnify::Exact);
+        return apply_args_curried(ctx, &params, &ret, &[], span, &what);
     }
     // A bare typeclass method reference is an unapplied method call: `show`
     // needs an argument to select the instance. User definitions shadow class
@@ -11436,15 +11327,7 @@ fn infer_ref_inner_owned(
                 );
                 let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
                 let what = format!("method `{name}` of `{class_name}`");
-                return apply_args_curried(
-                    ctx,
-                    &param_tys,
-                    &ret,
-                    &[],
-                    span,
-                    &what,
-                    ArgUnify::Exact,
-                );
+                return apply_args_curried(ctx, &param_tys, &ret, &[], span, &what);
             }
             return Err(CompileError::Type {
                 msg: format!("method `{name}` of `{class_name}` requires an argument"),
@@ -12109,15 +11992,7 @@ fn infer_apply_expr(
         }
     };
     let ret = ret_tys.clone();
-    apply_args_curried(
-        ctx,
-        &arg_tys,
-        &ret,
-        args,
-        span,
-        "expression",
-        ArgUnify::Exact,
-    )
+    apply_args_curried(ctx, &arg_tys, &ret, args, span, "expression")
 }
 
 /// Unify an application's RESULT type with the caller's expected type before the
@@ -12256,7 +12131,7 @@ fn infer_constrained_apply(
         });
     }
     let ret = ctx.subst.resolve_value(&ret_ty);
-    let at = apply_args_curried(ctx, &param_tys, &ret, args, span, &what, ArgUnify::Exact)?;
+    let at = apply_args_curried(ctx, &param_tys, &ret, args, span, &what)?;
     let bindings: HashMap<String, ValueTy> = vars
         .iter()
         .map(|(k, v)| (k.clone(), ctx.subst.resolve_value(v)))
@@ -12764,24 +12639,12 @@ fn infer_apply_impl_scoped(
         // (fromInteger 2)`) its instance: `fromInteger : Int -> a` has nothing
         // in its own arguments to solve `a`.
         //
-        // A `Buffer` parameter is a buffer-CONSTANT position (a foreign
-        // builtin's signal slot): a numeric literal there is the block's
-        // constant, Haskell 2010 §6.4.1 `fromInteger`-polymorphism read against
-        // the `Buffer` the slot demands (`arrayFromBuffer 1`, `lowpass 1000.0
-        // 0.7 1.0`). That is the same rule the operator/method path applies, and
-        // it is why the catalog passes `BufferConstant` rather than `Exact`.
-        // It does NOT widen a non-literal: `((\b -> b) 1.0) :: Buffer` stays
-        // rejected at whichever site applies it.
+        // A `Buffer` parameter is an ordinary argument position: a numeric
+        // literal there does NOT fill the block, because `FixedBuffer Double`
+        // has no `Num`/`Fractional` instance — the conversion has a name
+        // (`bufferFromDouble`), exactly as GHC requires.
         let what = format!("`{name}`");
-        return apply_args_curried(
-            ctx,
-            &param_tys,
-            &ret_ty,
-            args,
-            span,
-            &what,
-            ArgUnify::BufferConstant,
-        );
+        return apply_args_curried(ctx, &param_tys, &ret_ty, args, span, &what);
     }
     if name == "not" {
         if args.len() != 1 {
@@ -13118,7 +12981,7 @@ fn infer_apply_impl_scoped(
         // the scrutinee to `arity`, so the arities must agree).
         let (params, ret) = sum_ctor_scheme_from(ctx, &sum_name, name, owner_module);
         let what = format!("constructor `{name}`");
-        return apply_args_curried(ctx, &params, &ret, args, span, &what, ArgUnify::Exact);
+        return apply_args_curried(ctx, &params, &ret, args, span, &what);
     }
     // Class method call: `show x` resolves at compile time to the instance
     // of the class declaring `show` for the concrete type of `x` (v1 requires
@@ -13358,15 +13221,7 @@ fn infer_apply_impl_scoped(
                     }
                     let ret_ty = ret.unwrap_or_else(|| ctx.fresh_vty());
                     let what = format!("method `{name}` of `{class_name}`");
-                    return apply_args_curried(
-                        ctx,
-                        &param_tys,
-                        &ret_ty,
-                        args,
-                        span,
-                        &what,
-                        ArgUnify::Exact,
-                    );
+                    return apply_args_curried(ctx, &param_tys, &ret_ty, args, span, &what);
                 };
                 // An expectation that is still a VARIABLE is not a failure: it
                 // is the ordinary mid-inference state (Haskell 2010 §4.3.4).
@@ -13457,27 +13312,11 @@ fn infer_apply_impl_scoped(
                             .cloned()
                             .unwrap_or_else(|| ctx.fresh_vty());
                         let what = format!("method `{name}` of `{class_name}`");
-                        return apply_args_curried(
-                            ctx,
-                            &param_tys,
-                            &value_ty,
-                            args,
-                            span,
-                            &what,
-                            ArgUnify::Exact,
-                        );
+                        return apply_args_curried(ctx, &param_tys, &value_ty, args, span, &what);
                     }
                     let ret_ty = ret.unwrap_or_else(|| ctx.fresh_vty());
                     let what = format!("method `{name}` of `{class_name}`");
-                    return apply_args_curried(
-                        ctx,
-                        &param_tys,
-                        &ret_ty,
-                        args,
-                        span,
-                        &what,
-                        ArgUnify::Exact,
-                    );
+                    return apply_args_curried(ctx, &param_tys, &ret_ty, args, span, &what);
                 }
                 let Some((ty_name, cv_subst)) = method_dispatch_key(
                     &ctx.env,
@@ -13565,15 +13404,7 @@ fn infer_apply_impl_scoped(
                     );
                     let ret_ty = ret.unwrap_or_else(|| ctx.fresh_vty());
                     let what = format!("method `{name}` of `{class_name}`");
-                    return apply_args_curried(
-                        ctx,
-                        &sig_param_tys,
-                        &ret_ty,
-                        args,
-                        span,
-                        &what,
-                        ArgUnify::Exact,
-                    );
+                    return apply_args_curried(ctx, &sig_param_tys, &ret_ty, args, span, &what);
                 }
                 let (_, params, body) = match ctx.env.resolve_method(
                     name,
@@ -13728,15 +13559,7 @@ fn infer_apply_impl_scoped(
                         let _ = unify_value(&ctx.env, &expected_ret, &exp, &mut ctx.subst, span);
                     }
                     let what = format!("method `{name}` of `{class_name}`");
-                    return apply_args_curried(
-                        ctx,
-                        &param_tys,
-                        &ret_ty,
-                        args,
-                        span,
-                        &what,
-                        ArgUnify::Exact,
-                    );
+                    return apply_args_curried(ctx, &param_tys, &ret_ty, args, span, &what);
                 }
                 let _ = primitive;
                 // Selector: the argument whose signature type mentions the class
@@ -13918,15 +13741,7 @@ fn infer_apply_impl_scoped(
                     // Unifying every operand with the (abstract) class variable
                     // is what makes a MIXED pair a stage-1 error here instead of
                     // a silent cross-kind comparison.
-                    let at = apply_args_curried(
-                        ctx,
-                        &param_tys,
-                        &ret,
-                        args,
-                        span,
-                        &what,
-                        ArgUnify::Exact,
-                    )?;
+                    let at = apply_args_curried(ctx, &param_tys, &ret, args, span, &what)?;
                     // Record the ambiguity for stages 2 and 3. The CLASS variable
                     // is what these stages resolve — `apply_args_curried` unified
                     // it with the operands, so its resolved id IS the shared
@@ -14046,15 +13861,7 @@ fn infer_apply_impl_scoped(
                     // whole remaining signature).
                     let ret = ret.unwrap_or_else(|| ctx.fresh_vty());
                     let what = format!("method `{name}` of `{class_name}`");
-                    let at = apply_args_curried(
-                        ctx,
-                        &param_tys,
-                        &ret,
-                        args,
-                        span,
-                        &what,
-                        ArgUnify::BufferConstant,
-                    )?;
+                    let at = apply_args_curried(ctx, &param_tys, &ret, args, span, &what)?;
                     // The call's RESULT is its class variable (`(+), (*), (==)`
                     // all return `a`), so an expectation on the whole expression
                     // constrains that SAME variable — and therefore every
@@ -14214,15 +14021,7 @@ fn infer_apply_impl_scoped(
                 );
                 let ret_ty = ret.unwrap_or_else(|| ctx.fresh_vty());
                 let what = format!("method `{name}` of `{class_name}`");
-                return apply_args_curried(
-                    ctx,
-                    &param_tys,
-                    &ret_ty,
-                    args,
-                    span,
-                    &what,
-                    ArgUnify::Exact,
-                );
+                return apply_args_curried(ctx, &param_tys, &ret_ty, args, span, &what);
             }
             // Phase 1: infer the container argument and resolve the constructor.
             // The container arg may itself be a result-directed method call
@@ -14552,7 +14351,6 @@ fn infer_apply_impl_scoped(
                 args,
                 span,
                 &what,
-                ArgUnify::Exact,
             );
         }
     }
@@ -14579,19 +14377,9 @@ fn infer_apply_impl_scoped(
             // The arguments are now exactly the declared ones (a shorter call
             // was the partial application above, a longer one the arity error),
             // so the call is an ordinary curried application: ONE rule, shared
-            // with the builtin path. `BufferConstant` reads a numeric literal in
-            // a buffer position as that buffer's constant (§6.4.1), which is
-            // the same rule the builtin catalog passes.
+            // with the builtin path.
             let what = format!("foreign `{name}`");
-            return apply_args_curried(
-                ctx,
-                &sig.params,
-                &sig.ret,
-                args,
-                span,
-                &what,
-                ArgUnify::BufferConstant,
-            );
+            return apply_args_curried(ctx, &sig.params, &sig.ret, args, span, &what);
         }
     }
     // A first-class function value bound to a LOCAL (a lambda parameter, a
@@ -14645,7 +14433,7 @@ fn infer_apply_impl_scoped(
             // remainder).
             let ret = ret_tys.clone();
             let what = format!("`{name}`");
-            return apply_args_curried(ctx, &arg_tys, &ret, args, span, &what, ArgUnify::Exact);
+            return apply_args_curried(ctx, &arg_tys, &ret, args, span, &what);
         }
     }
     // Class-constrained definition (`mk :: Ix i => Tuple2 i i -> …`): the scheme
@@ -14994,34 +14782,11 @@ fn infer_apply_impl_scoped(
         // are decided by — the same expectation `apply_args_curried` threads
         // through a primitive's declared signature.
         //
-        // A numeric LITERAL in a `Buffer` parameter is that buffer's SIGNAL
-        // CONSTANT, the same rule the foreign and class-method paths pass as
-        // `ArgUnify::BufferConstant` (`sine 440.0 1.0 0.0`, and
-        // `bufferMul (sine …) 0.5` where `0.5` is a constant, not a `Double`).
-        // Dropping it here made `0.5` a `Double` against a `FixedBuffer Double`
-        // parameter — measured: `gain_lowers_to_const_and_mul` failed with
-        // `cannot unify value type Double with FixedBuffer Double`. This is not
-        // a private class rule: `Buffer` is an ordinary class and a buffer an
-        // ordinary value; what is special-cased is a LITERAL's meaning in a
-        // buffer position, which is §6.4.1's `fromInteger` read at that type,
-        // and `literal_fills_buffer` is the ONE place that decides it.
         let expected_param = match ctx.subst.resolve_value(&cur.vty) {
             ValueTy::Thunk(param, _) => Some(param.as_ref().clone()),
             _ => None,
         };
         let at = infer_method_value_vty_expected(ctx, arg, "argument", expected_param.clone())?;
-        if let Some(pt) = &expected_param {
-            if literal_fills_buffer(ctx, pt, &at, arg) {
-                cur = apply_one(
-                    ctx,
-                    &cur,
-                    &ArrowTy::value(ctx.env.buffer_vty()),
-                    &name,
-                    arg.span(),
-                )?;
-                continue;
-            }
-        }
         let at = ArrowTy::value(at);
         let what = if step == 0 {
             name.to_string()
@@ -15500,13 +15265,13 @@ mod tests {
     #[test]
     fn gain_is_1_to_1() {
         // A buffer-valued signal expression over a literal generator, scaled by
-        // a SCALAR through `bufferMul`'s broadcast operand.
+        // a scalar through `bufferMul`'s second buffer operand.
         //
         // `*` is NOT available: a buffer is not a `Num` (whole-block arithmetic
         // writes in place, while `(+) :: a -> a -> a` promises a fresh value),
-        // so the operation has a name of its own and a `Double` argument fills
-        // the block.
-        let t = ty_of(r"foo = bufferMul (sine 440.0 0.5 0.0) 0.5;").unwrap();
+        // and a scalar does not coerce into a buffer — the conversion is the
+        // named constructor `bufferFromDouble`.
+        let t = ty_of(r"foo = bufferMul (sine 440.0 0.5 0.0) (bufferFromDouble 0.5);").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
             ValueTy::buffer_ty(&t.type_env, ValueTy::double_ty(&t.type_env))
@@ -15627,7 +15392,7 @@ mod tests {
 
     #[test]
     fn scalar_param_broadcasts_to_buffer() {
-        let t = ty_of("foo = bufferMul (sine 440.0 0.5 0.0) 0.5").unwrap();
+        let t = ty_of("foo = bufferMul (sine 440.0 0.5 0.0) (bufferFromDouble 0.5)").unwrap();
         // A buffer-valued main is the program's single signal output.
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,

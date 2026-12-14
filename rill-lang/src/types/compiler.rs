@@ -649,11 +649,10 @@ impl Compiler {
         //     bufferAdd, bufferSub, bufferMul, bufferDiv
         //         :: FixedBuffer Double -> FixedBuffer Double -> FixedBuffer Double
         //
-        // The SCALAR operand form (`bufferMul b 0.5`) is the same signature: a
-        // `Double` argument is accepted by a Buffer parameter through the
-        // broadcast rule `buffer_operand` applies (it fills a block with the
-        // scalar), which is why the parameter type here is the buffer type
-        // rather than a union.
+        // There is NO scalar operand form: a numeric literal at a `Buffer`
+        // position is a type error (the type is not a `Num`), and a scalar
+        // reaches the block through its named constructor `bufferFromDouble`.
+        // The two parameters are the buffer type, not a union.
         for op in ["bufferAdd", "bufferSub", "bufferMul", "bufferDiv"] {
             out.push((
                 op.to_string(),
