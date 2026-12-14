@@ -11530,13 +11530,7 @@ fn infer_ref_inner_owned(
         // no entry for a name it merely re-exports. MEASURED:
         // `import Prelude (head); x = head [1.0]` → `unknown identifier cons`.
         let owner = ctx.env.declaring_module_visible_from(name, from)?;
-        ctx.env
-            .modules
-            .get(&owner)?
-            .values
-            .get(&(name.to_string(), crate::types::ty::NameSpace::Var))?
-            .final_scheme()
-            .cloned()
+        ctx.env.value_scheme(name, owner).cloned()
     });
     if let Some(scheme) = scheme {
         // A bare reference instantiates the definition's scheme, giving the

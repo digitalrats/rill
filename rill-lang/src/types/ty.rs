@@ -749,6 +749,21 @@ pub enum NameKind {
     Method {
         /// The class that declares the method.
         class: String,
+        /// THE METHOD'S SCHEME — the same binding record every other name has.
+        ///
+        /// Haskell 2010 §4.1.2 gives every name ONE type scheme, and a class
+        /// method's is `C v => <its signature with v as the class variable>`
+        /// (§4.3.1 puts the signature in the class). Holding it here is what
+        /// makes a method an ordinary binding: `constraints` carries the class,
+        /// so a consumer resolves the dictionary from the TYPE it instantiates
+        /// at — the same rule a class-constrained definition's scheme follows —
+        /// instead of asking "is this name a method?" at every call site.
+        ///
+        /// MEASURED before this: `mappend`/`foldl`/`show`/`length` answered
+        /// `scheme=false` from `value_of(..).final_scheme()`, so lowering had to
+        /// branch on `class_of_method` in ten places and a method used as a
+        /// VALUE (`foldl mappend "" xs`) had no record to dispatch on.
+        scheme: std::sync::Arc<Scheme>,
     },
     /// A VALUE BINDING (`f`, `q`, `sine`) — a `Decl::Eval` or `Decl::Foreign`
     /// declared by one module.
@@ -6661,15 +6676,20 @@ impl TypeEnv {
                     // names `(<)`; unqualified, `Ord Double`'s `(<) x y =
                     // __lt_double x y` was inlined with the CALLER's scope and a
                     // program reported `unknown identifier __lt_double`.
-                    let method_names: Vec<String> =
-                        methods.iter().map(|(m, _)| m.clone()).collect();
                     let class_name = name.clone();
-                    for method in &method_names {
+                    for (method, msig) in methods.iter() {
+                        // THE METHOD'S SCHEME, built exactly as §4.1.2 describes:
+                        // its signature with the class variable as the quantified
+                        // variable and `C v` as the context (§4.3.1 puts the
+                        // signature in the class). One scheme per name is what
+                        // makes a method an ordinary binding downstream.
+                        let scheme = self.method_scheme(module, var, &class_name, msig);
                         self.bind(
                             method,
                             module,
                             NameKind::Method {
                                 class: class_name.clone(),
+                                scheme,
                             },
                         )?;
                     }
@@ -8520,8 +8540,8 @@ impl TypeEnv {
     /// `in_channels`/`num_input` anywhere in `ty.rs`), left over from the
     /// deleted arrow language.
     pub fn is_caf(&self, name: &str, from: ModuleId) -> bool {
-        match self.value_of(name, from).map(|r| r.final_scheme()) {
-            Some(Some(scheme)) => scheme.lam_count == 0,
+        match self.value_scheme(name, from) {
+            Some(scheme) => scheme.lam_count == 0,
             _ => false,
         }
     }
@@ -8565,6 +8585,42 @@ impl TypeEnv {
             .get(&owner)?
             .values
             .get(&(class, NameSpace::TyCon))
+    }
+
+    /// THE SCHEME OF A VALUE NAME — one answer for every binding (§4.1.2).
+    ///
+    /// A name is either a DECLARATION (its record is in its owner's `values`)
+    /// or a CLASS METHOD (the class declares it, §4.3.1, and `NameKind::Method`
+    /// carries the scheme the class built for it). Asking the two questions in
+    /// one place is what keeps a caller from having to know which kind it has.
+    ///
+    /// MEASURED before this: every `value_of(..).final_scheme()` answered `None`
+    /// for `mappend`, `foldl`, `show` and `length`, because `value_of` answers a
+    /// method with its CLASS's record — a type-space kind, which has no value
+    /// scheme. Lowering compensated by branching on `class_of_method` in ten
+    /// places, and a method used as a VALUE had no record to dispatch on.
+    pub fn value_scheme(&self, name: &str, from: ModuleId) -> Option<&Scheme> {
+        match self.resolve(name, NameSpace::Var, from) {
+            Resolution::Declared(b) => match &b.kind {
+                // A METHOD: its class declaration holds the scheme.
+                NameKind::Method { scheme, .. } => Some(scheme),
+                // An ordinary binding: its own declaration's record.
+                _ => self
+                    .modules
+                    .get(&b.module)?
+                    .values
+                    .get(&(name.to_string(), NameSpace::Var))?
+                    .final_scheme(),
+            },
+            // An AMBIGUOUS method still answers with its scheme, for the same
+            // reason `class_of_method` answers with its class: the collision
+            // belongs to the USE, not to "what does this name's type look like".
+            Resolution::Ambiguous(routes) => routes.iter().find_map(|b| match &b.kind {
+                NameKind::Method { scheme, .. } => Some(&**scheme),
+                _ => None,
+            }),
+            _ => None,
+        }
     }
 
     /// The `Decl::Builtin` a primitive `name` denotes FROM `from`, if the name
@@ -8660,8 +8716,7 @@ impl TypeEnv {
     /// (higher-kinded) variable has no `TypeExpr` spelling here, and guessing
     /// one would be worse than declining.
     pub fn scheme_sig(&self, name: &str, from: ModuleId) -> Option<crate::ast::TypeExpr> {
-        let rec = self.value_of(name, from)?;
-        let scheme = rec.final_scheme()?;
+        let scheme = self.value_scheme(name, from)?;
         self.scheme_to_type_expr(scheme)
     }
 
@@ -9695,12 +9750,10 @@ impl TypeEnv {
     /// in `Data.Foldable`, was not typed as that declaration's application.
     pub fn visible_value_scheme(&self, name: &str, from: ModuleId) -> Option<Scheme> {
         let owner = self.declaring_module_visible_from(name, from)?;
-        self.modules
-            .get(&owner)?
-            .values
-            .get(&(name.to_string(), NameSpace::Var))?
-            .final_scheme()
-            .cloned()
+        // The OWNER is the frame the question is asked in: a method's scheme
+        // lives on the class's `NameKind`, not in `values`, so the record walk
+        // alone would answer `None` for it.
+        self.value_scheme(name, owner).cloned()
     }
 
     pub fn declaring_module_visible_from(&self, name: &str, from: ModuleId) -> Option<ModuleId> {
@@ -12639,6 +12692,69 @@ impl TypeEnv {
     /// `None` when no class declares it (the name may be a definition or
     /// builtin) and when several classes declare the same method name
     /// (ambiguous — the caller reports it as unresolvable).
+    /// The SCHEME a class method declares (§4.1.2 + §4.3.1).
+    ///
+    /// A method's type is its signature (`mappend :: m -> m -> m`) with the
+    /// CLASS's variable quantified and the class as its constraint, so the
+    /// scheme is `Monoid m => m -> m -> m`. Building it here means the binding
+    /// table holds the same kind of record for a method as for a definition,
+    /// which is what lets a consumer resolve the dictionary from the TYPE
+    /// instead of asking whether a name happens to be a method.
+    ///
+    /// `class_var_var` is the id the class variable has in `ty`; `constraints`
+    /// names that SAME id, so the context and the type always speak about one
+    /// variable — the invariant `Scheme::constraints` documents.
+    fn method_scheme(
+        &self,
+        from: ModuleId,
+        class_var: &str,
+        class_name: &str,
+        sig: &crate::ast::TypeExpr,
+    ) -> std::sync::Arc<Scheme> {
+        let class_var_var: TypeVarId = 1;
+        // ONE ID PER DISTINCT VARIABLE IN THE SIGNATURE.
+        //
+        // `class_var_pattern_vty` allocates an id for every free lowercase name
+        // it meets, and the scheme QUANTIFIES them (`vars`), so the ids only have
+        // to be DISTINCT WITHIN THIS SCHEME — uniqueness across the program is
+        // not needed for a quantified scheme. A single fixed id served every name
+        // and collapsed them: MEASURED, `foldl`'s `(a -> b -> a) -> a -> t a -> a`
+        // came out `(a -> a -> a) -> a -> (b a) -> a`, where three variables had
+        // become one.
+        let mut next: TypeVarId = class_var_var + 1;
+        let vty = crate::types::infer::class_var_pattern_vty(
+            self,
+            from,
+            class_var,
+            class_var_var,
+            sig,
+            || {
+                let v = next;
+                next += 1;
+                ValueTy::Var(v)
+            },
+        );
+        // The quantified set is whatever the signature actually mentions — the
+        // class variable plus every other free name — so the scheme's `vars` and
+        // its type speak about the same ids (the invariant `Scheme::constraints`
+        // documents).
+        let mut vars: Vec<TypeVarId> = vec![class_var_var];
+        if next > class_var_var + 1 {
+            vars.extend((class_var_var + 1)..next);
+        }
+        std::sync::Arc::new(Scheme {
+            lam_count: sig.arg_count(),
+            wrote_params: true,
+            vars,
+            constraints: vec![(class_name.to_string(), class_var_var)],
+            ty: ArrowTy { vty },
+            // A method's body is the INSTANCE's (or the class default's), never
+            // this declaration's: the class states the signature, so there is no
+            // body to follow here.
+            body: None,
+        })
+    }
+
     pub fn class_of_method(&self, method: &str, from: ModuleId) -> Option<String> {
         // A method is a DECLARED name, so the question is a resolution, not a
         // scan: the module that declares the class declares its methods, and
@@ -12653,11 +12769,11 @@ impl TypeEnv {
         // for every candidate here.
         match self.resolve(method, NameSpace::Var, from) {
             Resolution::Declared(b) => match &b.kind {
-                NameKind::Method { class } => Some(class.clone()),
+                NameKind::Method { class, .. } => Some(class.clone()),
                 _ => None,
             },
             Resolution::Ambiguous(routes) => routes.iter().find_map(|b| match &b.kind {
-                NameKind::Method { class } => Some(class.clone()),
+                NameKind::Method { class, .. } => Some(class.clone()),
                 _ => None,
             }),
             _ => None,

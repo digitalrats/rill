@@ -1696,11 +1696,8 @@ impl<'a> Lowerer<'a> {
         name: &str,
         owner: crate::types::ty::ModuleId,
     ) -> Option<&crate::types::ty::Scheme> {
-        let from = owner;
-        if let Some(rec) = self.env.value_of(name, from) {
-            if let Some(s) = rec.final_scheme() {
-                return Some(s);
-            }
+        if let Some(s) = self.env.value_scheme(name, owner) {
+            return Some(s);
         }
         self.decl_schemes.get(name)
     }
