@@ -2749,7 +2749,8 @@ show_list_join acc s =
 --  `foldl $fFoldableList`. `foldlOverList` states the same fold with the list
 --  in its SIGNATURE, so no instance has to be chosen; it is a workaround for
 --  that defect, not the intended spelling.
-show_list_render xs = __concat_string "[" (__concat_string (foldlOverList show_list_join "" xs) "]");
+show_list_render :: [a] -> String;
+show_list_render xs = __concat_string "[" (__concat_string (foldl show_list_join "" xs) "]");
 
 --  Haskell 2010 §6.3.3 / the Prelude: `class Show a where { showsPrec, show, … }`.
 --  Only `show` is provided here: `showsPrec` and the `ShowS` type it returns

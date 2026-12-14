@@ -12794,6 +12794,21 @@ impl<'a> Lowerer<'a> {
                 // would otherwise be dropped as "the `Arrow` class method" and
                 // the fragment body would resolve it as a method instead of a
                 // capture.
+                // A λ-BOUND name is not free, whatever the enclosing scope holds.
+                //
+                // `bound` carries the names bound by the λ-nest this body sits
+                // under (a definition's parameters, a nested λ's parameter, a
+                // pattern variable). A name in it shadows any same-spelled local
+                // of the CALLER's frame: lowering a body inside a call whose
+                // arguments happen to be named `xs` (`(\ys -> foldl ...) ["1"]`
+                // inline in `q1 xs = ...`) must not treat the inlined
+                // `foldlOverList`'s own `xs` parameter as a capture of `q1`'s.
+                // MEASURED: it did — `foldlOverList`'s capture list became
+                // `["xs", "foldlOverList"]` and the fold read `q1`'s argument
+                // instead of its own list.
+                if bound.contains(name) {
+                    return;
+                }
                 let enclosing = self.value_locals.iter().any(|s| s.contains_key(name))
                     || self.fragment_captures.iter().any(|(n, _)| n == name);
                 if enclosing {
@@ -13408,8 +13423,19 @@ impl<'a> Lowerer<'a> {
             // fragment registers are local, so `anchor_cell`'s main-block reg
             // would alias a fragment-local register. Only at the top level
             // (no fragment) is the shared cell the right reference.
-            let in_fragment = !self.fragment_captures.is_empty()
-                || self.fragment_captures.iter().any(|(f, _)| f == name);
+            // A name IS captured by the enclosing fragment when it appears in
+            // `fragment_captures`; the other names are compiled in THIS frame,
+            // where `anchor_cell`'s register is valid. The old check asked
+            // "does ANY enclosing fragment have ANY capture", which made a
+            // self-recursive anchor compiled INSIDE a fragment (`q1`'s body
+            // calling `foldlOverList`) take the fresh-cell branch: it bound a
+            // second cell 7 and captured THAT, while the anchor's `WriteCell`
+            // wrote cell 6 — so the recursive closure read an uninitialised
+            // cell and the fold answered the empty seed. MEASURED:
+            // `(\ys -> foldl cat2 "Z" ["1"]) ["x"]` in `q1 xs = …` gave `""`
+            // where `xs`-less top-level `foldl cat2 "Z" ["1"]` gave `"Z1"`.
+            // The question is about ONE name, not about being in a fragment.
+            let in_fragment = self.fragment_captures.iter().any(|(f, _)| f == name);
             let is_shared_here =
                 self.policy.allow_cycles && self.is_shared_cell_def(name) && !in_fragment;
             if self_name == Some(name.as_str()) {
