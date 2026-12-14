@@ -32,7 +32,16 @@ fn run_with_ir(src: &str) -> (WorldState<f32, 256>, crate::ir::Ir) {
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let src_full = format!("import Data.Array\n{decls}");
+    // `{-# MODE … #-}` is a FILE-HEADER pragma (Haskell 2010 §5.1 orders a
+    // module `pragmas? header impdecls topdecls`), so it must stay BEFORE the
+    // synthetic `import Data.Array` this helper adds.
+    let src_full = if let Some(rest) = decls.strip_prefix("{-# MODE complete #-}\n") {
+        format!("{{-# MODE complete #-}}\nimport Data.Array\n{rest}")
+    } else if let Some(rest) = decls.strip_prefix("{-# MODE realtime #-}\n") {
+        format!("{{-# MODE realtime #-}}\nimport Data.Array\n{rest}")
+    } else {
+        format!("import Data.Array\n{decls}")
+    };
     let ir = crate::compile_eval::<f32, 256>(&src_full, expr, crate::Mode::default())
         .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let mut prog = WorldState::<f32, 256>::new(crate::program::WorldConfig {
@@ -485,8 +494,12 @@ fn array_from_list_accepts_a_cons_built_list() {
     let src = "{-# MODE complete #-}\n\
                main = (length (elems (arrayFromList ((0, 2)) (1.0 : 2.0 : []))), \
                              arrayIndexFlat (arrayFromList ((0, 1)) (1.0 : 2.0 : [])) 1);";
-    let prog = run(src);
-    let (len, second) = pair_values(&prog, &output(&prog));
+    let (mut prog, ir) = run_with_ir(src);
+    // A pair's fields are THUNKS until demanded (Complete's laziness), so
+    // reading them is itself a demand — the same read `empty_array_…` makes.
+    let (len_ref, second_ref) = pair_refs(&output(&prog));
+    let len = common::field_value(&mut prog, &ir, len_ref);
+    let second = common::field_value(&mut prog, &ir, second_ref);
     assert_eq!(
         un_int(&prog, &len),
         Some(2),

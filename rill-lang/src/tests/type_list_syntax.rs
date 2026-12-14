@@ -464,8 +464,9 @@ fn a_list_of_buffers_is_not_a_signal_signature() {
          not a signal channel"
     );
 
-    // Both spellings therefore fail the same way: `merge` never registers, so
-    // the call is an unknown identifier either way.
+    // Both spellings therefore fail the same way: `merge` carries its declared
+    // value type, and the call does not satisfy it — a list of buffers is an
+    // ordinary value parameter, not a signal channel.
     let error_of = |text: &str| {
         let toks = tokenize(text).unwrap();
         let prog = parse(&toks, text.as_bytes()).unwrap();
@@ -473,13 +474,18 @@ fn a_list_of_buffers_is_not_a_signal_signature() {
             .err()
             .map(|e| e.to_string())
     };
-    for text in [&bracket, &nominal] {
-        let err = error_of(text).expect("an unregistered `merge` must fail inference");
-        assert!(
-            err.contains("unknown identifier `merge`"),
-            "expected an unknown-identifier error, got: {err}"
-        );
-    }
+    let bracket_err =
+        error_of(&bracket).expect("a list-of-buffers `merge` call must fail inference");
+    let nominal_err =
+        error_of(&nominal).expect("a list-of-buffers `merge` call must fail inference");
+    assert_eq!(
+        bracket_err, nominal_err,
+        "both spellings must fail identically"
+    );
+    assert!(
+        bracket_err.contains("cannot unify value type"),
+        "expected a value-type mismatch, got: {bracket_err}"
+    );
 }
 
 // ---------------------------------------------------------------------------

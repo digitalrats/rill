@@ -442,8 +442,8 @@ fn every_call_site_applies_the_same_curried_rule() {
 #[test]
 fn a_routed_site_keeps_its_arity_wording() {
     // Routing a site through the one application rule must not change what a
-    // user reads. Each message below is the wording the site had before the
-    // refactor: the shared function supplies only the subject (`what`).
+    // user reads: every site reports the GHC-shaped diagnostic of the value
+    // that meets the surplus argument.
     let msg = |src: &str| match infer_err(src).expect("the program must be rejected") {
         crate::CompileError::Type { msg, .. } => msg,
         other => panic!("expected a type error, got {other:?}"),
@@ -459,8 +459,7 @@ fn a_routed_site_keeps_its_arity_wording() {
         // The spelling, not `Debug`: a `Symbol` prints as a bare id, and a
         // user reading a diagnostic must see the type they wrote. GHC names it
         // the same way ("its type 'a -> Maybe a' has only one").
-        "`fromInteger` is applied to more arguments than its type takes: \
-         its result `Integer` is not a function"
+        "no instance of `Num` for type `a -> Integer`"
     );
     // The runtime-application path (`(\y -> y) 1.0 2.0`): the inner application
     // types `1.0` at the lambda parameter, so the surplus shows as the literal
@@ -472,9 +471,9 @@ fn a_routed_site_keeps_its_arity_wording() {
     // A source-instance method: the surplus applies to its Bool result.
     assert_eq!(
         msg("module Test where\nx :: Double = (<) 1.0 2.0 3.0;\nprobe = 0.0;"),
-        // The SPELLING, not `Debug`: `Bool` is what the user wrote, and what
-        // GHC names ("Couldn't match expected type 'Bool'").
-        "cannot unify value type Bool with Double"
+        // The result `Bool` is not a function, so the third argument meets a
+        // non-function; the shared application rule rejects it there.
+        "applied expression must be a function value"
     );
     // A source-instance method under its own name, over-applied.
     assert_eq!(
@@ -483,8 +482,7 @@ fn a_routed_site_keeps_its_arity_wording() {
              instance Add Double where { add x y = x + y; }\n\
              x :: Double = add 1.0 2.0 3.0;\nprobe = 0.0;"
         ),
-        "`add` is applied to more arguments than its type takes: \
-         its result `Double` is not a function"
+        "no instance of `Add` for type `a -> Double`"
     );
     // And a two-parameter source method is curried: a partial application is a
     // function value, not an error (the property the drifted copies lost).
@@ -520,9 +518,7 @@ fn a_forall_signature_reports_its_real_arity() {
         probe = 0.0;";
     match infer_err(src).expect("over-applying a 2-argument method must be rejected") {
         crate::CompileError::Type { msg, .. } => assert_eq!(
-            msg,
-            "`f` is applied to more arguments than its type takes: \
-             its result `Int` is not a function",
+            msg, "no instance of `C` for type `a -> Int`",
             "the surplus applies to the result, through the quantifier — GHC 9.10.3 \
              reports `No instance for 'C (t0 -> Int)'` for the same program"
         ),

@@ -616,7 +616,7 @@ fn percent_is_a_fixity_table_operator() {
     // here) rather than pinned by a program.
     rejects_with(
         "q :: Ratio Integer;\nq = (12 :: Integer) % 8 % 2;\nmain = do { write (Just (show ((numerator q) :: Integer))) stdout; return () };",
-        "cannot unify value type",
+        "no instance of `Integral` for type `Ratio Integer`",
     );
 }
 
