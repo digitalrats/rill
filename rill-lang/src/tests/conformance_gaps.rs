@@ -394,10 +394,14 @@ mod no_silent_list_answers {
                 !loud(mode, "", "length (1.0 `mappend` 2.0)").is_empty(),
                 "{mode:?}: `length (mappend 1.0 2.0)` must not answer 0"
             );
-            // An ABSENT result (an unbound operand) must fault too, not zero.
+            // An ABSENT/failed operand (a list whose spine is bottom) must
+            // fault too, not answer 0. `head []` used to stand here, but rill's
+            // `head : [a] -> Maybe a` makes `head []` the legitimate value
+            // `Nothing`, whose Foldable length is 0 in GHC as well; a failed
+            // list spine is what this assertion is about.
             assert!(
-                !loud(mode, "", "length (head [])").is_empty(),
-                "{mode:?}: `length Nothing` must not answer 0"
+                !loud(mode, "", "length ((1.0 : []) ++ error \"boom\")").is_empty(),
+                "{mode:?}: `length` of a failed list spine must not answer 0"
             );
         }
     }
@@ -488,12 +492,12 @@ mod io_executable_path {
             ["6.0"],
             "Complete must compute the real fold ((0+1+2) * 2.0), not a coerced 0.0"
         );
-        // Strict mode is the reference answer for the same program. The
-        // duplicate line is an UNRELATED pre-existing defect in `MODE realtime`
-        // + `do` (it reproduces on the base commit; see the report's open
-        // defects), so the assertion is on the printed VALUE, not the count.
+        // Eager mode's reference answer for the same program: `RelaxedRT`
+        // (lazy calls off, recursion allowed). `Realtime` forbids recursion,
+        // and the Foldable instance implements `foldl` through the recursive
+        // `foldlOverList`; that is a mode limitation, not a fold defect.
         let strict_out = stdout_of(
-            "{-# MODE realtime #-}\n\
+            "{-# MODE relaxed-rt #-}\n\
              main = do { write (Just (show (((foldl (\\a -> \\x -> a + x) 0.0 \
              (1.0 : (2.0 : []))) * 2.0) :: Double))) stdout; return () };",
         );

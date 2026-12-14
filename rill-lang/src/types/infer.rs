@@ -11155,7 +11155,22 @@ fn infer_ref_owned(
     // sever the parameter↔result link. `unify_value` resolves both sides, so
     // a re-pin is an arg-wise unify, not a clobber.
     if let Some(exp) = expected {
-        if t.arity_in() == 0 && t.arity_out() == 1 && matches!(&t.vty, ValueTy::Var(_)) {
+        // A NOMINAL CLASS-VAR MATCHING PATTERN IS NOT A TYPE.
+        //
+        // `class_var_pattern` spells the container as `Con("f", [a])` so the
+        // name-first matcher can recognise it, but that spelling is never a
+        // type a caller can commit to. Unifying a local's still-open variable
+        // with it (`f xs = length xs`) leaked `Con("f", [a])` into the inferred
+        // scheme. Only a real type may pin a bare reference here.
+        let nominal_pattern = matches!(
+            &exp,
+            ValueTy::Con(name, _) if !ctx.env.is_type_name(&name.as_str(&ctx.env))
+        );
+        if !nominal_pattern
+            && t.arity_in() == 0
+            && t.arity_out() == 1
+            && matches!(&t.vty, ValueTy::Var(_))
+        {
             unify_value(&ctx.env, &t.vty, &exp, &mut ctx.subst, span)?;
         }
     }
@@ -14090,6 +14105,78 @@ fn infer_apply_impl_scoped(
                     Some(pattern.clone()),
                 )?,
             };
+            // Typing the argument may have solved its variable through the
+            // substitution (`g [1.0, 2.0]` returns `TyConApp(t, [Double])` while
+            // `t` is already bound to `[]`). Matching on the RESOLVED type is
+            // what lets instance selection see the constructor; the raw type
+            // still carried the stale head variable.
+            let container_vty = ctx.subst.resolve_value(&container_vty);
+            // An OPEN container is a deferred constraint, not a failed call
+            // (Haskell 2010 §4.5). `f xs = length xs` has `xs :: a` until the
+            // caller supplies the list; the class variable `t` is the fresh
+            // constructor standing for `a = t e`. Leaving the argument typed
+            // as the nominal pattern (`Con("t", …)`) would leak that matching
+            // device into the inferred scheme — the reason the earlier
+            // deferral arm was reverted — so the argument's own variable is
+            // kept and unified with a `TyConApp(t, e)` shape instead.
+            let open_class_var: Option<TypeVarId> = match &container_vty {
+                ValueTy::Var(_) => Some(ctx.fresh_id()),
+                ValueTy::TyConVar(t) | ValueTy::TyConApp(t, _) => Some(*t),
+                _ => None,
+            };
+            if let Some(cv_var) = open_class_var {
+                ctx.residual.push(Residual {
+                    class: class_name.clone(),
+                    var: cv_var,
+                    span,
+                    literal: false,
+                    from: None,
+                });
+                let mut fresh_ids: Vec<ValueTy> = Vec::new();
+                for _ in 0..8 {
+                    fresh_ids.push(ctx.fresh_vty());
+                }
+                let mut it = fresh_ids.into_iter();
+                let (param_tys, ret) = signature_param_and_result_tys_conv(
+                    &ctx.env,
+                    ctx.module,
+                    &class_var,
+                    &ClassVarSubst::Var(cv_var),
+                    sig,
+                    || it.next().unwrap_or(ValueTy::double_ty(&ctx.env)),
+                );
+                if let Some(pt) = param_tys.get(container_idx) {
+                    unify_value(
+                        &ctx.env,
+                        &container_vty,
+                        pt,
+                        &mut ctx.subst,
+                        args[container_idx].span(),
+                    )?;
+                }
+                let mut arg_vtys = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    if i == container_idx {
+                        arg_vtys.push(ctx.subst.resolve_value(&container_vty));
+                    } else {
+                        let exp = param_tys
+                            .get(i)
+                            .cloned()
+                            .unwrap_or(ValueTy::double_ty(&ctx.env));
+                        arg_vtys.push(infer_method_value_vty_expected(
+                            ctx,
+                            a,
+                            "argument",
+                            Some(exp),
+                        )?);
+                    }
+                }
+                let ret_ty = ret.unwrap_or_else(|| ctx.fresh_vty());
+                if let Some(exp) = expected.as_ref() {
+                    unify_value(&ctx.env, &ret_ty, exp, &mut ctx.subst, span)?;
+                }
+                return Ok(ArrowTy::value_channel(ret_ty));
+            }
             // Constraint instance: bind head args from the container's LEADING
             // args and discharge the constraints, then match the class pattern
             // against the REMAINING args.

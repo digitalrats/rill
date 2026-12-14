@@ -1,9 +1,9 @@
-//! Kind polymorphism: typeclasses over type constructors (`BumpF`/`Foldable`).
+//! Kind polymorphism: typeclasses over type constructors (`BumpF`/`MyFoldable`).
 //!
-//! The constructor class is declared as `BumpF`, never `Functor`: a module
-//! that imports the Prelude cannot also declare `Functor` — GHC 9.10.3
-//! reports `Ambiguous occurrence` — and these tests are about the KIND rule,
-//! not about colliding with the Prelude.
+//! The constructor classes are declared as `BumpF` and `MyFoldable`, never
+//! `Functor`/`Foldable`: a module that imports the Prelude cannot also declare
+//! those names — GHC 9.10.3 reports `Ambiguous occurrence` — and these tests
+//! are about the KIND rule, not about colliding with the Prelude.
 #[path = "../tests/common/mod.rs"]
 mod common;
 
@@ -102,9 +102,9 @@ fn parameterized_user_sum_instance_is_accepted() {
 #[test]
 fn foldable_over_list() {
     let src = r"
-        class Foldable f where { foldr :: (a -> b -> b) -> b -> f a -> b; }
-        instance Foldable [] where { foldr f z xs = foldl f z xs; }
-        probe = foldr (\a -> \b -> a + b) 0.0 [1.0, 2.0, 3.0];
+        class MyFoldable f where { mfoldr :: (a -> b -> b) -> b -> f a -> b; }
+        instance MyFoldable [] where { mfoldr f z xs = foldl (\acc -> \x -> f x acc) z xs; }
+        probe = mfoldr (\a -> \b -> a + b) 0.0 [1.0, 2.0, 3.0];
     ";
     let prog = run(src);
     let v = prog.result().unwrap();

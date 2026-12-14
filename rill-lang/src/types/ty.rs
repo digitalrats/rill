@@ -4008,15 +4008,17 @@ class Show a where {
 pub(crate) const DATA_FOLDABLE: &str = r#"
 module Data.Foldable (Foldable(foldMap, foldr, foldl, fold, foldMap', foldr', foldl', foldr1, foldl1, toList, null, length, elem, maximum, minimum, sum, product)) where
 
---  `Foldable` — GHC'S `base` CLASS, NOT Haskell 2010.
+--  `Foldable` — GHC'S `base` ORGANISATION OF THE REPORT'S LIST FUNCTIONS.
 --
 --  MEASURED: the words `Foldable` and `Traversable` occur ZERO times anywhere in
 --  the Haskell 2010 Report (chapters 1–23, fetched text), and Report §9.1
 --  declares `length :: [a] -> Int`, `sum :: Num a => [a] -> a`,
---  `elem :: Eq a => a -> [a] -> Bool` — monomorphic to LISTS. `base-4.8` moved
---  them into `Foldable` and the modern `Prelude` re-exports that class, so
---  GHC 9.10.3 answers `length (Just 3)` even under `-XHaskell2010` (measured:
---  `:info length` is `class Foldable t where … length :: t a -> Int`).
+--  `elem :: Eq a => a -> [a] -> Bool` — monomorphic to LISTS. The Report
+--  specifies the functions and does not forbid implementing them as class
+--  methods; `base-4.8` moved them into `Foldable` and the modern `Prelude`
+--  re-exports that class, so GHC 9.10.3 answers `length (Just 3)` even under
+--  `-XHaskell2010` (measured: `:info length` is
+--  `class Foldable t where … length :: t a -> Int`).
 --
 --  This project follows the GHC Prelude for the LIBRARY surface, so the class
 --  exists here: the Report cannot express `length (Just 3)` at all, and the
@@ -10749,8 +10751,23 @@ impl TypeEnv {
             return Some(TypeEntry::Scalar(vty));
         }
         match self.resolve_type_in(name, from) {
-            Some(NameKind::Alias(target)) => {
-                let target = target.clone();
+            Some(NameKind::Alias(_)) => {
+                // A synonym denotes whatever its FINAL target denotes: a chain
+                // `type A = B; type B = [Int]` is one synonym of `[Int]`. The
+                // walk is bounded by the synonym count, so a (rejected) cycle
+                // terminates, and a target that is not a type denotes nothing.
+                let mut target = self.alias_target_in(name, from)?.clone();
+                let mut hops = 0usize;
+                while let TypeExpr::TName(n) = &target {
+                    if !self.is_alias_in(n, from) {
+                        break;
+                    }
+                    hops += 1;
+                    if hops > self.alias_count() {
+                        return None;
+                    }
+                    target = self.alias_target_in(n, from)?.clone();
+                }
                 return match &target {
                     TypeExpr::TName(n) => match self.type_entry_in(n, from)? {
                         TypeEntry::Variable | TypeEntry::Alias(_) => None,
