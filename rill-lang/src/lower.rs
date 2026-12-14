@@ -9512,11 +9512,37 @@ impl<'a> Lowerer<'a> {
                 // `foldl $fFoldableList (mappend $fMonoidList) "" xs`: the
                 // dictionary is chosen from the CALLER's instantiation, never
                 // from the callee's open signature.
-                let inferred_ref: Option<ValueTy> = self
-                    .env
-                    .value_ty_at((span.start, span.end), self.module)
-                    .filter(|t| matches!(t, ValueTy::Thunk(..)))
-                    .cloned();
+                // INSIDE AN INSTANCE FRAME the FRAME's type is the authority;
+                // the span-keyed record belongs to whichever instantiation
+                // inference typed LAST.
+                //
+                // The same default body is ONE AST shared by every instantiation
+                // (`clist = \xs -> join (map csh xs)` is compiled both as
+                // `C Integer`'s `clist` and as `C [Integer]`'s), so the global
+                // `value_tys` entry for the `csh` reference holds the last-typed
+                // instantiation's type — MEASURED: in the `C Integer` slot the
+                // reference read `[Integer] -> [Char]` (from the `C [Integer]`
+                // slot) where the frame's `expected` was the correct
+                // `Integer -> [Char]`. Consulting the record FIRST therefore
+                // dispatched `csh` at `Show [Integer]` recursively until `map`
+                // got an element instead of a list and faulted.
+                //
+                // `current_slot` is set exactly while a known instantiation is
+                // being compiled (a dictionary slot, or a body-typing frame), and
+                // it is the same fact GHC gives as the dictionary PARAMETER.
+                // Outside such a frame (the program's own expression, a plain
+                // definition) there is no frame answer, so the record is the one
+                // judgement about that reference — `foldl mappend "" xs` depends
+                // on it, because `mappend`'s position there is the generic
+                // `a -> b -> a` and only the record names `[Char]`.
+                let inferred_ref: Option<ValueTy> = if self.in_dict_slot {
+                    None
+                } else {
+                    self.env
+                        .value_ty_at((span.start, span.end), self.module)
+                        .filter(|t| matches!(t, ValueTy::Thunk(..)))
+                        .cloned()
+                };
                 let exp_for_value = inferred_ref.as_ref().or(expected);
                 if let (Some(sig), Some(exp)) = (sig.as_ref(), exp_for_value) {
                     let zz_cand = crate::types::infer::method_value_dispatch_env(self.env, exp);
