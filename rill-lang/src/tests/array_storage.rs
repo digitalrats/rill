@@ -18,13 +18,30 @@ use common::*;
 /// Compile `src`, run it once via [`test_eval`] against an empty foreign
 /// registry, and return the already-run program.
 fn run(src: &str) -> WorldState<f32, 256> {
+    run_with_ir(src).0
+}
+
+/// [`run`] plus the `Ir`, which a test needs to FORCE a lazy field.
+///
+/// A `Sum` field is a ref to an arena cell, and in `Complete` that cell may hold
+/// a suspended application until something demands it — `(arrayBounds arr,
+/// length (elems arr))` really does return a pair of thunks. Reading a field
+/// without forcing it observes the thunk, not a wrong answer.
+fn run_with_ir(src: &str) -> (WorldState<f32, 256>, crate::ir::Ir) {
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
-    let ffi = ForeignRegistry::<f32>::new();
-    eval_importing_with(&["Data.Array"], decls, expr, ffi)
-        .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"))
+    let src_full = format!("import Data.Array\n{decls}");
+    let ir = crate::compile_eval::<f32, 256>(&src_full, expr, crate::Mode::default())
+        .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let mut prog = WorldState::<f32, 256>::new(crate::program::WorldConfig {
+        ffi: Some(ForeignRegistry::<f32>::new()),
+        params: rill_core::Params::new(common::RATE),
+        ..Default::default()
+    });
+    crate::test_eval(&ir, &mut prog).unwrap_or_else(|e| panic!("eval failed: {e}"));
+    (prog, ir)
 }
 
 /// Compile `src`, run it once, and return the single run result's arena value
@@ -485,8 +502,12 @@ fn empty_array_has_the_empty_range_bounds_and_no_elements() {
     // (indexing latches the clean fault).
     let empty = "(arrayFromList ((0, -1)) [])";
     let src = format!("main = (\\arr -> (arrayBounds arr, length (elems arr))) {empty};");
-    let prog = run(&src);
-    let (bounds, len) = pair_values(&prog, &output(&prog));
+    let (mut prog, ir) = run_with_ir(&src);
+    // The tuple's fields are THUNKS until demanded (Complete's laziness), so
+    // reading one is itself a demand — these are the demands this test makes.
+    let (bounds_ref, len_ref) = pair_refs(&output(&prog));
+    let bounds = common::field_value(&mut prog, &ir, bounds_ref);
+    let len = common::field_value(&mut prog, &ir, len_ref);
     let (lo, hi) = pair_values(&prog, &bounds);
     // `arrayFromList` stores the bounds value VERBATIM, so the empty range
     // reads back exactly as written. Both bounds stay on the `Int` track:

@@ -18,7 +18,7 @@ fn signal_prelude_registers_fixedbuffer_and_buffer() {
     // head is MONOMORPHIC in the element (`FixedBuffer Double`), so it registers
     // under the full applied type — the element is part of the instance, and
     // there is no element-free `FixedBuffer` key.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     assert_eq!(env.type_ctor_arity("FixedBuffer"), Some(1));
     assert!(env.is_buffer_ctor("FixedBuffer"));
     assert!(env.class_of("Buffer", catalog(&env)).is_some());
@@ -136,7 +136,7 @@ fn foreign_sig_describes_signal_and_scalar_params() {
             vec![TypeExpr::TName("Double".into())],
         )),
     );
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let sig = ffi_sig_from_typeexpr(&env, "biquad", &te, catalog(&env)).expect("FFI sig");
     // `biquad` is the LOWPASS variant by identity now, so it takes
     // (cutoff, q, gain_db, input) — the filter type is no longer a parameter.
@@ -186,7 +186,7 @@ fn foreign_sig_from_parser_flat_curried_form() {
             _ => None,
         })
         .expect(r"foreign biquad not found");
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let ffi = ffi_sig_from_typeexpr(&env, "biquad", sig, catalog(&env))
         .expect("FFI sig from parser output");
     assert_eq!(ffi.params.len(), 5);
@@ -213,7 +213,7 @@ fn foreign_decl_registers_into_type_env() {
     ";
     let toks = crate::lexer::tokenize(src).unwrap();
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
-    let mut env = TypeEnv::with_builtins();
+    let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     env.register_decls(&prog.decls);
     // The signature is read from the DECLARATION, in the module the test just
     // registered it into.
@@ -624,7 +624,7 @@ fn builtin_catalog_registers_record_data_types() {
     // The record types the catalog's record-param builtin (`eq_parametric`)
     // needs register as `data` declarations, owned by the module that declares
     // them. The shape is read through OWNERSHIP: `data_of` from the catalog.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let catalog = env.module_named("Rill").expect("the FFI catalog exists");
     for name in ["EqBand", "EqConfig"] {
         assert!(
@@ -659,7 +659,7 @@ fn ffi_sig_param_names_filled_from_catalog_table() {
     let f = |n: &str| TypeExpr::TName(n.into());
     let fb = |n: &str| TypeExpr::TApp(n.into(), vec![TypeExpr::TName("Double".into())]);
 
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let sig = ffi_sig_from_typeexpr(
         &env,
         "sine",
@@ -717,7 +717,7 @@ fn ffi_sig_param_names_fallback_to_index_for_unknown() {
             vec![TypeExpr::TName("Double".into())],
         )),
     );
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let sig = ffi_sig_from_typeexpr(&env, "not_a_catalog_builtin", &te, catalog(&env)).unwrap();
     assert_eq!(sig.param_names, vec!["param0", "param1"]);
 }
@@ -733,7 +733,7 @@ fn ffi_record_schema_bandlist_field() {
     // with the type.
     use crate::types::ffi::ffi_record_schema;
 
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let eq = ffi_record_schema(&env, "EqConfig", catalog(&env)).expect("EqConfig schema");
     assert_eq!(eq.fields.len(), 1);
     let field = &eq.fields[0];
@@ -886,7 +886,7 @@ fn foreign_param_names_never_fallback_to_index_for_catalog() {
     // back to param0/param1 and corrupt the param ordering.
     use crate::types::ffi::{ffi_sig_from_typeexpr, FfiSlot};
 
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let mut scalar_builtins = 0usize;
     let catalog_mod = catalog(&env);
     let foreign: Vec<(String, crate::ast::TypeExpr)> = env

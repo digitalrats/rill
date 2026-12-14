@@ -997,7 +997,29 @@ fn buffer_page<T: Transcendental, const BUF: usize>(
     // call frame read outside the table (`index out of bounds: the len is 12
     // but the index is 19`, OD-77). A register that holds no buffer is a
     // lowering bug, so it faults instead of inventing a page.
-    let found = match r.and_then(|r| world.arena.get(r)) {
+    //
+    // THE OPERAND IS FORCED HERE, because THIS instruction is the demand.
+    //
+    // A buffer op copies samples out of both operands, so it needs their
+    // materialised pages — and a suspended computation is not one. In
+    // `Complete` every application is lazy, so `atan2 (square …) (square …)`
+    // delivers a THUNK in each operand register, `arena.get` answers
+    // `Value::Callable`, and the old test below read that as "not a buffer":
+    // measured, `range end index 256 out of range for slice of length 0`.
+    //
+    // The force belongs HERE and not in lowering: forcing at the CONSUMER is
+    // what makes every strict instruction correct by construction, instead of
+    // teaching each producer (or each caller of a helper) to materialise what
+    // some other instruction happens to need. Lowering stays free of evaluation
+    // policy, exactly as GHC's translation does — the strictness of an
+    // operation is a property of the operation.
+    let forced = r.map(|r| {
+        let mut drops = std::mem::take(&mut world.drops_scratch);
+        let head = force(ir, world, r, &mut drops);
+        world.drops_scratch = drops;
+        head
+    });
+    let found = match forced.and_then(|r| world.arena.get(r)) {
         Some(Value::Buffer(handle)) => Some(handle.clone()),
         _ => None,
     };
@@ -4540,46 +4562,6 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             }
             world.arena.put_buf(src);
             return alloc_cons_chain(ir, world, out);
-        }
-        Fold => {
-            // foldl f z xs: seed the accumulator with a copy of z, then for each
-            // element call f with (acc, elem); the result becomes the new acc.
-            let Some(src) = pooled_elems_of(ir, world, args[2], "foldl") else {
-                return None;
-            };
-            let Some(accr) = Some(args[1]) else {
-                return None;
-            };
-            let mut cur = match copy_owned(ir, world, accr) {
-                Some(c) => c,
-                None => {
-                    return None;
-                }
-            };
-            let mut failed = false;
-            for e in &src {
-                let pair = [cur, *e];
-                let next = call_closure_args(ir, world, args[0], &pair, drops);
-                match next {
-                    Some(n) => {
-                        // Replace the previous accumulator copy with the
-                        // fresh result: exactly one owner lives.
-                        world.arena.drop_ref(cur);
-                        cur = n;
-                    }
-                    None => {
-                        failed = true;
-                        break;
-                    }
-                }
-            }
-            world.arena.put_buf(src);
-            if failed {
-                world.arena.drop_ref(cur);
-                return None;
-            } else {
-                return Some(cur);
-            }
         }
         ListEmpty => {
             // list: an empty List. Open collections have no capacity — the

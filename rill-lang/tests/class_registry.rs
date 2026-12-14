@@ -19,7 +19,7 @@ fn top_scope(env: &TypeEnv) -> ModuleId {
 }
 
 fn env_after_decls() -> TypeEnv {
-    let mut env = TypeEnv::with_builtins();
+    let mut env = TypeEnv::with_builtins_mode(rill_lang::mode::Mode::default());
     // `derive_eq_ord` runs at inference start in the real pipeline; call it here
     // so the derived structural instances are present, as a compiled program sees
     // them.
@@ -209,7 +209,7 @@ fn no_second_registry_of_builtin_classes() {
     let src = "class Probe a where { probe :: a -> Bool; }; main = 1.0;";
     let toks = lexer::tokenize(src).expect("lexes");
     let program = parser::parse(&toks, src.as_bytes()).expect("parses");
-    let mut env = TypeEnv::with_builtins();
+    let mut env = TypeEnv::with_builtins_mode(rill_lang::mode::Mode::default());
     let probe_mod = env
         .register_decls(&program.decls)
         .expect("the probe class registers");

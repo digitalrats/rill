@@ -36,6 +36,22 @@ pub enum Mode {
     /// is the baseline and this is what a program opts INTO when it needs the
     /// guarantees.
     Realtime,
+    /// Eager value track, recursion ALLOWED.
+    ///
+    /// The middle point `mode.rs` was designed around: calls are not suspended
+    /// (no thunk cells, so no lazy machinery on the hot path) while a
+    /// definition may still name itself. The bound is the ARENA, not the call
+    /// stack: storage is pre-allocated at compile time and a structure that
+    /// outgrows it is a CLEAN FAULT — measured, `foldlOverList` over a list of
+    /// 64..8192 elements latches `value-track resource exhausted` and never
+    /// overflows the native stack.
+    ///
+    /// That is a weaker guarantee than [`Mode::Realtime`] and a real one: the
+    /// recursion depth is bounded by the arena capacity, which is a static
+    /// property of the program. It is the mode that makes the LIBRARY usable
+    /// (`foldl`, `map`, `show` over a list) without giving up eager
+    /// evaluation.
+    RelaxedRT,
     /// Lazy (call-by-need) value track, Haskell-style recursion — Haskell 2010
     /// proper, and therefore the DEFAULT.
     #[default]
@@ -52,6 +68,7 @@ impl Mode {
     pub fn policy(self) -> EvalPolicy {
         match self {
             Mode::Realtime => EvalPolicy::REALTIME,
+            Mode::RelaxedRT => EvalPolicy::RELAXED_RT,
             Mode::Complete => EvalPolicy::COMPLETE,
         }
     }
@@ -83,6 +100,18 @@ impl EvalPolicy {
     pub const REALTIME: Self = Self {
         lazy_calls: false,
         allow_cycles: false,
+    };
+    /// Eager calls, cycles allowed.
+    ///
+    /// The combination `mode.rs` names as the reason the two flags are separate
+    /// rather than collapsed into the enum: no thunk cells (so no lazy
+    /// machinery), but a definition may call itself. The stack is bounded by the
+    /// PRE-ALLOCATED arena instead of by a recursion ban — a structure that
+    /// outgrows it faults (measured: `value-track resource exhausted`, never a
+    /// native stack overflow).
+    pub const RELAXED_RT: Self = Self {
+        lazy_calls: false,
+        allow_cycles: true,
     };
     /// Suspended calls, cycles allowed — Haskell 2010.
     pub const COMPLETE: Self = Self {

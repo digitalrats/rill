@@ -1,7 +1,10 @@
 //! NESTED derived instances under the LAZY (Complete) evaluation policy.
 //!
 //! `derived_list_eq.rs` pins the VALUES of list comparison, but every case there
-//! runs under `Mode::Realtime`, where the whole dictionary chain is INLINED away.
+//! runs under `Mode::RelaxedRT`: EAGER evaluation (so the dictionary chain is
+//! INLINED away — no thunk cells) with recursion ALLOWED (so the library's own
+//! `foldl`/`show` are expressible). Strict `Mode::Realtime` bans recursion, and
+//! a `show` of a list is a fold — that is the one path this file cannot use.
 //! The lazy policy keeps it as real runtime structure — a call, a thunk, a
 //! capture — so it exercises a path the strict runs never reach.
 //!
@@ -43,7 +46,7 @@ fn both(expr: &str) -> (String, String) {
             .text_of(v)
             .unwrap_or_else(|| panic!("the result is not a String\nmode: {mode:?}\nexpr: {expr}"))
     };
-    (run(Mode::Realtime), run(Mode::Complete))
+    (run(Mode::RelaxedRT), run(Mode::Complete))
 }
 
 /// [`both`] for a `Bool` expression: the answer is the constructor tag.
@@ -55,7 +58,7 @@ fn bool_both(expr: &str) -> (bool, bool) {
             .as_bool()
             .unwrap_or_else(|| panic!("expected a Bool from `{expr}`"))
     };
-    (run(Mode::Realtime), run(Mode::Complete))
+    (run(Mode::RelaxedRT), run(Mode::Complete))
 }
 
 /// Assert a `Bool` expression answers `want` under BOTH policies.

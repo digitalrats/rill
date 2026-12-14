@@ -31,12 +31,66 @@ fn split_main(src: &str) -> (&str, &str) {
 
 /// Compile `src`, run it once, and return the program and its single result.
 fn run(src: &str) -> (WorldState<f32, 256>, Value) {
-    let (decls, expr) = split_main(src);
-    let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_importing_with(&["Data.Array"], decls, expr, ffi)
-        .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
-    let v = output(&prog);
+    let (prog, v, _ir) = run_with_ir(src);
     (prog, v)
+}
+
+/// [`run`] plus the `Ir`, which a test needs to FORCE a lazy field.
+///
+/// A `Sum` field is a ref to an arena cell, and in `Complete` that cell may hold
+/// a suspended application (`Value::Callable`) until something demands it — that
+/// is what laziness means, and `(bounds a, elems a)` really does return a pair
+/// of thunks. Reading a field without forcing it observes the thunk, so a test
+/// about the field's VALUE must force, which needs the `Ir`.
+fn run_with_ir(src: &str) -> (WorldState<f32, 256>, Value, crate::ir::Ir) {
+    let (decls, expr) = split_main(src);
+    let ir =
+        crate::compile_eval::<f32, 256>(&with_array_import(decls), expr, crate::Mode::default())
+            .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let mut prog = WorldState::<f32, 256>::new(crate::program::WorldConfig {
+        ffi: Some(ForeignRegistry::<f32>::new()),
+        params: rill_core::Params::new(common::RATE),
+        ..Default::default()
+    });
+    crate::test_eval(&ir, &mut prog).unwrap_or_else(|e| panic!("eval failed: {e}"));
+    let v = output(&prog);
+    (prog, v, ir)
+}
+
+/// `decls` with `import Data.Array` stated, the way the fixtures mean it.
+fn with_array_import(decls: &str) -> String {
+    // §5.1 orders a module `pragmas? header? impdecls topdecls`, so the import
+    // goes after the PRAGMAS and after a header if one is present.
+    //
+    // A pragma first: `{-# MODE complete #-}\nmain = …` puts the pragma at the
+    // very top, and inserting the import above it produced `expected definition
+    // name, found Pragma` — measured on `st_new_list_array_seeds_every_element`.
+    let mut rest = decls;
+    let mut out = String::new();
+    loop {
+        let trimmed = rest.trim_start();
+        if !trimmed.starts_with("{-#") {
+            break;
+        }
+        let Some(end) = trimmed.find("#-}") else {
+            break;
+        };
+        out.push_str(&rest[..rest.len() - trimmed.len() + end + 3]);
+        out.push('\n');
+        rest = &trimmed[end + 3..];
+    }
+    let trimmed = rest.trim_start();
+    if let Some(r) = trimmed.strip_prefix("module ") {
+        if let Some(i) = r.find("where") {
+            let end = "module ".len() + i + "where".len();
+            out.push_str(&trimmed[..end]);
+            out.push('\n');
+            rest = &trimmed[end..];
+        }
+    }
+    out.push_str("import Data.Array\n");
+    out.push_str(rest);
+    out
 }
 
 /// Compile `src`, run it once, and hand the program plus its single result to
@@ -537,15 +591,18 @@ fn bounds_and_elems_are_direct_reads_of_a_list_array() {
         "main = (\\ a -> (bounds a, elems a)) (listArray {} [7.0, 8.0]);",
         bounds(-1, 0)
     );
-    let (prog, v) = run(&src);
-    // Take the record's own REFS: `pair_values` clones the field values, and a
-    // cloned value cannot name its arena slot.
+    let (mut prog, v, ir) = run_with_ir(&src);
     let (b_ref, es_ref) = pair_refs(&v);
-    let b = prog.arena().get(b_ref).expect("bounds resolve").clone();
+    // A `Sum` field is a ref to an arena cell, and `(bounds a, elems a)` leaves
+    // both THUNKS until used (Complete's laziness). Reading a field's value is
+    // therefore a DEMAND, and these two are the demands this test makes.
+    let b = common::field_value(&mut prog, &ir, b_ref);
     let (lo, hi) = pair_values(&prog, &b);
     assert_eq!(integral(&prog, &lo), -1);
     assert_eq!(integral(&prog, &hi), 0);
-    assert_eq!(list_floats_at(&prog, es_ref), vec![7.0, 8.0]);
+    // The list field is the demand the second component makes.
+    let es = common::field_ref(&mut prog, &ir, es_ref);
+    assert_eq!(list_floats_at(&prog, es), vec![7.0, 8.0]);
 }
 
 #[test]

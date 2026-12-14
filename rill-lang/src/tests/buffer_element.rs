@@ -74,7 +74,7 @@ fn buffers_with_different_elements_are_different_types() {
 
     // The same at the `ValueTy` level, directly: the two buffer types are not
     // equal, and neither unifies with the other.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let int_buf = ValueTy::buffer_ty(&env, ValueTy::int_ty(&env));
     let bool_buf = ValueTy::buffer_ty(&env, ValueTy::bool_ty(&env));
     assert_ne!(int_buf, bool_buf);
@@ -120,7 +120,7 @@ fn buffers_with_different_elements_are_different_types() {
 
 #[test]
 fn a_buffer_never_unifies_with_a_non_buffer() {
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let mut subst = crate::types::Subst::default();
     for other in [
         ValueTy::int_ty(&env),
@@ -186,7 +186,7 @@ fn the_legal_element_check_is_data_driven() {
     // The rule is a property of the registry ENTRY, not a name list in the
     // checker: the question is asked of the TYPE the name resolves to, so two
     // spellings of `Double` answer alike and nothing else does.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     assert!(
         env.is_buffer_element_name("Double", 4),
         "`Double` is the element"
@@ -287,7 +287,7 @@ fn a_buffer_flows_through_a_typed_annotation() {
 #[test]
 fn ffi_distinguishes_buffer_elements() {
     use crate::ast::TypeExpr;
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let buf = |n: &str| TypeExpr::TApp("FixedBuffer".into(), vec![TypeExpr::TName(n.into())]);
     let sig = |param: TypeExpr| {
         ffi_sig_from_typeexpr(
@@ -375,7 +375,7 @@ fn the_prelude_instances_name_the_legal_element() {
     // `Buffer` is the ONLY class a block instantiates — there is deliberately
     // no `Num`/`Fractional` instance for `FixedBuffer`/`Tape`, because a block
     // of samples is a value and not a number.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let from = catalog(&env);
     for class in ["Buffer"] {
         assert!(

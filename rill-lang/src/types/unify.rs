@@ -458,7 +458,7 @@ mod tests {
 
     /// The name table a test's `Symbol`s are read through.
     fn env() -> crate::types::ty::TypeEnv {
-        crate::types::ty::TypeEnv::with_builtins()
+        crate::types::ty::TypeEnv::with_builtins_mode(crate::mode::Mode::default())
     }
 
     fn sp() -> Span {

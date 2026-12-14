@@ -48,8 +48,15 @@ fn a_builtin_answers_its_declared_signature() {
         "a builtin must be owned by `Compiler`, not by the prelude"
     );
     assert!(
-        matches!(decl, crate::ast::Decl::Builtin { .. }),
-        "`__show_int` must be a `Decl::Builtin`, got {decl:?}"
+        matches!(
+            decl,
+            crate::ast::Decl::Foreign {
+                body: crate::ast::ForeignBody::Primitive(_),
+                ..
+            }
+        ),
+        "`__show_int` must be a declaration whose body the INTERPRETER runs, \
+         got {decl:?}"
     );
     // Its TYPE is its declared signature — no hand-written table.
     assert!(

@@ -34,7 +34,7 @@ impl Unit {
 }
 
 fn unify(a: &ValueTy, b: &ValueTy) -> Result<(), String> {
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let mut subst = Subst::default();
     crate::types::unify::unify_value(&env, a, b, &mut subst, Span::new(0, 0))
         .map(|_| ())
@@ -167,7 +167,7 @@ fn arrows_and_variables_cross() {
 #[test]
 fn every_type_crosses_by_name() {
     let a = Unit::new();
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     for ty in [
         ValueTy::string_ty(&env),
         ValueTy::int_ty(&env),

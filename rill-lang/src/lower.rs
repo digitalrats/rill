@@ -585,7 +585,6 @@ fn is_collection_op(name: &str) -> bool {
         "head"
             | "tail"
             | "map"
-            | "foldl"
             | "filter"
             | "concatMap"
             | "__append_list"
@@ -1077,6 +1076,22 @@ fn check_specialized_result(
 /// 2010 §4.4.3.1, so arity is a property of the BODY).
 fn is_local_function(d: &Decl) -> bool {
     d.arity() > 0
+}
+
+/// Restores a table when its frame ends.
+///
+/// The record a method-body typing produces is the FRAME's (one instantiation),
+/// not the program's, so it is installed for the duration of that frame and
+/// restored on the way out — including on an early `?` return.
+struct FrameGuard<'a>(
+    &'a mut HashMap<(usize, usize), crate::types::ty::ValueTy>,
+    HashMap<(usize, usize), crate::types::ty::ValueTy>,
+);
+
+impl Drop for FrameGuard<'_> {
+    fn drop(&mut self) {
+        *self.0 = std::mem::take(&mut self.1);
+    }
 }
 
 impl<'a> Lowerer<'a> {
@@ -1778,10 +1793,34 @@ impl<'a> Lowerer<'a> {
         // record below is that answer. Both are "the type of this span" from the
         // same judgement, so there is no ambiguity to resolve — only a source
         // that exists and one that does not.
-        self.body_value_tys
-            .get(&span)
-            .cloned()
-            .or_else(|| self.env.value_ty_at(span, self.module).cloned())
+        // THE PROGRAM'S ANSWER WINS when it is CONCRETE.
+        //
+        // Two typings exist for one span, and they answer DIFFERENT questions:
+        //
+        //  * `body_value_tys` — the type inside the method's BODY, where the
+        //    class variable is still open (`n :: b`). Correct for compiling that
+        //    body in isolation.
+        //  * `value_ty_at` — inference's answer for the PROGRAM, where the
+        //    method has already been instantiated (`n :: Int`).
+        //
+        // A dictionary choice is a fact about a TYPE AT THIS USE (§4.3.2), so
+        // the instantiated answer is the one that names an instance. MEASURED,
+        // that is exactly where `cannot resolve method ``+`` of ``Num`` came
+        // from: the open `b` shadowed `Int`, no instance is registered under a
+        // variable, and the call was refused — while the identical body as a
+        // LOCAL function compiled, because a plain application re-derives the
+        // instance from its argument's type instead of from a span record.
+        //
+        // A still-open answer is not better than no answer, so it stays as the
+        // fallback: the body's own typing is what makes `Ix (Tuple2 a b)`'s
+        // nested `rangeSize` compile at `Tuple2 Idx Idx`.
+        let program_ty = self.env.value_ty_at(span, self.module).cloned();
+        let body_ty = self.body_value_tys.get(&span).cloned();
+        match (program_ty, body_ty) {
+            (Some(p), Some(b)) if is_concrete_ty(&p) => Some(p),
+            (Some(p), None) => Some(p),
+            (_, b) => b,
+        }
     }
 
     /// The declaration `name` denotes, read from the module that OWNS `span`.
@@ -2208,7 +2247,7 @@ impl<'a> Lowerer<'a> {
     /// happens per argument, so the spine must stay unary.
     fn is_operand_list_head(&self, name: &str) -> bool {
         match self.lookup(name, self.module) {
-            Some(crate::ast::Decl::Builtin { .. }) | Some(crate::ast::Decl::Foreign { .. }) => true,
+            Some(crate::ast::Decl::Foreign { .. }) => true,
             _ => self.data_of(name).is_some() || self.env.is_constructor(name, self.module),
         }
     }
@@ -4303,7 +4342,10 @@ impl<'a> Lowerer<'a> {
                     // "unknown collection op".
                     .lookup(name, call_owner)
                     .and_then(|d| match d {
-                        Decl::Builtin { op, .. } => Some(*op),
+                        // A HOST declaration has no operation: its
+                        // implementation is looked up in `ForeignRegistry` by
+                        // name, which is the other arm's business.
+                        Decl::Foreign { body, .. } => body.primitive(),
                         _ => None,
                     })
                     .inspect(|op| {})
@@ -4413,18 +4455,6 @@ impl<'a> Lowerer<'a> {
                         arg_regs.push(lr);
                         arg_tys.push(ft);
                         arg_tys.push(lt);
-                    } else if name == "foldl"
-                        && call_args.len() == 3
-                        && matches!(&call_args[0],
-                            Expr::Ref(n, _, _) if self.env.class_of_method(n, self.module).is_some())
-                    {
-                        // Out of line: this arm lives inside the deeply
-                        // recursive `lower_value` dispatch, whose stack frame
-                        // must not grow (a large inline branch pushed an
-                        // existing nested-map `do` program over the limit).
-                        let (regs, tys) = self.lower_fold_with_method(call_args)?;
-                        arg_regs.extend(regs);
-                        arg_tys.extend(tys);
                     } else {
                         // Thread each argument's DECLARED parameter type from
                         // the builtin's `foreign fn` signature as its expected
@@ -5091,13 +5121,25 @@ impl<'a> Lowerer<'a> {
                                 None,
                                 &cv_subst,
                             );
-                            // RULE A: a RE-ENTERED method goes through its
-                            // dictionary slot. Inlining it again would expand
-                            // the same body forever (MEASURED: compiler stack
-                            // overflow on a terminating recursive default).
+                            // A METHOD IS ALWAYS LOWERED THROUGH ITS DICTIONARY
+                            // SLOT — never by pasting its body in.
                             //
-                            // The selector argument is lowered once and shared
-                            // with the rest, exactly as the slot path does.
+                            // A POLYMORPHIC BODY CANNOT BE INLINED AT ALL. It is
+                            // written once for every `a`, and the dictionary its
+                            // method calls need differs per instantiation; one
+                            // AST cannot carry two dictionaries, so the paste
+                            // either re-types the same text at every element type
+                            // (MEASURED: `show [[[1]]]` exhausted the compiler's
+                            // stack with a growing `show`→`showList` chain) or
+                            // silently picks one instantiation's choice for all.
+                            // The slot is compiled ONCE per instance and CALLED,
+                            // which is the one shape that keeps the body shared
+                            // and the dictionary per site.
+                            //
+                            // `method_lifting` still guards RE-ENTRY (a method
+                            // whose body calls itself through its default), which
+                            // is the case that cannot build the slot again while
+                            // building it.
                             if self.method_lifting.contains(&key) {
                                 let arg_regs: Vec<usize> = call_args
                                     .iter()
@@ -5358,12 +5400,26 @@ impl<'a> Lowerer<'a> {
                             // one AST is shared by every instantiation — so the
                             // type, which is known only once the operand has been
                             // lowered, is asked again here.
-                            let dispatch = if self.in_dict_slot {
-                                self.recorded_selection_of(*span, &class_name, Some(&arg_vty), name)
-                                    .or(dispatch)
-                            } else {
-                                dispatch
-                            };
+                            // THE OPERAND'S TYPE NAMES THE INSTANCE, IN A SLOT
+                            // OR NOT.
+                            //
+                            // This retry used to be gated on `in_dict_slot`,
+                            // because only a slot was thought to have an operand
+                            // type worth asking. But the question is the same
+                            // everywhere: `(+) :: a -> a -> a` at `arg_vty` IS
+                            // `Num arg_vty`, and a dictionary choice is a fact
+                            // about a TYPE, never about a position. MEASURED, and
+                            // the defect the gate left: inside a METHOD body whose
+                            // element type is abstract, `n + 1` recorded its
+                            // choice under the whole application's span, lowering
+                            // asked with the literal's span, found nothing, and
+                            // reported `cannot resolve method ``+`` of ``Num``` —
+                            // while the same body as a LOCAL FUNCTION compiled,
+                            // because a plain application re-derives the instance
+                            // from its argument type.
+                            let dispatch = self
+                                .recorded_selection_of(*span, &class_name, Some(&arg_vty), name)
+                                .or(dispatch);
                             let dispatch = match dispatch {
                                 Some(d) => Some(d),
                                 None => {
@@ -6541,7 +6597,26 @@ impl<'a> Lowerer<'a> {
                         // type with a variable INSIDE is refused here and the
                         // lambda falls through to the `pending`/`expected` arms,
                         // which carry the context's type instead.
-                        if tys.iter().all(is_concrete_ty) {
+                        // ONLY THE COMPONENT THIS LEVEL BINDS must be concrete.
+                        //
+                        // `tys` is the λ's WHOLE flattened parameter list
+                        // (`\n _ -> n + 1` inside `foldl` is `b -> a -> b`), and
+                        // one level binds ONE of them. Requiring every component
+                        // to be concrete made a λ unusable whenever a LATER
+                        // parameter was still open — measured: with
+                        // `mylen :: [a] -> Int`, `b` is already `Int` from the
+                        // accumulator, so `n : Int` and `+` needs `Num Int`, yet
+                        // the abstract `a` in the SECOND parameter (`_`) refused
+                        // the whole record and lowering reported
+                        // `cannot resolve method ``+`` of ``Num``: the argument
+                        // type is not concrete`.
+                        //
+                        // GHC's Core for that program is
+                        // `foldl $fFoldableList (\n _ -> + $fNumInt n (I# 1#))`,
+                        // i.e. `n : Int` while `a` stays abstract — the level's
+                        // own component is what has a type here, and the rest of
+                        // the list belongs to the levels below.
+                        if is_concrete_ty(head_ty) {
                             let frag = self.lower_fragment(
                                 std::slice::from_ref(param),
                                 body,
@@ -6956,7 +7031,7 @@ impl<'a> Lowerer<'a> {
         from: crate::types::ty::ModuleId,
     ) -> Option<ValueBuiltinOp> {
         let op = match self.lookup(name, from) {
-            Some(Decl::Builtin { op, .. }) => *op,
+            Some(Decl::Foreign { body, .. }) => body.primitive()?,
             _ => return None,
         };
         // The two operations that build an array through a SHARED faulting hole
@@ -7104,7 +7179,7 @@ impl<'a> Lowerer<'a> {
         // Read from `Compiler` for the same reason `value_builtin` does it: the
         // `__` spelling has exactly one declaring module, so a call's own module
         // contributes nothing to the question.
-        if let Some(Decl::Builtin { sig, .. }) = self
+        if let Some(Decl::Foreign { sig, .. }) = self
             .lookup(name, from)
             // The LEGACY collection table's names are answered below, with
             // their own shape rules; every other declared primitive is answered
@@ -7229,11 +7304,6 @@ impl<'a> Lowerer<'a> {
                     vec![elem],
                 ))
             }
-            // foldl's result is the accumulator/seed type (mirrors inference).
-            "foldl" => Ok(args
-                .get(1)
-                .cloned()
-                .unwrap_or(ValueTy::double_ty(&self.env))),
             "concatMap" => {
                 // See `concat_map_result_elem`: `(a -> List b) -> List a -> List b`.
                 let source_elem = match args.get(1).and_then(|t| self.env.list_type_args(t)) {
@@ -8114,6 +8184,20 @@ impl<'a> Lowerer<'a> {
     /// shared across probes; entries produced by a probe are dead IR and affect
     /// compile time only.
     fn peek_value_ty(&mut self, e: &Expr) -> Option<ValueTy> {
+        // INFERENCE FIRST. Its answer is the program's — a span it typed carries
+        // the INSTANTIATED type (`p :: Tuple2 Integer Integer`).
+        //
+        // The sandbox below answers a DIFFERENT question: "what would lowering
+        // produce for this expression HERE", and that is a reconstruction from
+        // whatever the operands happened to be lowered at. It is the right
+        // fallback for a node inference never typed (a synthesized node), and the
+        // WRONG primary: MEASURED on `ixmap`'s λ argument, the probe reported
+        // `(Array (Integer, Integer) Double) -> Tuple2` where inference had
+        // `(Tuple2 Integer Integer) -> Tuple2 Integer Integer`, because the
+        // probe's λ parameter inherited the CONTAINER's type from a sibling
+        // argument. Feeding that to `bind_sig_type_vars` then bound the index
+        // variable `i` to the ARRAY instead of to the index — and the instance
+        // was looked up by the container.
         let saved_blocks = std::mem::take(&mut self.value_blocks);
         let saved_cur = self.cur_value_block;
         self.cur_value_block = self.new_value_block();
@@ -9417,12 +9501,27 @@ impl<'a> Lowerer<'a> {
                 }
                 // A NON-result-directed method used as a first-class VALUE
                 // (`fold mappend "" xs`) — Haskell 2010 §4.3.3: a class method
-                // is an ordinary variable. Dispatch on the concrete type the
-                // expected function signature carries (the same rule as
-                // inference), then build the instance body's closure exactly
-                // like a user definition. `$`-prefixed parameter names cannot
-                // collide with source identifiers.
-                if let (Some(sig), Some(exp)) = (sig.as_ref(), expected) {
+                // is an ordinary variable.
+                //
+                // INFERENCE'S ANSWER FOR THIS REFERENCE COMES FIRST.
+                //
+                // `expected` is the POSITION's type, and a position inside a
+                // polymorphic definition is still polymorphic: `foldl mappend ""
+                // xs` gives `mappend` the position `a -> b -> a`, where no
+                // component names an instance. Inference already solved the
+                // reference at the call site — measured, it records
+                // `[Char] -> [Char] -> [Char]` at the `mappend` span — so that
+                // is the type to dispatch on. GHC compiles the same call as
+                // `foldl $fFoldableList (mappend $fMonoidList) "" xs`: the
+                // dictionary is chosen from the CALLER's instantiation, never
+                // from the callee's open signature.
+                let inferred_ref: Option<ValueTy> = self
+                    .env
+                    .value_ty_at((span.start, span.end), self.module)
+                    .filter(|t| matches!(t, ValueTy::Thunk(..)))
+                    .cloned();
+                let exp_for_value = inferred_ref.as_ref().or(expected);
+                if let (Some(sig), Some(exp)) = (sig.as_ref(), exp_for_value) {
                     let zz_cand = crate::types::infer::method_value_dispatch_env(self.env, exp);
                     if let Some((ty_name, cand_ty)) = zz_cand {
                         return self.lower_method_value(
@@ -9847,9 +9946,25 @@ impl<'a> Lowerer<'a> {
         );
         self.current_slot = saved_slot;
         let (body_ty, record, selections) = r.ok()?;
-        for (span, ty) in record {
-            self.body_value_tys.insert(span, ty);
-        }
+        // THE RECORD IS THE FRAME'S, and it dies with it.
+        //
+        // `record` is what typing THIS METHOD'S BODY produced under THIS frame's
+        // class-variable substitution (`arg_vty`). It answers "what is this span
+        // inside that instantiation", not "what is this span in the program" —
+        // and the same method body is typed once per instantiation, all at the
+        // SAME source spans. Writing it into a map that outlives the frame is
+        // what let the last instantiation decide the answer for the program:
+        // MEASURED, `ixmap`'s `\p -> (snd p, fst p)` was recorded as
+        // `(Array (Integer, Integer) Double) -> …` — a type from a DIFFERENT
+        // instantiation's open variable — and the dictionary lookup that asked
+        // for the index `i` got the CONTAINER instead.
+        //
+        // So the record is installed only for the duration of the frame and
+        // restored afterwards, exactly as `current_slot` is: a nested call sees
+        // its own frame's answers, and the program keeps inference's.
+        let saved_body_tys =
+            std::mem::replace(&mut self.body_value_tys, record.into_iter().collect());
+        let _frame = FrameGuard(&mut self.body_value_tys, saved_body_tys);
         self.dict_selections.extend(selections);
         let _ = (class_var, sig, span, body_ty);
         // THE SOLVED CLASS VARIABLE, not the argument's type.
@@ -10102,21 +10217,6 @@ impl<'a> Lowerer<'a> {
     /// (`fold mappend "" xs`): the seed and the source are lowered first so the
     /// method can be dispatched against its `b -> a -> b` signature. Kept out of
     /// line so the enclosing `lower_value` frame does not grow.
-    fn lower_fold_with_method(
-        &mut self,
-        call_args: &[Expr],
-    ) -> Result<(Vec<usize>, Vec<ValueTy>), CompileError> {
-        let (zr, zt) = self.lower_value(&call_args[1])?;
-        let (lr, lt) = self.lower_value(&call_args[2])?;
-        let elem = self
-            .env
-            .list_type_args(&lt)
-            .and_then(|inner| inner.first().cloned())
-            .unwrap_or(ValueTy::double_ty(&self.env));
-        let fexp = ValueTy::thunk(zt.clone(), ValueTy::thunk(elem, zt.clone()));
-        let (fr, ft) = self.lower_value_expected(&call_args[0], Some(&fexp))?;
-        Ok((vec![fr, zr, lr], vec![ft, zt, lt]))
-    }
 
     /// Whether `(class, ty)` is a PRIMITIVE instance: its method bodies are
     /// compiler kernels rather than source equations (the numeric primitives,
@@ -11971,7 +12071,11 @@ impl<'a> Lowerer<'a> {
             // callable over its Rust operation. The operation comes from the
             // DECLARATION, not from a table keyed by name, and the result type is
             // the declared signature's.
-            Decl::Builtin { op, sig, .. } => {
+            Decl::Foreign {
+                body: crate::ast::ForeignBody::Primitive(op),
+                sig,
+                ..
+            } => {
                 let dst = self.fresh_value_reg();
                 self.emit_value(ValueInstr::ValueCreateBuiltinCallable {
                     dst,
@@ -12635,9 +12739,15 @@ impl<'a> Lowerer<'a> {
         // `bounds a = arrayBounds a` captured `arrayBounds` — a primitive — and
         // lowering the capture re-entered `lower_value_ref` without the
         // reference's qualifier, reporting "unknown `arrayBounds`".
-        let is_builtin = self
-            .lookup(name, owner)
-            .is_some_and(|d| matches!(d, crate::ast::Decl::Builtin { .. }));
+        let is_builtin = self.lookup(name, owner).is_some_and(|d| {
+            matches!(
+                d,
+                crate::ast::Decl::Foreign {
+                    body: crate::ast::ForeignBody::Primitive(_),
+                    ..
+                }
+            )
+        });
         if is_builtin {
             return;
         }
@@ -12701,7 +12811,9 @@ impl<'a> Lowerer<'a> {
                 // method or builtin signature) is not a runtime value either.
                 if !bound.contains(name)
                     && !self.resolves_at_lowering_from(name, *owner)
-                    && (self.policy.allow_cycles || !self.lookup(name, *owner).is_some())
+                    && (self.policy.allow_cycles
+                        || self.recursive_locals.contains(name)
+                        || !self.lookup(name, *owner).is_some())
                     && seen.insert(name.clone())
                 {
                     out.push(name.clone());
@@ -15785,6 +15897,15 @@ impl<'a> Lowerer<'a> {
     /// op: a `Buffer` value passes through; a scalar register is broadcast into
     /// a buffer constant (`i1 * 0.5` → the constant fills a buffer).
     fn buffer_operand(&mut self, reg: usize, ty: &ValueTy) -> Result<usize, CompileError> {
+        // A BUFFER operand is passed AS IS — a thunk included.
+        //
+        // Forcing belongs to the CONSUMER, not here: `ValueBufferBin` copes with
+        // a suspended operand by forcing it in the interpreter, where the
+        // evaluation policy lives. Doing it here forced every operand
+        // indiscriminately — including an already-evaluated one — and a
+        // `ValueForce` over a materialised buffer yields something that is no
+        // longer a `FixedBuffer`, which made `gain`-style scalar broadcast fail
+        // with `cannot unify Double with FixedBuffer Double`.
         if ty.is_buffer(self.env) {
             return Ok(reg);
         }
@@ -17660,7 +17781,7 @@ mod tests {
 
     #[test]
     fn record_args_discard_a_partial_field_binding() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         // Declared fields `first: Var(1)`, `second: Var(1)` — a homogeneous
         // record such as `Tuple2`. When a LATER field contradicts an earlier
         // binding (`first: Int` then `second: Bool`), the record contributes NO

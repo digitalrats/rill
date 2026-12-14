@@ -207,7 +207,7 @@ fn select_from_integer(env: &TypeEnv, result: Option<&ValueTy>) -> Selected {
 fn an_unknown_result_defers_instead_of_guessing() {
     // THE defect: today the key comes out as `Integer` — the ARGUMENT's type —
     // because `fromInteger`'s parameter does not mention the class variable.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     assert!(
         matches!(select_from_integer(&env, None), Selected::Deferred),
         "nothing is known about `a` yet, so selection must defer"
@@ -216,7 +216,7 @@ fn an_unknown_result_defers_instead_of_guessing() {
 
 #[test]
 fn a_known_result_selects_that_instance() {
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     for (want, key) in [
         (ValueTy::double_ty(&env), "Double"),
         (ValueTy::int_ty(&env), "Int"),
@@ -235,7 +235,7 @@ fn a_class_with_several_instances_selects_by_argument() {
     // instance. `Num` is chosen because its registry already holds several
     // tested instances; `Eq` holds only its polymorphic `Ratio` head until a
     // derived instance is materialised.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let info = env.class_of("Num", top_scope(&env)).expect("Num exists");
     let sig = info
         .methods

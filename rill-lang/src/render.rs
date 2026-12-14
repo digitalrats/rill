@@ -38,6 +38,7 @@ pub fn render(program: &Module) -> Result<String, CompileError> {
 fn mode_name(mode: Mode) -> String {
     match mode {
         Mode::Realtime => "realtime".into(),
+        Mode::RelaxedRT => "relaxed-rt".into(),
         Mode::Complete => "complete".into(),
     }
 }
@@ -269,16 +270,6 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
         }
         Decl::Foreign { name, sig, .. } => {
             write!(buf, r"{pad}foreign {name}: ").ok();
-            render_type_expr(sig, buf);
-            write!(buf, ";").ok();
-            Ok(())
-        }
-        // A BUILTIN is the language's own primitive, so it renders with the
-        // same `name : Sig` shape a `foreign` declaration has — the difference
-        // is which module owns it and that its body is the interpreter's, not
-        // a host factory's.
-        Decl::Builtin { name, sig, .. } => {
-            write!(buf, r"{pad}builtin {name}: ").ok();
             render_type_expr(sig, buf);
             write!(buf, ";").ok();
             Ok(())
@@ -1221,7 +1212,7 @@ mod tests {
         // and dispatch spells the selector's value type with `value_type_key`.
         // The two must agree byte for byte, or an instance that registers fine
         // silently stops resolving.
-        let env = crate::types::ty::TypeEnv::with_builtins();
+        let env = crate::types::ty::TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let nested_in_arg = TypeExpr::TApp(
             "Tuple2".into(),
             vec![

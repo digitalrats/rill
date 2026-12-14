@@ -864,6 +864,10 @@ impl<'a> Parser<'a> {
                         // ways — the ambiguity this rename exists to remove.
                         match value.as_str() {
                             "realtime" => mode = Mode::Realtime,
+                            // Eager evaluation WITHOUT the recursion ban: the
+                            // bound is the pre-allocated arena (a clean fault on
+                            // overflow), not the call stack.
+                            "relaxed-rt" => mode = Mode::RelaxedRT,
                             "complete" => mode = Mode::Complete,
                             other => {
                                 return Err(CompileError::Pragma {
@@ -2900,6 +2904,10 @@ impl<'a> Parser<'a> {
             module: self.module_id,
             name,
             sig,
+            // A source-written `foreign` declaration is a HOST boundary. The
+            // compiler's own primitives are assembled in Rust (`compiler.rs`)
+            // with `ForeignBody::Primitive`.
+            body: crate::ast::ForeignBody::Host,
             span: self.span_from(start),
         })
     }

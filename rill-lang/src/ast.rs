@@ -1244,35 +1244,16 @@ pub enum Decl {
         /// Span.
         span: Span,
     },
-    /// `foreign name : TypeExpr;` — a foreign (Rust-implemented) builtin whose
-    /// signature is declared in the language. The language owns the contract; a
-    /// runtime factory bound by name provides the implementation.
-    Foreign {
-        /// The module that declared this.
-        ///
-        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
-        /// modules declaring one name are two entities, and `PartialEq`
-        /// below is STRUCTURAL — no resolution decision may consult it.
-        module: ModuleId,
-        /// Foreign function name (the builtin's registry name).
-        name: String,
-        /// Carried type signature: `FixedBuffer Double -> Double -> ... -> FixedBuffer Double`.
-        sig: TypeExpr,
-        /// Span.
-        span: Span,
-    },
-    /// A LANGUAGE PRIMITIVE: a name, its signature, and the Rust operation that
-    /// implements it — declared in the `Compiler` module, which is assembled in
-    /// Rust and whose declarations a user module cannot reach (§5.5.2, measured:
-    /// with a program redeclaring a `Compiler` name, `resolve` FROM the prelude
-    /// still answers `Compiler`).
+    /// `foreign name : TypeExpr;` — a declaration whose IMPLEMENTATION the
+    /// compiler does not write in the language: either a host factory
+    /// (`ForeignRegistry`) or a Rust kernel the interpreter runs.
     ///
-    /// Distinct from [`Decl::Foreign`] by NATURE, not by convenience. A foreign
-    /// declaration is a boundary to the rill ecosystem — a Buffer-slot factory
-    /// registered by name in `ForeignRegistry`, whose parameters and result must
-    /// have host forms. A builtin is a primitive OF THE LANGUAGE: `length`, `map`,
-    /// `length :: List a -> Int`, `map :: (a -> b) -> List a -> List b`. No host
-    /// form exists for those, and they need none: the interpreter runs them.
+    /// THE TWO ARE ONE DECLARATION SHAPE. Both bind a NAME and a SIGNATURE and
+    /// neither carries an `Expr`, so the name table, the kind check, `body_of`'s
+    /// exemption and `is_operand_list_head` treat them identically — measured:
+    /// those four sites already matched `Foreign { .. } | Builtin { .. }` in ONE
+    /// arm. The difference is WHERE THE CODE LIVES, which is what
+    /// [`ForeignBody`] states.
     ///
     /// This is what makes the SIGNATURE authoritative. `length`'s type used to
     /// live in `infer_collection_call` (460 lines of `match name`) and
@@ -1280,20 +1261,63 @@ pub enum Decl {
     /// `ValueBuiltinOp::arity()`, three descriptions of one fact. A declared
     /// signature is the ONE place the type is written, so a call is checked by
     /// the same rule every user definition uses.
-    Builtin {
-        /// The module that declared this (always `Compiler`).
+    Foreign {
+        /// The module that declared this.
+        ///
+        /// Identity is `(module, name)` (Haskell 2010 §5.5.2): two
+        /// modules declaring one name are two entities, and `PartialEq`
+        /// below is STRUCTURAL — no resolution decision may consult it.
         module: ModuleId,
-        /// The name the language spells, e.g. `length` or `__negate_int`.
+        /// The name the language spells, e.g. `length`, `sine` or `__negate_int`.
         name: String,
         /// The DECLARED type. This is the authority: `length : List a -> Int`
         /// rejects a `Double` operand because `Double` does not unify with
         /// `List a`, not because a table said so.
         sig: TypeExpr,
-        /// The Rust operation that implements it.
-        op: crate::ir::ValueBuiltinOp,
+        /// WHERE the implementation lives — the ONLY thing that distinguishes a
+        /// host boundary from a language primitive.
+        body: ForeignBody,
         /// Span.
         span: Span,
     },
+}
+
+/// WHERE a [`Decl::Foreign`]'s implementation lives.
+///
+/// A declaration says WHAT a name is (`module`, `name`, `sig`); this says where
+/// the code for it is. There are two places, and neither is AST:
+///
+/// * [`ForeignBody::Host`] — a factory in the host's `ForeignRegistry`, looked
+///   up by the declaration's NAME. Its parameters and result must have host
+///   forms, which is why a `sine`/`lowpass`/`onepass` declaration states a
+///   `FixedBuffer` signature.
+/// * [`ForeignBody::Primitive`] — an operation the interpreter runs
+///   ([`crate::ir::ValueBuiltinOp`]). No host form exists for `length` or `map`,
+///   and none is needed: the value never leaves the interpreter.
+///
+/// The spelling is `Primitive` and not `Kernel`: the tree USED to have an
+/// `Expr::Kernel` node that the parser built from a reserved spelling, and it
+/// was removed deliberately — such a name is now an ordinary `Ref` that
+/// resolution answers from the module that declares it (see
+/// [`crate::ir::is_reserved_primitive`]). Reintroducing the word would suggest
+/// the AST node came back with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignBody {
+    /// The host supplies it, by name, through `ForeignRegistry`.
+    Host,
+    /// The interpreter runs it: the named Rust operation.
+    Primitive(crate::ir::ValueBuiltinOp),
+}
+
+impl ForeignBody {
+    /// The Rust operation the interpreter runs, when this declaration IS a
+    /// language primitive rather than a host boundary.
+    pub fn primitive(self) -> Option<crate::ir::ValueBuiltinOp> {
+        match self {
+            ForeignBody::Primitive(op) => Some(op),
+            ForeignBody::Host => None,
+        }
+    }
 }
 
 impl Decl {
@@ -1326,8 +1350,7 @@ impl Decl {
             | Decl::Newtype { module, .. }
             | Decl::Class { module, .. }
             | Decl::Instance { module, .. }
-            | Decl::Foreign { module, .. }
-            | Decl::Builtin { module, .. } => *module = id,
+            | Decl::Foreign { module, .. } => *module = id,
         }
     }
 
@@ -1387,8 +1410,7 @@ impl Decl {
             | Decl::Abstract { .. }
             | Decl::TypeAlias { .. }
             | Decl::Newtype { .. }
-            | Decl::Foreign { .. }
-            | Decl::Builtin { .. } => {}
+            | Decl::Foreign { .. } => {}
         }
     }
 
@@ -1404,8 +1426,7 @@ impl Decl {
             | Decl::Newtype { module, .. }
             | Decl::Class { module, .. }
             | Decl::Instance { module, .. }
-            | Decl::Foreign { module, .. }
-            | Decl::Builtin { module, .. } => *module,
+            | Decl::Foreign { module, .. } => *module,
         }
     }
 
@@ -1425,7 +1446,6 @@ impl Decl {
             Decl::Class { name, .. } => name,
             Decl::Instance { class, .. } => class,
             Decl::Foreign { name, .. } => name,
-            Decl::Builtin { name, .. } => name,
         }
     }
 
@@ -1496,11 +1516,10 @@ impl Decl {
             Decl::Eval { sig, .. } => sig.as_ref(),
             Decl::Equations { sig, .. } => sig.as_ref(),
             Decl::Signature { sig, .. } => Some(sig),
-            // A BUILTIN's declared signature IS its type — the same role a
-            // `foreign` declaration's `sig` plays. This is what makes the
-            // declaration the authority: `length : List a -> Int` types a call,
-            // instead of a hand-written table beside it.
-            Decl::Builtin { sig, .. } => Some(sig),
+            // A DECLARATION WHOSE BODY THE COMPILER SUPPLIES states its type in
+            // `sig` — the authority, whether the body is a host factory or a
+            // Rust kernel: `length : List a -> Int` types a call instead of a
+            // hand-written table beside it.
             Decl::Foreign { sig, .. } => Some(sig),
             _ => None,
         }
@@ -1527,12 +1546,6 @@ impl Decl {
                 | Decl::Class { .. }
                 | Decl::Instance { .. }
                 | Decl::Foreign { .. }
-                // A BUILTIN is metadata for inference in exactly the way a
-                // `foreign` declaration is: its TYPE is its declared `sig` and
-                // its body is the interpreter's operation, so no inference pass
-                // types a body for it. `sig()` still answers `Some` — a
-                // declaration's type is always present, written or inferred.
-                | Decl::Builtin { .. }
                 | Decl::Equations { .. }
                 | Decl::Signature { .. }
         )

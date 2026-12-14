@@ -28,7 +28,7 @@ fn the_unit_type_is_named_parentheses_and_nothing_else() {
     // GHC agrees: `:info ()` prints `data Unit = ()` (an internal ghc-prim
     // name), while `f :: Unit -> Int` is `Not in scope: type constructor or
     // class 'Unit'`. So a language conforming to the Report has ONE spelling.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let unit = ValueTy::Con(env.intern("()"), Vec::new());
     assert_eq!(env.vty_of_name_in("()", 4), Some(unit.clone()));
     assert!(

@@ -280,6 +280,12 @@ fn render_accessor_def_is_idempotent() {
 
 #[test]
 fn recursive_signature_less_accessor_is_a_compile_error() {
+    // THE INPUT IS A HARD-REAL-TIME CONTRACT, not a language rule: this test is
+    // about the mode that BANS recursion, so the mode is stated explicitly
+    // rather than inherited. Under `Complete` (Haskell 2010) the same definition
+    // is legal and `check_recursion` does not run, so the diagnostic this test
+    // asks for does not exist there.
+    //
     // A recursive accessor would re-specialize itself at every application,
     // expanding forever: its cycle has no shared cell to anchor on (only the
     // eager path makes one), and its index class demand needs concrete
@@ -293,7 +299,13 @@ fn recursive_signature_less_accessor_is_a_compile_error() {
         "at (listArray ((0, 2)) [1.0, 2.0, 3.0]) 1",
     );
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_importing_with(&["Data.Array"], decls, expr, ffi) {
+    let msg = match eval_importing_mode::<256>(
+        &["Data.Array"],
+        decls,
+        expr,
+        ffi,
+        crate::Mode::Realtime,
+    ) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("a recursive accessor must fail to compile"),
     };

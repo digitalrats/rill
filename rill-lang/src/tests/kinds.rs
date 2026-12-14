@@ -186,7 +186,7 @@ fn well_kinded_types_still_compile() {
 
 #[test]
 fn kind_of_is_a_projection_of_the_registry_arity() {
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     // Scalar and newtype/alias leaves are `*`.
     assert_eq!(env.kind_of("Int"), Some(Kind::TYPE));
     assert_eq!(env.kind_of("Double"), Some(Kind::TYPE));
@@ -216,7 +216,7 @@ fn kind_of_is_a_projection_of_the_registry_arity() {
 fn kind_and_arity_never_disagree() {
     // The projection cannot drift from the tables it reads: for every name the
     // registry records an arity for, `kind_of` reports exactly that arity.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let mut checked = 0;
     // EVERY name the registry carries an arity for is checked against ONE
     // source. `NameKind` now answers for every DECLARED type (measured: the
@@ -309,7 +309,7 @@ fn a_partially_applied_head_has_the_remaining_kind() {
     // instance registry keys it by its full spelling while method dispatch
     // resolves `Tuple2`), so a source-level assertion here would test the
     // dispatcher, not the kind rule this task owns.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let mut env = env;
     // The class is declared HERE, and its heads are checked in this module.
     let from = env.begin_named_module("KindsTest");
@@ -387,7 +387,7 @@ fn the_prelude_loads_with_every_head_kind_checked() {
     // The prelude's head check is ON: `TypeEnv::with_builtins` validates each
     // prelude instance head through `check_instance_head`. If any prelude head
     // were ill-kinded this test would fail while building the environment.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let from = top_scope(&env);
 
     // EVERY head the prelude declares must kind-check — that is the property
@@ -451,7 +451,7 @@ fn the_prelude_loads_with_every_head_kind_checked() {
 
 #[test]
 fn a_variable_headed_instance_kind_checks() {
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     // The classes this test checks heads against are declared in the prelude
     // chain, so the reading scope is its top.
     let from = env
@@ -501,7 +501,7 @@ fn a_variable_head_bound_by_the_class_kind_passes() {
     // A toy class whose variable is a CONSTRUCTOR (`C f` with `f a` in a
     // method) has arity 1; a variable head binds at `* -> *`, so `instance C f`
     // is well kinded (`instance Functor f` in GHC terms is the same shape).
-    let mut env = TypeEnv::with_builtins();
+    let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     // The class is declared HERE, so its heads are checked from this module.
     let from = env.begin_named_module("KindsTest");
     let src = "class Probe f where { probe :: f Int -> Double; }";

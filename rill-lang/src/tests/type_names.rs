@@ -152,7 +152,7 @@ fn an_undeclared_type_name_is_rejected() {
     // The other half, now that `Integer` is real: the name resolves in the
     // registry and a signature over it compiles — `f :: Integer -> Integer` is
     // no longer the phantom-type defect this test was written for.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     // `Integer` is a DECLARED SUM now, not a scalar leaf.
     assert_eq!(
         env.vty_of_name_in("Integer", 4),
@@ -171,7 +171,7 @@ fn an_undeclared_type_name_is_rejected() {
 /// now has a payload.
 #[test]
 fn char_is_a_registered_declared_type() {
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     assert!(env.is_type_name("Char"), "`Char` is a declared type");
     assert_eq!(
         env.vty_of_name_in("Char", 4),
@@ -211,7 +211,7 @@ fn float_is_undeclared_after_the_rename() {
     );
 
     // The registry agrees: no entry, no value type, and `Double` took its place.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     assert_eq!(env.type_entry("Float"), None);
     assert_eq!(env.vty_of_name_in("Float", 4), None);
     assert!(!env.is_type_name("Float"));
@@ -226,7 +226,7 @@ fn a_type_variable_is_still_accepted() {
     // `Num a => a -> a`: `a` is lowercase, so it is a type VARIABLE, not a
     // type — the registry must return the variable arm for it, and the program
     // must compile and run.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     assert_eq!(env.type_entry("a"), Some(TypeEntry::Variable));
     assert!(env.is_type_variable("a"));
     assert!(!env.is_type_name("a"), "a type variable is not a type");
@@ -338,7 +338,7 @@ fn the_unit_type_is_the_parentheses() {
     // which was the CELL sentinel standing in for a value it does not denote.
     assert_eq!(out, "()");
 
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     // `()` IS the type's name (Haskell 2010 §4.1.2 `gtycon → ()`), so the
     // registry holds exactly that spelling.
     assert!(env.is_type_name("()"));
@@ -628,12 +628,12 @@ fn the_registry_is_the_single_source() {
     // The mechanism itself is unchanged: one name per value type, so a second
     // one RENAMES the first — otherwise a consumer could keep answering for the
     // old spelling and this test could pass trivially.
-    let mut baseline = TypeEnv::with_builtins();
+    let mut baseline = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     baseline.derive_eq_ord();
     // A scalar is a DECLARATION now, so a second name for one value type is
     // simply another declaration. `Int`/`Double`/… are the `Compiler`
     // module's, and a user module may add its own.
-    let mut env = TypeEnv::with_builtins();
+    let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let m = env.begin_named_module("Mine");
     env.bind(
         "MyDouble",

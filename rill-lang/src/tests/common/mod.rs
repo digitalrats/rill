@@ -37,10 +37,21 @@ pub use crate::program::WorldState;
 /// The default world sample rate for these suites.
 pub const RATE: f32 = 44_100.0;
 
-/// Compile `expr` against `decls` with an empty foreign registry, run it once in
-/// a fresh `Strict`-mode world, and return that world.
+/// Compile `expr` against `decls` with an empty foreign registry, run it once
+/// in a fresh world, and return that world.
+///
+/// THE MODE IS THE LANGUAGE'S, not the hard-real-time restriction.
+///
+/// These helpers used to pass `Mode::Realtime`, which made the specialised
+/// mode the default of every suite: `Realtime` bans recursion, so a test of
+/// `length`, `foldl` or `mappend` over a list exercised a mode whose own
+/// contract says those are inexpressible. `Mode::default()` is `Complete`
+/// (Haskell 2010) — the mode a test that does not SAY a mode means.
+///
+/// A test that is about the RT contract passes `Mode::Realtime` explicitly,
+/// through [`eval_mode`]; there is no way to get it by accident.
 pub fn eval(decls: &str, expr: &str) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::Realtime)
+    eval_mode::<256>(decls, expr, ForeignRegistry::new(), Mode::default())
 }
 
 /// [`eval`] with EXPLICIT IMPORT DECLARATIONS prepended to `decls`.
@@ -142,7 +153,8 @@ pub fn eval_with(
     expr: &str,
     ffi: ForeignRegistry<f32>,
 ) -> Result<WorldState<f32, 256>, CompileError> {
-    eval_mode::<256>(decls, expr, ffi, Mode::Realtime)
+    // The LANGUAGE's mode; see [`eval`].
+    eval_mode::<256>(decls, expr, ffi, Mode::default())
 }
 
 /// Like [`eval_with`], under an explicit evaluation mode and block size.
@@ -160,6 +172,43 @@ pub fn eval_mode<const BUF: usize>(
     });
     test_eval(&ir, &mut world)?;
     Ok(world)
+}
+
+/// A field's VALUE, FORCING a lazy field first.
+///
+/// A `Sum` field is a REF to an arena cell (the record owns its fields), and in
+/// `Complete` that cell may hold an unevaluated `Value::Callable` — a suspended
+/// application, which is exactly what laziness means: `(bounds a, elems a)`
+/// returns a pair whose FIELDS are thunks until something demands them.
+/// MEASURED: that expression yields `Sum(0, [8, 17])` where BOTH slots hold
+/// `Callable` fragments. A test that wants a field's VALUE must FORCE it, the
+/// same way the program does by using the field; reading the cell directly is a
+/// demand the program never made, and it observes a thunk, not a wrong answer.
+pub fn field_ref(
+    world: &mut WorldState<f32, 256>,
+    ir: &crate::ir::Ir,
+    r: crate::arena::ArenaRef,
+) -> crate::arena::ArenaRef {
+    let mut drops = std::mem::take(&mut world.drops_scratch);
+    let head = crate::backend::interp::force(ir, world, r, &mut drops);
+    world.drops_scratch = drops;
+    head
+}
+
+pub fn field_value(
+    world: &mut WorldState<f32, 256>,
+    ir: &crate::ir::Ir,
+    r: crate::arena::ArenaRef,
+) -> crate::arena::Value32 {
+    let mut drops = std::mem::take(&mut world.drops_scratch);
+    let head = crate::backend::interp::force(ir, world, r, &mut drops);
+    let v = world
+        .arena()
+        .get(head)
+        .cloned()
+        .expect("forced field is live");
+    world.drops_scratch = drops;
+    v
 }
 
 /// The run result value of `world` (a clone of the arena slot).
@@ -336,7 +385,7 @@ pub fn declared_ty_name(decls: &str, expr: &str) -> Option<String> {
     let src = format!("module Test where\n{decls}\n{name} = {body};");
     let toks = crate::lexer::tokenize(&src).ok()?;
     let prog = crate::parser::parse(&toks, src.as_bytes()).ok()?;
-    let typed = crate::types::infer::infer_module(&prog, Mode::Realtime).ok()?;
+    let typed = crate::types::infer::infer_module(&prog, Mode::default()).ok()?;
     let scheme = typed.decl_schemes.get(name)?;
     match &scheme.ty.vty {
         crate::types::ty::ValueTy::Con(n, args) if args.is_empty() => {

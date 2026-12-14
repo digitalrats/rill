@@ -90,8 +90,6 @@ pub enum ValueBuiltinOp {
     Length,
     /// Map a function over a list.
     Map,
-    /// Left-fold a function over a list.
-    Fold,
     /// Keep the elements of a list satisfying a predicate.
     Filter,
     /// Allocate an empty list with a capacity.
@@ -424,16 +422,6 @@ impl ValueBuiltinOp {
             "head" => Head,
             "tail" => Tail,
             "map" => Map,
-            // THE REPORT'S NAME. §9.1 `PreludeList` spells the left fold
-            // `foldl :: (a -> b -> a) -> a -> [b] -> a`, and this op IS that
-            // fold: the accumulator is the closure's FIRST parameter and the
-            // element the second (measured — `foldl f z [x,y]` is
-            // `f (f z x) y`, and the interpreter's `Fold` arm seeds with `z`
-            // and calls `f (acc, elem)`). The spelling `fold` was this
-            // language's own and collides with `Foldable`'s
-            // `fold :: Monoid m => t m -> m` in GHC, which is a DIFFERENT
-            // function; it is gone.
-            "foldl" => Fold,
             "filter" => Filter,
             "concatMap" => ConcatMap,
             "__append_list" => AppendList,
@@ -578,7 +566,7 @@ impl ValueBuiltinOp {
             // (computed in the language by `rangeSize b`) and the seed/flat
             // assocs — the shape `Data.Array.Base` gives `unsafeArray`, which
             // receives `[(Int, e)]` and never inspects the bounds' shape.
-            Fold | ArrayFromListChecked | ArrayAccum | ArraySeed | ArrayFromAssocs => 3,
+            ArrayFromListChecked | ArrayAccum | ArraySeed | ArrayFromAssocs => 3,
         }
     }
 }
@@ -2515,7 +2503,6 @@ mod value_builtin_tests {
             ValueBuiltinOp::Tail,
             ValueBuiltinOp::Length,
             ValueBuiltinOp::Map,
-            ValueBuiltinOp::Fold,
             ValueBuiltinOp::Filter,
             ValueBuiltinOp::ListEmpty,
             ValueBuiltinOp::ConcatMap,
@@ -2634,6 +2621,13 @@ mod value_builtin_tests {
         //       default `showList`. Measured against GHC 9.10.3, byte-identical.
         //
         // The count is pinned so neither direction can happen by accident.
-        assert_eq!(ops.len(), 67);
+        //
+        // `Fold` was here and is GONE: `foldl` is the `Foldable` class method
+        // (§4.3.1), so its body is the instance's, not a Rust kernel. A
+        // built-in fold made `foldl` over `Maybe`/`Tuple2` unreachable — the
+        // kernel's signature names a LIST — and shadowed the method at every
+        // call site. The remaining 66 are the operations that have no
+        // language-level body.
+        assert_eq!(ops.len(), 66);
     }
 }

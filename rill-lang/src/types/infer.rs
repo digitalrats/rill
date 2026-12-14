@@ -5777,7 +5777,10 @@ fn infer_module_in(
     // the capacity bound), not of the language. Complete mode represents it
     // lazily, so it skips the check — exactly as `check_recursion` below is
     // skipped there for the same reason.
-    if mode == Mode::Realtime {
+    // THE POLICY, for the same reason `check_recursion` below is: an eager
+    // policy cannot represent a self-referential type, and a LAZY one can
+    // whatever the mode is called.
+    if !mode.policy().allow_cycles {
         env.check_acyclic()?;
     }
 
@@ -5799,7 +5802,16 @@ fn infer_module_in(
     // mode's bound is a guarantee about the compiled artifact, not about one
     // execution path through it. `compile_eval` is the proof — it runs a marker
     // that is not `main`, so "unreachable" is a property of the CALLER.
-    if mode == Mode::Realtime {
+    // THE POLICY DECIDES, not the mode's spelling.
+    //
+    // `EvalPolicy::allow_cycles` is what the evaluator actually reads (and half
+    // the points in `mode.rs` say so: "The two flags are what lowering actually
+    // asks about; `Mode` is only the surface spelling"). Asking `mode ==
+    // Mode::Realtime` instead made the recursion ban a property of the ENUM
+    // VARIANT rather than of the contract, so any future policy that allowed
+    // cycles while keeping eager calls — the very combination `mode.rs` names as
+    // the reason the flags are separate — would still have been rejected here.
+    if !mode.policy().allow_cycles {
         check_recursion(&user_decls)?;
     }
 
@@ -15327,7 +15339,10 @@ mod tests {
             vars: vec![7],
             constraints: vec![("Ix".to_string(), 7)],
             ty: ArrowTy {
-                vty: ValueTy::thunk(ValueTy::Var(7), ValueTy::bool_ty(&TypeEnv::with_builtins())),
+                vty: ValueTy::thunk(
+                    ValueTy::Var(7),
+                    ValueTy::bool_ty(&TypeEnv::with_builtins_mode(crate::mode::Mode::default())),
+                ),
             },
             body: None,
         };
@@ -15338,9 +15353,9 @@ mod tests {
             decls: HashMap::new(),
             imported_names: HashSet::new(),
             locals: HashMap::new(),
-            env: std::rc::Rc::new(TypeEnv::with_builtins()),
+            env: std::rc::Rc::new(TypeEnv::with_builtins_mode(crate::mode::Mode::default())),
             module: {
-                let e = TypeEnv::with_builtins();
+                let e = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
                 e.modules
                     .iter()
                     .find(|(_, m)| m.name == crate::types::ty::COMPILER_MODULE)
@@ -15664,7 +15679,7 @@ mod tests {
         // through the env keeps the two spellings from silently diverging, and
         // [`TypeEnv::is_int_ty`] is what a production site must ask instead of
         // matching the leaf.
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         assert_eq!(
             crate::types::ty::value_type_key(&env, &scheme_args("inc x :: Int -> Int = x + 1;")[0]),
             Some("Int".to_string())
@@ -15755,7 +15770,7 @@ mod tests {
         // IMPORTS `Data.Ix` the way a source module would: `Ix` is chapter 14's
         // and the Prelude does not re-export it, so a declaration naming it in a
         // context is written in a module that imported that module.
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let probe_module = env.begin_named_module("<probe>");
         let ix = env
             .module_named("Data.Ix")

@@ -2456,8 +2456,12 @@ pub(crate) const PRELUDE_BASE: &[&str] = &[
 /// right and is what this shape removes.
 pub(crate) const fn prelude_sections(mode: Mode) -> &'static [&'static str] {
     match mode {
+        // COMPLETE §9 for both eager policies: `RelaxedRT` allows recursion, so
+        // the recursive Prelude functions (`from`, `take`, `drop`, `reverse`)
+        // ARE expressible there. What `RelaxedRT` does not have is LAZINESS —
+        // that is `lazy_calls`, not this table.
         Mode::Realtime => PRELUDE_BASE,
-        Mode::Complete => PRELUDE_COMPLETE,
+        Mode::RelaxedRT | Mode::Complete => PRELUDE_COMPLETE,
     }
 }
 
@@ -2720,7 +2724,17 @@ instance Ord () where { compare u v = EQ; };
 --  no business requiring.
 show_list_join acc s =
     case acc of { e -> case e of { [] -> s; _ -> __concat_string e (__concat_string "," s) } };
-show_list_render xs = __concat_string "[" (__concat_string (foldl show_list_join "" xs) "]");
+--  OPEN DEFECT (recorded): this should be `foldl`, the `Foldable` method.
+--  MEASURED: with `foldl`, EVERY `show` of a list fails — `[Int]`, `[[Int]]`,
+--  `[(Int,Int)]`, `[String]`, `[Bool]`, `[Maybe Int]` all report `cannot
+--  resolve method ``foldl`` of ``Foldable```. The element type is abstract here
+--  (`showList :: [a] -> String`), and a class method inside a body typed at an
+--  ABSTRACT parameter does not pick its instance even though the container's
+--  head (`[]`) is known — which is exactly what GHC does with
+--  `foldl $fFoldableList`. `foldlOverList` states the same fold with the list
+--  in its SIGNATURE, so no instance has to be chosen; it is a workaround for
+--  that defect, not the intended spelling.
+show_list_render xs = __concat_string "[" (__concat_string (foldlOverList show_list_join "" xs) "]");
 
 --  Haskell 2010 §6.3.3 / the Prelude: `class Show a where { showsPrec, show, … }`.
 --  Only `show` is provided here: `showsPrec` and the `ShowS` type it returns
@@ -6105,10 +6119,6 @@ impl TypeEnv {
     /// The scalars are seeded ONCE here; a program's own declarations extend
     /// this same environment ([`crate::types::infer::infer_module`]), so
     /// there is no second name table anywhere.
-    pub fn with_builtins() -> Self {
-        Self::with_builtins_mode(Mode::Realtime)
-    }
-
     /// [`Self::with_builtins`] for an explicit evaluation mode.
     ///
     /// `Mode::Complete` additionally registers [`LAZY_PRELUDE`], whose recursive
@@ -6443,7 +6453,7 @@ impl TypeEnv {
                     m.bodies
                         .iter()
                         .filter_map(|d| match d {
-                            Decl::Builtin { name, sig, .. } => Some((name.clone(), sig.clone())),
+                            Decl::Foreign { name, sig, .. } => Some((name.clone(), sig.clone())),
                             _ => None,
                         })
                         .collect()
@@ -6935,7 +6945,7 @@ impl TypeEnv {
                 // protection a primitive needs — no private AST node (measured:
                 // with a program redeclaring a `Compiler` name, `resolve` FROM
                 // the prelude still answers `Compiler`).
-                Decl::Builtin { name, sig, .. } => {
+                Decl::Foreign { name, sig, .. } => {
                     self.bind(
                         name,
                         module,
@@ -8566,7 +8576,7 @@ impl TypeEnv {
     /// two passes cannot disagree about whether a name is a primitive.
     pub fn builtin_decl(&self, name: &str, from: ModuleId) -> Option<&Decl> {
         match self.value_decl(name, from) {
-            Some((_, d @ Decl::Builtin { .. })) => Some(d),
+            Some((_, d @ Decl::Foreign { .. })) => Some(d),
             _ => None,
         }
     }
@@ -8598,13 +8608,15 @@ impl TypeEnv {
         // NOT go through `body_of`, which would answer a reduced body it does not
         // have.
         let index = module.bodies.iter().rposition(|d| {
-            d.name() == name
-                && matches!(
-                    d,
-                    Decl::Eval { .. } | Decl::Foreign { .. } | Decl::Builtin { .. }
-                )
+            d.name() == name && matches!(d, Decl::Eval { .. } | Decl::Foreign { .. })
         })?;
-        let is_builtin = matches!(module.bodies.get(index), Some(Decl::Builtin { .. }));
+        let is_builtin = matches!(
+            module.bodies.get(index),
+            Some(Decl::Foreign {
+                body: crate::ast::ForeignBody::Primitive(_),
+                ..
+            })
+        );
         if is_builtin {
             return Some((owner, module.bodies.get(index)?));
         }
@@ -8785,7 +8797,7 @@ impl TypeEnv {
     /// `__show_int`'s in `infer_kernel`, beside `ValueBuiltinOp::arity()`.
     pub fn builtin_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
         self.value_decl(name, from).and_then(|(_, d)| match d {
-            Decl::Builtin { sig, .. } => Some(sig),
+            Decl::Foreign { sig, .. } => Some(sig),
             _ => None,
         })
     }
@@ -11819,9 +11831,6 @@ impl TypeEnv {
                     self.validate_body_type_names(body, &tyvars, from)?;
                 }
             }
-            Decl::Builtin { sig, span, .. } => {
-                self.validate_type_expr(sig, &[], from, *span)?;
-            }
             Decl::Foreign { sig, span, .. } => {
                 self.validate_type_expr(sig, &[], from, *span)?;
             }
@@ -13427,7 +13436,7 @@ mod funcsig_tests {
 
     #[test]
     fn func_signature_carries_arg_and_result_types() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         // A two-argument function is a NEST: `Double -> Double -> Double`.
         let f = ValueTy::thunk(
             ValueTy::double_ty(&env),
@@ -13473,7 +13482,7 @@ mod builtin_array_sig_tests {
 
     #[test]
     fn array_construction_ops_register_index_typed_signatures() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         // Ask from a module with an IMPORT CHAIN: `signature` resolves a name
         // the way §5.5.2 requires, so a query from "no module" walks nothing
         // and finds nothing. `top_scope` is the chain's top, which reaches the
@@ -13485,7 +13494,7 @@ mod builtin_array_sig_tests {
             // `foreign`/signature line). `value_decl` is the one name→body
             // lookup, so it is what a reader uses here too.
             let sig = match env.value_decl(name, from).map(|(_, d)| d) {
-                Some(crate::ast::Decl::Builtin { sig, .. }) => sig.clone(),
+                Some(crate::ast::Decl::Foreign { sig, .. }) => sig.clone(),
                 other => panic!("{name} must be a declared builtin, got {other:?}"),
             };
             let sig = &sig;
@@ -13503,7 +13512,7 @@ mod builtin_array_sig_tests {
         }
         // arrayFromAssocs's THIRD argument is the index-typed assoc list.
         let sig = match env.value_decl("arrayFromAssocs", from).map(|(_, d)| d) {
-            Some(crate::ast::Decl::Builtin { sig, .. }) => sig.clone(),
+            Some(crate::ast::Decl::Foreign { sig, .. }) => sig.clone(),
             other => panic!("arrayFromAssocs must be a declared builtin, got {other:?}"),
         };
         let sig = &sig;
@@ -13526,13 +13535,13 @@ mod builtin_array_sig_tests {
         // The M8 flip: `arrayUpdate`/`arrayAccum` now take INDEX-typed
         // associations (`List (Tuple2 i e)`), resolved against the source array's
         // stored bounds by the interpreter — not flat `(Int offset, value)`.
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         // Resolved from a module with an import chain — see the note on
         // `array_construction_ops_register_index_typed_signatures`.
         let from = top_scope(&env);
         for name in ["arrayUpdate", "arrayAccum"] {
             let sig = match env.value_decl(name, from).map(|(_, d)| d) {
-                Some(crate::ast::Decl::Builtin { sig, .. }) => sig.clone(),
+                Some(crate::ast::Decl::Foreign { sig, .. }) => sig.clone(),
                 other => panic!("{name} must be a declared builtin, got {other:?}"),
             };
             let sig = &sig;
@@ -13561,7 +13570,7 @@ mod hkt_value_ty_tests {
 
     #[test]
     fn app_constructs() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let t = ValueTy::Con(
             env.intern(crate::types::ty::LIST_TY),
             vec![ValueTy::double_ty(&env)],
@@ -13573,7 +13582,7 @@ mod hkt_value_ty_tests {
     fn bool_is_a_declared_data_type_and_string_is_a_leaf() {
         // `Bool` is an ordinary declared sum type: `Data("Bool", [])`, exactly
         // like `Maybe`/`Either`. It is NOT a primitive value type.
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         assert_eq!(
             ValueTy::bool_ty(&env),
             ValueTy::Con(env.intern("Bool"), vec![])
@@ -13588,7 +13597,7 @@ mod hkt_value_ty_tests {
         // stay `ValueTy::String` (it unifies with string literals). `Bool` is
         // the Prelude's declared sum type, so its name resolves to the
         // zero-argument `Data` application the prelude registered.
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         assert_eq!(env.vty_of_name_in("Bool", 4), Some(ValueTy::bool_ty(&env)));
         assert_eq!(
             env.vty_of_name_in("String", 4),
@@ -13631,7 +13640,7 @@ mod hkt_value_ty_tests {
         // the same registry a program's names do — otherwise the prelude would
         // be a second, privileged name space and `World` would be a type only
         // by accident.
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         for name in [
             "World",
             "STRef",
@@ -13697,7 +13706,7 @@ mod hkt_value_ty_tests {
 
     #[test]
     fn match_ctor_pattern_rejects_extra_pattern_args() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let mut subst = Subst::default();
         // Pattern `f a b` (two type args) against `App(crate::types::ty::LIST_TY, [Double])`
         // (one slot): the extra `b` slot must reject the match.
@@ -13714,7 +13723,7 @@ mod hkt_value_ty_tests {
 
     #[test]
     fn match_ctor_pattern_matches_consumed_pattern_args() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let mut subst = Subst::default();
         // `f a` (one arg) against a List (one slot) matches.
         let pat = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(0)]);
@@ -13747,7 +13756,7 @@ mod channel_tests {
     fn buffer_is_an_ordinary_value_type() {
         // Linear lambda model: no Channel/Rate — a signal is just a buffer value
         // type, which CARRIES its element.
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let sig = ValueTy::buffer_ty(&env, ValueTy::double_ty(&env));
         let val = ValueTy::Con(env.intern("Point"), vec![]);
         assert_eq!(sig, ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)));
@@ -13759,7 +13768,7 @@ mod channel_tests {
 
     #[test]
     fn apply_preserves_value_types() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let s = Subst::default();
         let t = ArrowTy::value(ValueTy::int_ty(&env));
         let r = s.apply(&t);
@@ -13775,7 +13784,7 @@ mod ctor_table_tests {
     fn builtin_ctor_kinds_and_arities() {
         // The builtin container table itself, and — through it —
         // `type_ctor_arity`, the ONE arity answer every caller reads.
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         assert_eq!(env.type_ctor_arity(crate::types::ty::LIST_TY), Some(1)); // elem
         assert_eq!(env.type_ctor_arity("Maybe"), Some(1));
         // Haskell 2010 §6.3 declares no `Map` and no `Set`. They used to be
@@ -13800,7 +13809,9 @@ mod ctor_table_tests {
     fn builtin_shapes_are_acyclic() {
         // The injected Maybe/Tuple2/Either shapes must satisfy the v1 acyclicity
         // contract (the arena-capacity bound depends on it).
-        TypeEnv::with_builtins().check_acyclic().unwrap();
+        TypeEnv::with_builtins_mode(crate::mode::Mode::default())
+            .check_acyclic()
+            .unwrap();
     }
 
     #[test]
@@ -13808,7 +13819,7 @@ mod ctor_table_tests {
         // The instance-head check answers in KINDS now: a head's remaining
         // argument count is its kind, applied to the arguments it binds. The
         // former `instance_head_arity` helper is gone — one answer, not two.
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         // `Tuple2 a` — total 2, one bound ⇒ `* -> *` remaining.
         assert_eq!(env.kind_of("Tuple2"), Some(Kind::of_arity(2)));
         assert_eq!(
@@ -13845,7 +13856,7 @@ mod eq_ord_tests {
 
     #[test]
     fn builtin_eq_ord_registered_and_derived() {
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         // A declaration is OWNED, so the test declares its own record in its own
         // module instead of writing a flat table. `List` comes from the prelude's
         // text, and `derive_eq_ord` must cover it without a second declaration.
@@ -13907,7 +13918,7 @@ mod eq_ord_tests {
         // stream. There is nothing structural to compare, and GHC derives no
         // `Eq`/`Ord` for such a type, so the seed must skip it. Every name here
         // is `DataInfo::Opaque` in the prelude.
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let main = top_scope(&env);
         env.derive_eq_ord();
         for handle in ["World", "STRef", "STArray", "InputStream", "OutputStream"] {
@@ -13941,7 +13952,7 @@ mod eq_ord_tests {
         // The seed inserts only when the key is absent: a program's own
         // `instance Ord World` (however unusual) or a hand-written instance for
         // a comparable type must survive `derive_eq_ord`.
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let compiler = env
             .module_named(COMPILER_MODULE)
             .expect("the Compiler module");
@@ -14129,7 +14140,7 @@ mod seeded_tier_tests {
 
     #[test]
     fn the_seeded_tier_is_disjoint_from_declarations() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let c = compiler(&env);
         // The invariant: a name is seeded ONLY because no module declared it at
         // seeding time. Measured drift was `STArray` and `Tape`, each listed in
@@ -14328,7 +14339,7 @@ mod arity_tests {
 
     #[test]
     fn a_declared_shape_carries_its_arity_on_the_kind() {
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         env.begin_named_module("Test");
         env.bind(
             "Box",
@@ -14344,7 +14355,7 @@ mod arity_tests {
 
     #[test]
     fn an_opaque_declaration_carries_its_arity() {
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         env.begin_named_module("Test");
         env.bind("Cell", 1, NameKind::Handle { arity: 2 })
             .expect("bind");
@@ -14358,7 +14369,7 @@ mod seeding_shape_tests {
 
     #[test]
     fn a_two_constructor_declaration_is_a_sum_not_a_record() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         // The SHAPE is what this task pins. WHICH module `Bool` lands in is the
         // attribution defect Task 5 fixes (measured: it is module 1,
         // `primitives`, because registration ran before `begin_named_module`).
@@ -14375,7 +14386,7 @@ mod seeding_shape_tests {
 
     #[test]
     fn a_constructor_binding_carries_only_itself() {
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         // A constructor has its OWN space (§1.4 `conid`), so it is asked for
         // there. Measured on GHC 9.10.3: `data P = P` beside `P = 5` is an
         // error, not a shadow, so `Con` is not `Var`.
@@ -14402,7 +14413,7 @@ mod module_symbols_tests {
 
     #[test]
     fn each_module_keeps_its_own_declarations() {
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let a = env.begin_named_module("A");
         env.bind("X", a, NameKind::Handle { arity: 0 })
             .expect("A.X");
@@ -14428,7 +14439,7 @@ mod ownership_resolution_tests {
 
     #[test]
     fn one_entity_behind_two_routes_is_one_answer() {
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let d = env.begin_named_module("D");
         env.bind("d", d, NameKind::Handle { arity: 0 })
             .expect("D.d");
@@ -14445,7 +14456,7 @@ mod ownership_resolution_tests {
 
     #[test]
     fn two_distinct_entities_are_ambiguous() {
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let b = env.begin_named_module("B");
         env.bind("x", b, NameKind::Handle { arity: 0 })
             .expect("B.x");
@@ -14466,7 +14477,7 @@ mod ownership_resolution_tests {
 
     #[test]
     fn a_module_declaring_a_capability_name_makes_its_use_ambiguous() {
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let c = env
             .modules
             .iter()
@@ -14505,7 +14516,7 @@ mod ownership_resolution_tests {
 
     #[test]
     fn two_declarations_of_one_name_in_one_module_is_an_error() {
-        let mut env = TypeEnv::with_builtins();
+        let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         env.begin_named_module("T");
         env.bind("Y", 1, NameKind::Handle { arity: 0 })
             .expect("the first declaration is fine");

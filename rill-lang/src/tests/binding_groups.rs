@@ -62,7 +62,7 @@ fn an_open_chain_is_nonrec_throughout() {
 #[test]
 fn the_recursive_list_folds_of_data_foldable_are_rec() {
     use crate::types::ty::TypeEnv;
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let id = env.module_named("Data.Foldable").expect("Data.Foldable");
     let g = binding_groups(env.own_bodies(id));
     let mut rec: Vec<&str> = g

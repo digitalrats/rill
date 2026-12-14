@@ -237,7 +237,7 @@ fn bare_brackets_in_a_type_position_is_a_kind_error_not_a_parse_error() {
     }
     // At kind `* -> *` the bare constructor is exactly what is wanted:
     // `instance Functor []` in GHC terms.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     env.check_instance_head(
         "Functor",
         &TypeExpr::TName(crate::types::ty::LIST_TY.into()),
@@ -436,7 +436,7 @@ fn a_list_of_buffers_is_not_a_signal_signature() {
     let sig_of_src = |text: &str| {
         let toks = tokenize(text).unwrap();
         let prog = parse(&toks, text.as_bytes()).unwrap();
-        let env = TypeEnv::with_builtins();
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         prog.decls.iter().find_map(|d| match d {
             crate::ast::Decl::Foreign { name, sig, .. } if name == "merge" => {
                 // The signature is declared HERE, so its parameter names
@@ -524,7 +524,7 @@ fn nominal_spellings_behave_exactly_as_before() {
     // Accepting the bare form here was the exemption that made
     // `check_instance_head` unable to reject any ill-kinded bare head.
     let bare_list = TypeExpr::TName(crate::types::ty::LIST_TY.into());
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let err = env
         .check_instance_head(
             "Monoid",

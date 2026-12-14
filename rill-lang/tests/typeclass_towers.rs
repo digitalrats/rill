@@ -19,7 +19,7 @@ fn top_scope(env: &TypeEnv) -> ModuleId {
 }
 
 fn env() -> TypeEnv {
-    TypeEnv::with_builtins()
+    TypeEnv::with_builtins_mode(rill_lang::mode::Mode::default())
 }
 
 fn parse_ok(src: &str) {

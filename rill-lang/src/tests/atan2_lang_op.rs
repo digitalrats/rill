@@ -21,7 +21,12 @@ fn ffi() -> ForeignRegistry<f32> {
 fn atan2_over_buffers_is_elementwise() {
     // `atan2 a b : Buffer` is a curried value function over buffers
     // (elementwise). Feeding a known constant pair: (1.0, 1.0) → π/4.
-    let src = format!("main = atan2 ({DC_ONE}) ({DC_ONE});");
+    // The fixture must NAME its module. A headerless file IS `module Main`
+    // (Haskell 2010 §5.1), whose `main` owes `IO t` — and `atan2` over buffers
+    // yields a `FixedBuffer`, which GHC 9.10.3 rejects as `No instance for
+    // Fractional (IO t0)` when it is the entry. A module named `Test` has no
+    // such contract.
+    let src = format!("module Test where\nmain = atan2 ({DC_ONE}) ({DC_ONE});");
     let (decls, expr) = src
         .rsplit_once("main = ")
         .expect("the source must bind `main` to the evaluated expression");
@@ -48,7 +53,8 @@ fn atan2_in_value_position_lowers_to_buffer_bin() {
     use crate::ir::ValueInstr;
     use crate::lower::lower_with_cafs;
 
-    let src = format!("main = atan2 ({DC_ONE}) ({DC_ONE});");
+    // A named module: a headerless file is `Main`, whose `main :: IO t`.
+    let src = format!("module Test where\nmain = atan2 ({DC_ONE}) ({DC_ONE});");
     let toks = crate::lexer::tokenize(&src).unwrap();
     let mut prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
     // `square` is an ordinary catalog name the source IMPORTS (§5.3); this test

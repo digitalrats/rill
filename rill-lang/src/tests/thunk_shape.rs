@@ -13,7 +13,7 @@ use crate::types::ValueTy;
 /// ordinary constructor application `Con(name, [])` and naming it needs a
 /// table — the same one every other data type uses.
 fn env() -> TypeEnv {
-    TypeEnv::with_builtins()
+    TypeEnv::with_builtins_mode(crate::mode::Mode::default())
 }
 
 #[test]

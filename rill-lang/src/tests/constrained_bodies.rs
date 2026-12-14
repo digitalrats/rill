@@ -151,7 +151,7 @@ fn a_constrained_scheme_carries_its_constraint() {
 #[test]
 fn dict_unifies_only_with_the_same_class() {
     let sp = Span::new(0, 1);
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let num = ValueTy::Dict(env.intern("Num"));
     let eq = ValueTy::Dict(env.intern("Eq"));
 
@@ -199,7 +199,7 @@ fn dict_unifies_only_with_the_same_class() {
 
 #[test]
 fn dict_has_no_data_interpretation() {
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let dict = ValueTy::Dict(env.intern("Num"));
 
     // A dictionary is not a nominal data type: no instance can be selected by
@@ -261,7 +261,9 @@ fn dict_has_no_data_interpretation() {
     // The rank orders type FORMS, not the dictionary's class: two different
     // class witnesses share a rank (a rank comparison can order, never equate).
     assert_eq!(
-        kind_rank(&ValueTy::Dict(TypeEnv::with_builtins().intern("Eq"))),
+        kind_rank(&ValueTy::Dict(
+            TypeEnv::with_builtins_mode(crate::mode::Mode::default()).intern("Eq")
+        )),
         dict_rank,
         "the rank is per type form, not per class"
     );

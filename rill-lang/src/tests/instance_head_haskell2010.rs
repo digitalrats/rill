@@ -165,7 +165,7 @@ fn the_registry_holds_only_heads_the_standard_allows() {
     // environment runs every prelude head through the check, so a legal
     // environment is itself evidence. This asserts the two heads the standard's
     // §6.1.5 and Data.Ix require are present in their LEGAL spelling.
-    let env = TypeEnv::with_builtins();
+    let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
     let from = env
         .module_named("Prelude")
         .expect("the prelude is registered");
