@@ -15610,7 +15610,7 @@ mod tests {
         // constructor (OD-69: a buffer is an ordinary value and nothing coerces
         // into it — `osc * amp` alone is now a type error, GHC-shaped).
         let typed = ty_with(
-            "osc = sine 440 0.5 0; voice amp = osc * bufferFromDouble amp; foo = voice 0.5",
+            "osc = sine 440 0.5 0; voice amp = bufferMul osc (bufferFromDouble amp); foo = voice 0.5",
         )
         .unwrap();
         assert!(typed.type_env.is_caf("osc", typed.module));

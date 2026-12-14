@@ -5015,11 +5015,12 @@ class Buffer f where {
 
 instance Buffer FixedBuffer where { }
 
---  NO `instance Buffer Tape`: `Tape` is a name in the registry's
---  `buffer_ctors` seed but declares no TYPE anywhere (`resolve("Tape", TyCon,
---  RLC.base)` answers `Unknown`, MEASURED), so an instance head naming it is
---  not a declaration and cannot be checked. It returns with the type, not
---  before it.
+--  `Tape` is the SECOND buffer type: a block whose physical storage is
+--  rill-core's heap-backed `TapeLoop` (a circular buffer with large capacity)
+--  rather than a signal region page. It is a `Buffer` for the same reason
+--  `FixedBuffer` is — both are blocks of samples — and for the same reason it
+--  is NOT a `Num`/`Fractional`.
+instance Buffer Tape where { }
 
 "#;
 
@@ -5856,9 +5857,11 @@ pub enum Selected {
 /// becomes a `Compiler` declaration during seeding, which is what gives it an
 /// owner and a path.
 ///
-/// `STArray` and `Tape` are deliberately ABSENT: the PRELUDE declares them, and
-/// listing a prelude-declared name here gave it two owners — measured, §5.5.2
-/// reports that as `Ambiguous occurrence` at the use.
+/// `STArray` is deliberately ABSENT: the PRELUDE declares it, and listing a
+/// prelude-declared name here gave it two owners — measured, §5.5.2 reports
+/// that as `Ambiguous occurrence` at the use. `FixedBuffer` and `Tape` ARE
+/// compiler-supplied buffer constructors (the second is backed at runtime by
+/// rill-core's heap-allocated `TapeLoop`), so `RLC.base` declares them here.
 /// The HIGHEST tuple arity the language provides.
 ///
 /// Haskell 2010 §6.1.6 requires "at least 15"; GHC 9.10.3 provides exactly 64
@@ -5965,6 +5968,11 @@ pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     // kind) and measured as `Multiple declarations of Tuple2`.
     ("Array", 2),       // i e
     ("FixedBuffer", 1), // elem
+    // `Tape elem` is the second BUFFER type — an ordinary constructor
+    // application whose physical storage is rill-core's heap-backed
+    // `TapeLoop` rather than a signal region page. Like `FixedBuffer` it is a
+    // `Buffer` and NOT a `Num`.
+    ("Tape", 1),
 ];
 
 /// The tuple type constructors ABOVE arity 2: `Tuple3`, … `Tuple15`.
@@ -13915,9 +13923,11 @@ mod ctor_table_tests {
         assert_eq!(env.type_ctor_arity("Either"), Some(2));
         assert_eq!(env.type_ctor_arity("Array"), Some(2)); // i e
         assert_eq!(env.type_ctor_arity("Nope"), None);
-        // `STArray` and `Tape` are PRELUDE declarations, not seeded names:
-        // listing them in the seed table too gave one name TWO owners, which
-        // §5.5.2 reports as `Ambiguous occurrence` at the use.
+        // `STArray` is a PRELUDE declaration, not a seeded name: listing it in
+        // the seed table too gave one name TWO owners, which §5.5.2 reports as
+        // `Ambiguous occurrence` at the use. `Tape` IS a compiler-supplied
+        // container constructor (`RLC.base`), declared in
+        // [`BUILTIN_CTOR_KINDS`] beside `FixedBuffer`.
         assert_eq!(env.type_ctor_arity("STArray"), Some(3));
         assert_eq!(env.type_ctor_arity("Tape"), Some(1));
     }
@@ -14659,11 +14669,19 @@ mod recursive_compile_tests {
             .find(|(_, m)| m.name == "Prelude")
             .map(|(id, _)| *id)
             .expect("the prelude compiled");
+        // `Ratio` is `RLC.Classes`'s own declaration (`data Ratio a = ...`);
+        // the Prelude re-exports the class layer, it does not re-declare it.
+        let class_layer = env
+            .modules
+            .iter()
+            .find(|(_, m)| m.name == "RLC.Classes")
+            .map(|(id, _)| *id)
+            .expect("the class layer compiled");
         let ratio = env
-            .declared_in(prelude_id, "Ratio", NameSpace::TyCon)
-            .expect("Ratio is the prelude's own declaration");
+            .declared_in(class_layer, "Ratio", NameSpace::TyCon)
+            .expect("Ratio is RLC.Classes's own declaration");
         assert_eq!(
-            ratio.module, prelude_id,
+            ratio.module, class_layer,
             "a module's own declarations belong to it, not to whichever module registered last"
         );
         assert!(

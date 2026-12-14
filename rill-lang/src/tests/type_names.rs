@@ -744,18 +744,24 @@ fn the_registry_is_the_single_source() {
         Some(ValueTy::string_ty(&env))
     );
 
-    // 4. The derived `Eq`/`Ord` instance seed.
+    // 4. DERIVED `Eq`/`Ord` COMES ONLY FROM A `deriving` CLAUSE (§4.3.3).
+    //    `MyDouble`/`MyString` are bare `Scalar` declarations with no clause,
+    //    so `derive_eq_ord()` creates no instance for either of them — the old
+    //    registry sweep that handed every scalar `Eq`/`Ord` is gone.
     env.derive_eq_ord();
-    // Read from the module that DECLARED each type: `MyDouble` is `Mine`'s,
-    // `Double` is the `Compiler`'s.
     assert!(
-        env.instance_of("Eq", "MyDouble", m).is_some(),
-        "the derived Eq seed must include a registered scalar"
+        env.instance_of("Eq", "MyDouble", m).is_none(),
+        "a scalar declaration without `deriving` must not acquire `Eq`"
     );
     assert!(
-        env.instance_of("Ord", "MyDouble", m).is_some(),
-        "the derived Ord seed must include a registered scalar"
+        env.instance_of("Ord", "MyDouble", m).is_none(),
+        "a scalar declaration without `deriving` must not acquire `Ord`"
     );
+    assert!(
+        env.instance_of("Eq", "MyString", m).is_none(),
+        "a second scalar spelling does not get its own `Eq` instance"
+    );
+    // The compiler's own `Double` keeps its EXPLICIT prelude instance.
     assert!(
         env.instance_of("Eq", "Double", m).is_some(),
         "the compiler's own spelling keeps its instance"

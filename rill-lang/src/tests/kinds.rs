@@ -432,12 +432,27 @@ fn the_prelude_loads_with_every_head_kind_checked() {
     // `Arrow` nor `Kleisli`; they are `Control.Arrow`). rill keeps them in
     // `Control.Arrow`, which a program imports explicitly, so the Prelude does not
     // declare an `Arrow` instance and must not be asked for one.
-    for class in ["Functor", "Monad", "Monoid", "Num", "Buffer"] {
+    for class in ["Functor", "Monad", "Monoid", "Num"] {
         assert!(
             env.instance_classes(from).contains(&class.to_string()),
             "the prelude must declare at least one `{class}` instance"
         );
     }
+    // `Buffer` is the rill EXTENSION's class, not part of Haskell 2010's
+    // Prelude: it lives with its instances in `Rill.Classes` (re-exported by
+    // `Rill`, exactly as an extension library re-exports its own class layer).
+    let rill_classes = env
+        .module_named("Rill.Classes")
+        .expect("the Rill buffer class layer exists");
+    assert!(
+        env.instance_classes(rill_classes)
+            .contains(&"Buffer".to_string()),
+        "the Rill buffer layer must declare a `Buffer` instance"
+    );
+    assert!(
+        !env.instance_classes(from).contains(&"Buffer".to_string()),
+        "the Haskell 2010 Prelude must not declare the rill `Buffer` class"
+    );
 }
 
 // ---------------------------------------------------------------------------
