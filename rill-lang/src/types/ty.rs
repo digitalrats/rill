@@ -2250,6 +2250,9 @@ pub struct TypeEnv {
     /// numbering note. `0` therefore means "no module", and a query made from
     /// it walks an empty import chain.
     next_module: ModuleId,
+    /// The compiler-supplied modules for this environment's mode: the unified
+    /// registry (names, sources, visibility, implicit-`Prelude` policy).
+    pub(crate) builtin_modules: Vec<crate::types::registry::BuiltinModule>,
     /// Every module this environment knows, by id: `id → name`.
     ///
     /// A MODULE is the unit of declaration and of shadowing, and the PRELUDE
@@ -2510,6 +2513,8 @@ module Prelude (
     --  `concatMap` resolved to `Unknown` from a module importing `Prelude`.
     map, filter, head, tail, concatMap, print
 ) where
+import RLC.base;
+import RLC.Internal.ST;
 import RLC.Classes;
 import Data.Foldable;
 --  A CLASS WITH ITS OWN METHOD SUBSET (§5.2 form 2), stated as an IMPORT SPEC
@@ -3671,6 +3676,9 @@ flip f x y = f y x;
 /// `Ord` instances are. Only the four standard INSTANCES live here.
 pub(crate) const ARROW: &str = r#"
 module Control.Arrow where
+
+import RLC.base;
+
 --  --- `Arrow` (a LIBRARY module, NOT the Prelude) ----------------------------
 --  Haskell 2010 §9 does not declare `Arrow`; it is `Control.Arrow`. GHC 9.10.3
 --  measures `:i Arrow` as `Not in scope`, and a program declaring its own
@@ -3760,6 +3768,8 @@ instance (Monad m) => Arrow (Kleisli m) where {
 /// imports.
 pub(crate) const RLC_CLASSES: &str = r#"
 module RLC.Classes where
+
+import RLC.base;
 
 --  `Bool` is a DATA declaration of this layer, not of the Prelude: `Eq`/`Ord`/
 --  `Show` and every `if` need it, and GHC declares it alongside them in
@@ -3996,6 +4006,9 @@ class Show a where {
 pub(crate) const DATA_FOLDABLE: &str = r#"
 module Data.Foldable (Foldable(foldMap, foldr, foldl, fold, foldMap', foldr', foldl', foldr1, foldl1, toList, null, length, elem, maximum, minimum, sum, product)) where
 
+import RLC.base;
+import RLC.Classes;
+
 --  `Foldable` — GHC'S `base` ORGANISATION OF THE REPORT'S LIST FUNCTIONS.
 --
 --  MEASURED: the words `Foldable` and `Traversable` occur ZERO times anywhere in
@@ -4141,6 +4154,9 @@ instance Foldable (Tuple2 a) where {
 
 pub(crate) const DATA_IX: &str = r#"
 module Data.Ix where
+
+import RLC.base;
+
 --  --- Data.Ix (Haskell 2010 §14, chapter "Data.Array") -----------------------
 --  THE CLASS lives HERE, not in the Prelude. Measured on GHC 9.10.3: `rangeSize`
 --  with no import is `Variable not in scope`, and `import Data.Ix` brings it in.
@@ -4243,6 +4259,10 @@ module Data.Array (
     newArrayFlat, newArrayFromListFlat, getBounds, getElems, readArrayFlat,
     writeArrayFlat, modifyArrayFlat
 ) where
+import RLC.base;
+import RLC.Internal.ST;
+import Data.Ix;
+
 --  ---------------------------------------------------------------------------
 --  Data.Array — the constrained language-level array surface.
 --
@@ -4442,111 +4462,6 @@ writeArray arr ix v :: Ix i => STArray s i e -> i -> e -> ST s () = getBounds ar
 modifyArray arr ix f :: Ix i => STArray s i e -> i -> (e -> e) -> ST s () = getBounds arr >>= (\ b -> modifyArrayFlat arr (index b ix) f);
 "#;
 
-/// Where an imported module's TEXT comes from.
-///
-/// The variant is the only thing that differs between a module the compiler
-/// carries and one the source names, and it also answers "may this text spell
-/// `Int#`?". GHC 9.10.3 measures that distinction: `ghc-prim:GHC.Prim` spells
-/// its types `Int#`, `Double#`, `ByteArray#` because it belongs to the
-/// COMPILER, while a user module may not — Haskell 2010 §2.2 makes `#` a
-/// symbol, so `Int#` is not an identifier there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Source {
-    /// Text the compiler carries. Its owner is the compiler, so it may use the
-    /// primitive `#` spelling.
-    Embedded(&'static str),
-    /// SEVERAL texts, concatenated in order — one module assembled from
-    /// sections.
-    ///
-    /// `Embedded` holds ONE `&'static str`, and `concat!` only accepts literals,
-    /// so a module whose source is kept in sections could not be expressed as a
-    /// single constant. MEASURED why sections matter: a one-piece `PRELUDE`
-    /// made three edits in one session silently swallow the declarations that
-    /// followed, because `r#"` … `"#;` boundaries are invisible inside a
-    /// 60 KB string.
-    Sections(&'static [&'static str]),
-    /// A module whose declarations are ASSEMBLED in Rust rather than parsed
-    /// from text (`Compiler`, which owns every seeded name).
-    ///
-    /// It is an ordinary module in every other respect: it has a name, an id,
-    /// its own symbol table, and other modules import it. Only its SOURCE
-    /// differs, which is why the registry can treat it like any other entry.
-    Builtin,
-    /// A file on disk: the user's module, which may NOT spell `Int#`.
-    File(std::path::PathBuf),
-}
-
-impl Source {
-    /// The text, when the compiler carries it.
-    ///
-    /// `Sections` is JOINED here, once per module load: the parts are `const`
-    /// data and the join is a `String`, so this is the only place the pieces
-    /// become one text — every consumer below sees a single `&str` and needs no
-    /// knowledge of how it was kept.
-    pub fn text(&self) -> Option<String> {
-        match self {
-            Source::Embedded(text) => Some((*text).to_string()),
-            Source::Sections(parts) => Some(parts.concat()),
-            Source::Builtin | Source::File(_) => None,
-        }
-    }
-}
-
-/// One `import`.
-///
-/// This is NOT a module. A module is a name, an export list and a body — that is
-/// [`crate::ast::Module`], the one type `parser::parse` returns. This describes
-/// the importing side: WHICH module to bring in, WHAT to take from it, and WHEN
-/// the import applies.
-///
-/// The variants a language needs are all here: a built-in is
-/// `Source::Embedded`, a user `import` is `Source::File`. Nothing about the
-/// consuming side changes with the source — a module does not care where its
-/// text came from.
-///
-/// GHC 9.10.3 measures the split. Every module gets `import Prelude` and
-/// `import GHC.Prim` without writing them; the `GHC` module proper is a
-/// different thing — it lives in the hidden `ghc` package and is the compiler's
-/// own API (`import GHC` fails with «Could not load module 'GHC'. It is a member
-/// of the hidden package 'ghc-9.10.3'»), so rill has no analogue of that one.
-#[derive(Debug, Clone)]
-pub struct Import {
-    /// The module's name, as a diagnostic reports it and as
-    /// [`TypeEnv::imported_modules`] deduplicates it.
-    ///
-    /// `&'static str` because the implicit list is a `const`: a name the
-    /// compiler does not carry (a user `import` from a file) is the ONE case
-    /// that needs an owned string, and it takes [`Source::File`] with it — see
-    /// [`Import::name`]'s owned counterpart there rather than widening this
-    /// list. Widening it would force every built-in name to allocate.
-    pub name: String,
-    /// Where the module's text comes from.
-    pub source: Source,
-    /// The evaluation mode this import applies to: `None` for every mode,
-    /// `Some(Complete)` for a lazily-evaluated program only.
-    ///
-    /// A property of the IMPORT — "is this `import` line written here?" — never
-    /// of the module. `lazy-prelude` is an ordinary module; a Strict program
-    /// simply does not import it, exactly as a module that writes no
-    /// `import Data.List` does not see `sort`.
-    pub imported_in: Option<Mode>,
-    /// The IMPORT SPEC on this edge — GHC's `import M (x, y)` or
-    /// `import M hiding (x)` (§5.3.1).
-    ///
-    /// It belongs to the EDGE, not to the module: it says what the IMPORTER
-    /// takes, never what the module exports. That distinction is why the field
-    /// that used to stand here (`only`) was wrong — it set a module's SURFACE
-    /// from the importer's side.
-    pub spec: Option<crate::ast::ImportSpec>,
-}
-
-impl Import {
-    /// Whether this import applies to a program running `mode`.
-    pub fn applies_to(&self, mode: Mode) -> bool {
-        self.imported_in.is_none_or(|required| required == mode)
-    }
-}
-
 /// The IMPLICIT import list: every `import` a rill module gets without writing
 /// one, in order. `primitives` comes first because the others may name what it
 /// introduces.
@@ -4624,198 +4539,6 @@ pub const UNLIFTED_MODULE: &str = "RLC.prim";
 /// a fact about that mode rather than about the compiler, which is why it is
 /// written out: `compiler_modules` must agree with it, and a name added to one
 /// place has to be added to the other.
-/// The IMPLEMENTATION modules: supplied by the compiler, and NOT importable by
-/// a program.
-///
-/// This is GHC's `ghc-prim:GHC.Prim` + `ghc-internal:*` tier. A program reaches
-/// their contents only through the public modules below, which re-export what
-/// the language allows (`Control.Monad.ST` and `Data.STRef` are GHC's public
-/// faces of `GHC.Internal.ST`).
-///
-/// Kept separate from [`EXTENSION_MODULES`] because the two answer different
-/// questions: a name in this list may not be an import target, while everything
-/// in the other list is exactly what a program is expected to import.
-pub const INTERNAL_MODULES: &[&str] = &[COMPILER_MODULE, "RLC.prim", INTERNAL_ST_MODULE];
-
-/// The PUBLIC modules rill supplies and a program may import.
-///
-/// `Prelude` is §5.6.1's automatically imported module; `Rill`, `Data.Array`,
-/// `Data.Ix` and `Control.Arrow` are ordinary libraries a program names. They
-/// are compiler-owned in the sense that their text ships with the compiler, not
-/// in the sense of being hidden.
-pub const EXTENSION_MODULES: &[&str] = &[
-    "Prelude",
-    "Rill",
-    "Rill.Classes",
-    "RLC.Classes",
-    "Data.Array",
-    "Data.Ix",
-    "Data.Foldable",
-    "Control.Arrow",
-];
-
-/// Every module the compiler supplies, internal and public — the union of
-/// [`INTERNAL_MODULES`] and [`EXTENSION_MODULES`].
-///
-/// The consumers of this list ask "which modules does the compiler ship", not
-/// "which may a program import": [`TypeEnv::compiler_module_bodies`] walks it to
-/// get the bodies in dependency order, and the surface enumeration reads it to
-/// list what exists. A name added to either half is picked up here.
-pub const COMPILER_MODULES: &[&str] = &[
-    COMPILER_MODULE,
-    "RLC.prim",
-    INTERNAL_ST_MODULE,
-    // THE CLASS LAYER sits between the primitives and everything above it, the
-    // position GHC gives `GHC.Classes`/`GHC.Internal.Base`. `Data.Foldable` and
-    // the Prelude both name it, so it must come first.
-    "RLC.Classes",
-    "Data.Foldable",
-    "Prelude",
-    "Rill.Classes",
-    "Rill",
-    "Data.Array",
-    "Data.Ix",
-    "Control.Arrow",
-];
-
-/// Whether `name` is a compiler-owned module.
-///
-/// This answers "who SUPPLIES it", which is a different question from "may a
-/// program import it" — see [`is_private_module`] for that one.
-pub fn is_compiler_module(name: &str) -> bool {
-    COMPILER_MODULES.contains(&name)
-}
-
-/// Whether `name` is a module a PROGRAM may not import.
-///
-/// The `RLC.*` tier — the primitives, the seeded vocabulary and the `ST`
-/// family. GHC draws the same line: `ghc-prim:GHC.Prim` and
-/// `ghc-internal:*` are implementation modules, and a program reaches their
-/// contents through public modules (`GHC.Exts`, `Control.Monad.ST`,
-/// `Data.STRef`). rill has ONE public module for that role (§5.6.1's
-/// automatically-imported one), so anything the language allows is re-exported
-/// through the Prelude and nothing else is reachable.
-///
-/// MEASURED why this is a separate predicate: the import gate named
-/// `RLC.base` alone, so `import RLC.prim` (which hands out `State#`/`Int#`) and
-/// `import RLC.Internal.ST` both COMPILED.
-pub fn is_private_module(name: &str) -> bool {
-    INTERNAL_MODULES.contains(&name) || name.starts_with("RLC.")
-}
-
-pub fn compiler_modules(mode: Mode) -> Vec<Import> {
-    vec![
-        // THE COMPILER MODULE IS FIRST AND IMPLICIT. It owns every seeded name
-        // (`Tuple2`, `Maybe`, `runST`, the opaque handles), so every other module
-        // needs it — the role GHC's Prelude plays when it re-exports a service
-        // module. Its content is assembled in Rust, which is what `Builtin`
-        // says; nothing about its NAME, id or importers is special.
-        Import {
-            name: COMPILER_MODULE.to_string(),
-            source: Source::Builtin,
-            imported_in: None,
-            spec: None,
-        },
-        Import {
-            // THE `ST` FAMILY, a module of its own — GHC's
-            // `ghc-internal:GHC.Internal.ST`. It sits between the primitives and
-            // the Prelude because `ST s a` threads `State# s` (declared in
-            // `RLC.base`) and the Prelude's `runST`/`STRef` operations name it.
-            name: INTERNAL_ST_MODULE.to_string(),
-            source: Source::Builtin,
-            imported_in: None,
-            spec: None,
-        },
-        Import {
-            // THE CLASS LAYER, below the Prelude and above the primitives —
-            // GHC's `GHC.Classes` + `GHC.Internal.Base` + `GHC.Internal.Show`
-            // (+ Num/Enum) in one place. A program never imports it by name; the
-            // Prelude re-exports everything it declares.
-            name: "RLC.Classes".to_string(),
-            source: Source::Embedded(RLC_CLASSES),
-            imported_in: None,
-            spec: None,
-        },
-        // THE FOLDING LIBRARY. GHC's `Prelude` re-exports the class and the
-        // list-shaped methods, but NOT `toList`/`fold`/`foldMap'`/`foldr'`
-        // (MEASURED: those four are `Variable not in scope` without this
-        // import). The class lives here; the Prelude re-exports the subset a
-        // program reaches without an import.
-        Import {
-            name: "Data.Foldable".to_string(),
-            source: Source::Embedded(DATA_FOLDABLE),
-            imported_in: None,
-            spec: None,
-        },
-        Import {
-            // THE PUBLIC FAÇADE. GHC does not make a program write
-            // `import GHC.Internal.ST`: it imports `Control.Monad.ST`, which
-            // RE-EXPORTS the family, and `Data.STRef` for the cells. rill keeps
-            // one Prelude (§5.6.1's automatically imported module), so that is
-            // where the re-export lands — the family still has ONE declaration
-            // site (`RLC.Internal.ST`), which is what the split is for.
-            name: "Prelude".to_string(),
-            // THE MODE SELECTS THE CONTENT, not a second module: Strict is a
-            // rill extension whose contract bans recursion, so its Prelude is
-            // §9 minus the four functions that need it; Complete is Haskell 2010
-            // proper and carries all of §9. See `prelude_sections`.
-            source: Source::Sections(prelude_sections(mode)),
-            imported_in: None,
-            spec: None,
-        },
-        // THE BUFFER CLASS LAYER, a rill extension beside the signal
-        // vocabulary: `Buffer` describes a BLOCK of samples, which Haskell 2010
-        // does not have, so it lives with `sine` rather than in the Prelude.
-        // `Rill` imports it and re-exports `module Rill.Classes`.
-        Import {
-            name: "Rill.Classes".to_string(),
-            source: Source::Embedded(RILL_CLASSES),
-            imported_in: None,
-            spec: None,
-        },
-        Import {
-            name: "Rill".to_string(),
-            source: Source::Embedded(BUILTIN_FOREIGN_DECLS),
-            imported_in: None,
-            spec: None,
-        },
-        Import {
-            // THE STORAGE LIBRARY. §9 gives no `Array`, so a program reaches
-            // these names with `import Data.Array`.
-            //
-            // Its TEXT is Haskell (`bounds`, `(!)`, `array`, … are ordinary
-            // definitions over `Ix`); the operations they call (`arrayBounds`,
-            // `arrayFromList`) are `Decl::Builtin`s, which is why this module
-            // also imports `Compiler`.
-            name: "Data.Array".to_string(),
-            source: Source::Embedded(DATA_ARRAY),
-            imported_in: None,
-            spec: None,
-        },
-        // THE INDEX MODULE. Chapter 14's contents list names `Data.Ix` beside
-        // `Data.Array`: the class `Ix` and its four methods are the index
-        // vocabulary, and the array surface is written against it. A program
-        // that indexes an `Array` imports both, exactly as GHC requires.
-        //
-        // The class DECLARATION stays in the Prelude (a class is global
-        // evidence, like `Eq`), so this module carries the four standard
-        // INSTANCES. Its bodies name `listRange` and the tuple syntax, which
-        // `Compiler` supplies.
-        Import {
-            name: "Data.Ix".to_string(),
-            source: Source::Embedded(DATA_IX),
-            imported_in: None,
-            spec: None,
-        },
-        Import {
-            name: "Control.Arrow".to_string(),
-            source: Source::Embedded(ARROW),
-            imported_in: None,
-            spec: None,
-        },
-    ]
-}
-
 /// What a compilation unit receives WITHOUT writing an `import`.
 ///
 /// §5.6.1 names exactly one module:
@@ -4844,32 +4567,6 @@ pub fn compiler_modules(mode: Mode) -> Vec<Import> {
 /// needs the catalog moved OUT of this crate. `rill-sampler`/`rill-fft`/
 /// `rill-lofi` already depend on `rill-lang`, so the catalog cannot live there,
 /// and moving it is a separate change.
-pub fn implicit_imports(mode: Mode) -> Vec<Import> {
-    // A PROGRAM sees ONE module of the compiler's own: `prelude`. `RLC.base`,
-    // `RLC.prim` and `RLC.lazy` are the compiler's internals — the analogue of
-    // GHC's hidden `ghc` package — and cannot be named by a program at all.
-    //
-    // `RLC.lazy` used to be imported straight into every Complete-mode program,
-    // which leaked the compiler's own module into the user's scope: MEASURED,
-    // `data Tuple2 = MyPair Double` and a user `head` both reported
-    // `Ambiguous[T, RLC.base]`, and `RLC.base` cannot be imported, so §5.6.2's
-    // `hiding` escape hatch did not exist. Now `prelude` re-exports the four
-    // names `RLC.lazy` declares (only in Complete mode), so a program names
-    // `prelude` and hides from `prelude` — exactly as it hides from GHC's
-    // Prelude.
-    let name = "Prelude";
-    // `Rill` is NOT here any more: the FFI catalog is an ordinary module the
-    // program IMPORTS (`import Rill`), exactly as §5.3 makes a dependency
-    // something the source STATES. An implicit import made every program depend
-    // on the whole foreign catalog whether it used it or not, and it was the
-    // reason `onepole` could not be hidden (§5.1 forbids a hyphen in `modid`, so
-    // the old name could not even be written in an import list).
-    compiler_modules(mode)
-        .into_iter()
-        .filter(|i| i.name == name)
-        .collect()
-}
-
 /// The Prelude additions that only a LAZY program may have.
 ///
 /// `from` is an infinite lazy list. Under [`Mode::Realtime`] recursion is banned
@@ -5021,6 +4718,7 @@ pub(crate) const BUILTIN_FOREIGN_DECLS: &str = r#"
 --  (OD-69), so it belongs to the same signal surface; §5.2 lets an export list
 --  name an entity the module imports from `RLC.base`.
 module Rill (module Rill.Classes, bufferFromDouble) where
+import RLC.base;
 import Rill.Classes;
 
 foreign sine : Double -> Double -> Double -> FixedBuffer Double;
@@ -5679,6 +5377,96 @@ fn parse_import_names(src: &str) -> Vec<String> {
     out
 }
 
+/// Tarjan SCCs over a dependency graph; returns components in
+/// dependency-first order (a component follows every component it depends on).
+fn scc_dependency_order(
+    names: &[String],
+    graph: &HashMap<String, Vec<String>>,
+) -> Vec<Vec<String>> {
+    struct State {
+        index: usize,
+        stack: Vec<String>,
+        on_stack: HashSet<String>,
+        indices: HashMap<String, usize>,
+        low: HashMap<String, usize>,
+        out: Vec<Vec<String>>,
+    }
+    fn strongconnect(
+        v: &str,
+        graph: &HashMap<String, Vec<String>>,
+        names: &[String],
+        st: &mut State,
+    ) {
+        st.indices.insert(v.to_string(), st.index);
+        st.low.insert(v.to_string(), st.index);
+        st.index += 1;
+        st.stack.push(v.to_string());
+        st.on_stack.insert(v.to_string());
+        if let Some(deps) = graph.get(v) {
+            for w in deps {
+                if !st.indices.contains_key(w) {
+                    strongconnect(w, graph, names, st);
+                    let lw = st.low[w];
+                    let lv = st.low[v];
+                    st.low.insert(v.to_string(), lv.min(lw));
+                } else if st.on_stack.contains(w) {
+                    let iw = st.indices[w];
+                    let lv = st.low[v];
+                    st.low.insert(v.to_string(), lv.min(iw));
+                }
+            }
+        }
+        let lv = st.low[v];
+        let iv = st.indices[v];
+        if lv == iv {
+            let mut component = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(&w);
+                if names.iter().any(|n| n == &w) {
+                    component.push(w.clone());
+                }
+                if w == v {
+                    break;
+                }
+            }
+            component.sort();
+            if !component.is_empty() {
+                st.out.push(component);
+            }
+        }
+    }
+    let mut st = State {
+        index: 0,
+        stack: Vec::new(),
+        on_stack: HashSet::new(),
+        indices: HashMap::new(),
+        low: HashMap::new(),
+        out: Vec::new(),
+    };
+    for n in names {
+        if !st.indices.contains_key(n) {
+            strongconnect(n, graph, names, &mut st);
+        }
+    }
+    st.out
+}
+
+/// Parse the `import` declarations of an embedded module for their names and
+/// specs (§5.3), preserving source order.
+fn parse_embedded_imports(src: &str) -> Vec<(String, Option<crate::ast::ImportSpec>)> {
+    let Ok(toks) = crate::lexer::tokenize(src) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = crate::parser::parse(&toks, src.as_bytes()) else {
+        return Vec::new();
+    };
+    parsed
+        .imports
+        .into_iter()
+        .map(|i| (i.module, i.spec))
+        .collect()
+}
+
 fn import_embedded_module(
     env: &mut TypeEnv,
     module: ModuleId,
@@ -5715,34 +5503,6 @@ fn import_embedded_module(
     if let Err(e) = crate::desugar::desugar_program(&mut parsed, module) {
         panic!("the compiler-owned module `{}` must desugar: {e}", module);
     }
-    // THE MODULE'S OWN `import` DECLARATIONS (§5.3) ARE HONOURED.
-    //
-    // MEASURED DEFECT this fixes: a compiler-owned module's `import` lines were
-    // PARSED into `Module::imports` and then DISCARDED, while the dependency
-    // graph came from the Rust table `builtin_dependencies`. So writing
-    // `import RLC.Classes;` in a module's own text changed nothing, and the
-    // table had to be kept in step by hand — the exact duplication §5.3's
-    // textual import exists to remove.
-    //
-    // A dependency named here is compiled FIRST (the recursion in
-    // `compile_embedded_module` already walked what the TABLE said; this adds
-    // the edges the TEXT states), and the module is an importer of it.
-    let mut textual_deps: Vec<ModuleId> = Vec::new();
-    for decl in &parsed.imports {
-        let Some(target) = env.module_named(&decl.module) else {
-            panic!(
-                "a compiler-owned module imports unknown module `{}` (§5.3)",
-                decl.module
-            );
-        };
-        if !textual_deps.contains(&target) {
-            textual_deps.push(target);
-        }
-    }
-    for dep in &textual_deps {
-        env.add_import(module, *dep);
-    }
-
     // ALL declarations are REGISTERED; what the module EXPORTS is a separate
     // question, answered by its header (§5.2). Filtering registration by an
     // export list would make a private helper unnameable inside its own module.
@@ -6323,6 +6083,7 @@ impl TypeEnv {
         let mut env = TypeEnv {
             buffer_ctors,
             names,
+            builtin_modules: crate::types::registry::builtin_modules(mode),
             ..TypeEnv::default()
         };
         // The predefined scalar/primitive types: Haskell 2010 §6.4.1 spells the
@@ -6695,23 +6456,19 @@ impl TypeEnv {
         // module's dependencies first), so the loop below is a SET, not an
         // order — which is why `Data.Array` can depend on `Compiler` while
         // appearing before it in the list.
-        let mut typed_modules: Vec<(ModuleId, Vec<crate::ast::Decl>)> = Vec::new();
-        for entry in compiler_modules(mode) {
-            if !entry.applies_to(mode) {
-                continue;
-            }
-            if let Err(e) = env.compile_embedded_module(&entry, mode, &mut typed_modules) {
-                panic!(
-                    "the compiler-owned module `{}` must compile: {e}",
-                    entry.name
-                );
-            }
+        if let Err(e) = env.compile_builtin_text_modules(mode) {
+            panic!("a compiler-owned module must compile: {e}");
         }
         // NOW the superclass requirement can be checked: the classes and
         // instances exist. The earlier call site ran on empty tables and
         // silently passed — measured.
-        for entry in compiler_modules(mode) {
-            if let Some(root_id) = env.module_named(&entry.name) {
+        let names: Vec<String> = env
+            .builtin_modules
+            .iter()
+            .map(|m| m.name.to_string())
+            .collect();
+        for name in names {
+            if let Some(root_id) = env.module_named(&name) {
                 env.require_superclass_instances(root_id);
             }
         }
@@ -8439,16 +8196,22 @@ impl TypeEnv {
         // module. NOTE the deliberate absence of `Compiler`: the REPRESENTATION
         // is imported only by the compiler's own modules, which state it in
         // `builtin_dependencies`.
-        let implicit: Vec<ModuleId> = self
-            .modules
+        // The single implicit-`Prelude` point (§5.6.1): every module receives
+        // `import Prelude` unless the registry entry for that module says
+        // otherwise (the compiler's own layers below the Prelude).
+        let implicit_prelude = self
+            .builtin_modules
             .iter()
-            .filter(|(other, m)| {
-                **other != id && matches!(m.name.as_str(), "Prelude" | "primitives")
-            })
-            .map(|(other, _)| *other)
-            .collect();
-        for dep in implicit {
-            self.add_import(id, dep);
+            .find(|m| m.name == self.module_name(id))
+            .map(|m| m.implicit_prelude)
+            .unwrap_or(true);
+        if implicit_prelude {
+            if let Some(prelude_id) = self.module_named("Prelude") {
+                let still_named = self.module_name(id) != "Prelude";
+                if still_named {
+                    self.add_import(id, prelude_id);
+                }
+            }
         }
         // EVERY module exports what it DECLARES, so state that now — after the
         // imports exist, which a surface list needs (§5.2 lets an entry be an
@@ -8486,156 +8249,170 @@ impl TypeEnv {
         id
     }
 
-    /// Compile one compiler-owned module RECURSIVELY.
+    /// Compile every compiler-supplied TEXT module in dependency order.
     ///
-    /// Compiling a module compiles its imports first, in order — `Compiler`
-    /// before `PRELUDE`, so the prelude's bodies may name `Integer`. The module
-    /// then registers its declarations into ITS OWN `ModuleSymbols` and, once
-    /// every implicit import is in place, its bodies are type-checked with that
-    /// module as the reading frame.
-    ///
-    /// `typed_modules` collects `(id, decls)` so the caller can type the bodies
-    /// AFTER the capability tier exists (a body names `List`/`Tuple2`/`Maybe`,
-    /// which only the tier supplies).
-    pub fn compile_embedded_module(
+    /// The dependency graph is read from each module's own `import`
+    /// declarations (§5.3); the order is the strongly-connected-component
+    /// condensation, so modules may import each other (§5.7). Frames for one
+    /// component are created before any of its declarations are registered, so
+    /// mutual imports resolve.
+    pub fn compile_builtin_text_modules(
         &mut self,
-        import: &Import,
         mode: crate::mode::Mode,
-        typed_modules: &mut Vec<(ModuleId, Vec<crate::ast::Decl>)>,
-    ) -> Result<ModuleId, CompileError> {
-        // The repeat guard: a module compiles once.
-        if let Some(existing) = self
-            .modules
+    ) -> Result<(), CompileError> {
+        let registry = self.builtin_modules.clone();
+        let text_modules: Vec<&crate::types::registry::BuiltinModule> = registry
             .iter()
-            .find(|(_, m)| m.name == import.name)
-            .map(|(id, _)| *id)
-        {
-            return Ok(existing);
-        }
-        // A `Builtin` module was already created and filled before the loop
-        // that reaches here (it must exist first, since every module depends on
-        // it), so the cache lookup above returned it. Reaching this point means
-        // one is asked for without having been built.
-        if matches!(import.source, Source::Builtin) {
-            return Err(CompileError::Type {
-                msg: format!(
-                    "the builtin module `{}` must be created before anything imports it",
-                    import.name
-                ),
-                span: Span::new(0, 0),
-            });
-        }
-        let Some(text) = import.source.text() else {
-            return Err(CompileError::Type {
-                msg: format!("`{}` is not a compiler-owned module", import.name),
-                span: Span::new(0, 0),
-            });
-        };
-
-        // 1. The DEPENDENCIES first, as the module DECLARES them.
-        //
-        //    Not "everything listed before me": a module used to import whatever
-        //    happened to precede it in `IMPLICIT_IMPORTS`, so the order of that
-        //    list carried meaning and a module could not say what it needed.
-        //    `builtin_dependencies` states the graph, and the registry walks it.
-        let deps = crate::types::registry::builtin_dependencies(&import.name);
-        let mut dep_ids: Vec<ModuleId> = Vec::new();
-        for dep_name in &deps {
-            let Some(dep) = compiler_modules(mode)
+            .filter(|m| matches!(m.source, crate::types::registry::BuiltinSource::Text(_)))
+            .collect();
+        // Graph edges: module name -> imported compiler module names, in
+        // source order, deduplicated.
+        let mut graph: HashMap<String, Vec<String>> = HashMap::new();
+        let mut texts: HashMap<String, String> = HashMap::new();
+        let known: HashSet<String> = registry.iter().map(|m| m.name.to_string()).collect();
+        for m in &text_modules {
+            let text = m.text().expect("text module has text");
+            let mut imported: Vec<String> = parse_import_names(&text)
                 .into_iter()
-                .find(|d| d.name == *dep_name && d.applies_to(mode))
-            else {
-                continue;
-            };
-            let id = self.compile_embedded_module(&dep, mode, typed_modules)?;
-            if !dep_ids.contains(&id) {
-                dep_ids.push(id);
+                .filter(|n| known.contains(n) && n != m.name)
+                .collect();
+            // The implicit-`Prelude` edge (§5.6.1) is part of the dependency
+            // graph too, so SCC ordering places the Prelude first.
+            if m.implicit_prelude && m.name != "Prelude" && !imported.iter().any(|n| n == "Prelude")
+            {
+                imported.push("Prelude".to_string());
             }
+            graph.insert(m.name.to_string(), imported);
+            texts.insert(m.name.to_string(), text);
         }
-
-        // 1b. THE MODULE'S OWN `import` LINES (§5.3), BEFORE ANYTHING ELSE.
-        //
-        //     THE RULE IS THE SAME FOR EVERY MODULE: compile its imports first,
-        //     then itself. A compiler-owned module used to take its graph from
-        //     the Rust table `builtin_dependencies` and IGNORE its own `import`
-        //     lines — they were parsed into `Module::imports` and dropped. The
-        //     Prelude is where that showed: it imports `RLC.Classes`, the table
-        //     did not say so, and every class name was missing while its bodies
-        //     were typed.
-        //
-        //     Reading the text means the graph is stated ONCE, where Haskell
-        //     states it.
-        let textual = parse_import_names(&text);
-        for dep_name in &textual {
-            let Some(dep) = compiler_modules(mode)
-                .into_iter()
-                .find(|d| d.name == *dep_name && d.applies_to(mode))
-            else {
-                continue;
-            };
-            let id = self.compile_embedded_module(&dep, mode, typed_modules)?;
-            if !dep_ids.contains(&id) {
-                dep_ids.push(id);
+        let roots: Vec<String> = text_modules.iter().map(|m| m.name.to_string()).collect();
+        let order = scc_dependency_order(&roots, &graph);
+        // Group into SCCs (a singleton without a self-loop may run immediately).
+        let mut placed: HashSet<String> = HashSet::new();
+        for scc in order {
+            // Frame every module of the component first, with imports to the
+            // already-compiled dependencies. Imports inside the component are
+            // added once all frames exist.
+            let mut ids: Vec<(ModuleId, String)> = Vec::new();
+            for name in &scc {
+                if let Some(existing) = self.module_named(name) {
+                    ids.push((existing, name.clone()));
+                    continue;
+                }
+                let id = self.begin_named_module(name);
+                self.imported_modules.insert(name.clone());
+                for dep in graph.get(name).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    if let Some(dep_id) = self.module_named(dep) {
+                        self.add_import(id, dep_id);
+                    }
+                }
+                ids.push((id, name.clone()));
             }
-        }
-
-        // 1c. §5.6.1: EVERY module gets the Prelude implicitly. The modules
-        //     BELOW the Prelude are the exception by construction — they are
-        //     what the Prelude is built ON, so an edge to it would be the cycle
-        //     the layer split removes.
-        let below_prelude = matches!(
-            import.name.as_str(),
-            "RLC.base" | "RLC.prim" | "Prelude" | "RLC.Classes" | "RLC.Internal.ST"
-        );
-        if !below_prelude {
-            if let Some(prelude_id) = self.module_named("Prelude") {
-                if !dep_ids.contains(&prelude_id) {
-                    dep_ids.push(prelude_id);
+            // Now that every frame in the component exists, add the edges of
+            // the explicit imports (with their specs, §5.3.1) and the implicit
+            // Prelude edge for modules that take one.
+            for (id, name) in &ids {
+                let text = texts.get(name).expect("module text");
+                let specs = parse_embedded_imports(text);
+                for (dep_name, spec) in &specs {
+                    if let Some(dep_id) = self.module_named(dep_name) {
+                        self.add_import(*id, dep_id);
+                        if spec.is_some() {
+                            self.set_import_spec(*id, dep_id, spec.clone());
+                        }
+                    }
+                }
+                let implicit = registry
+                    .iter()
+                    .find(|m| m.name == name)
+                    .map(|m| m.implicit_prelude)
+                    .unwrap_or(false);
+                if implicit && name != "Prelude" {
+                    if let Some(prelude_id) = self.module_named("Prelude") {
+                        self.add_import(*id, prelude_id);
+                    }
+                }
+            }
+            for (id, name) in &ids {
+                if placed.contains(name) {
+                    continue;
+                }
+                placed.insert(name.clone());
+                let text = texts.get(name).expect("module text");
+                let decls = import_embedded_module(self, *id, name, text);
+                if let Some(module) = self.modules.get_mut(id) {
+                    module.bodies = decls;
                 }
             }
         }
+        Ok(())
+    }
 
-        // 2. The frame, WITH the imports the recursion decided.
-        let id = self.begin_module_with_imports(&import.name, &dep_ids);
-        self.imported_modules.insert(import.name.clone());
-
-        // 3. Its own declarations into ITS OWN table.
-        let decls = import_embedded_module(self, id, &import.name, &text);
-        // The module's BODIES, beside the names it owns.
-        if let Some(module) = self.modules.get_mut(&id) {
-            module.bodies = decls.clone();
+    /// Depth-first post-order over the dependency graph (used by queries that
+    /// walk what a module imports).
+    fn collect_dependency_order(
+        &self,
+        id: ModuleId,
+        seen: &mut HashSet<ModuleId>,
+        order: &mut Vec<ModuleId>,
+    ) {
+        if !seen.insert(id) {
+            return;
         }
-        typed_modules.push((id, decls));
-        Ok(id)
+        for dep in self.imports_of(id).iter().copied() {
+            self.collect_dependency_order(dep, seen, order);
+        }
+        order.push(id);
+    }
+
+    /// Whether a program may name `module` in an `import` declaration.
+    pub fn is_importable_module(&self, module: &str) -> bool {
+        if module.starts_with("RLC.") {
+            return false;
+        }
+        self.builtin_modules
+            .iter()
+            .find(|m| m.name == module)
+            .map(|m| m.importable)
+            .unwrap_or(true)
+    }
+
+    /// The compiler-owned modules in SCC dependency order: a module follows
+    /// what it imports. Mutually recursive modules appear together.
+    pub fn compiler_module_order(&self) -> Vec<ModuleId> {
+        let names: Vec<String> = self
+            .builtin_modules
+            .iter()
+            .map(|m| m.name.to_string())
+            .collect();
+        let graph: HashMap<String, Vec<String>> = names
+            .iter()
+            .map(|name| {
+                let deps = self
+                    .module_named(name)
+                    .map(|id| {
+                        self.imports_of(id)
+                            .iter()
+                            .filter_map(|d| self.modules.get(d).map(|m| m.name.clone()))
+                            .filter(|d| self.builtin_modules.iter().any(|b| b.name == d))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (name.clone(), deps)
+            })
+            .collect();
+        let order = scc_dependency_order(&names, &graph);
+        order
+            .into_iter()
+            .flat_map(|scc| scc.into_iter())
+            .filter_map(|n| self.module_named(&n))
+            .collect()
     }
 
     /// The bodies of the COMPILER modules, in dependency order.
-    ///
-    /// This is what `prelude_decls` used to be: a flat list of the Prelude's
-    /// value definitions (`&&`, `gcd`, `++`, …) that inference types as one
-    /// group. The flat list is gone — each body lives in the module that
-    /// declares it ([`ModuleInfo::bodies`]), and this answers "the compiler's
-    /// modules, dependencies first" instead of "a list somebody appended to".
-    ///
-    /// Dependency order matters: `prelude` names `Integer` from `primitives`,
-    /// so `primitives` has to come first. The walk is the declared graph
-    /// ([`crate::types::registry::builtin_dependencies`]), not a positional
-    /// list.
-    ///
-    /// Only VALUE definitions, type synonyms and newtypes are returned, and
-    /// `main` is excluded: those are the forms whose BODIES inference types
-    /// (a `typeclass`, `instance`, `data` or `foreign` is registered, not
-    /// typed, and `main` is the program's own entry).
     pub fn compiler_module_bodies(&self) -> Vec<Decl> {
-        let mut order: Vec<ModuleId> = Vec::new();
-        let mut seen: HashSet<ModuleId> = HashSet::new();
-        for name in COMPILER_MODULES {
-            if let Some(id) = self.module_named(name) {
-                self.collect_dependency_order(id, &mut seen, &mut order);
-            }
-        }
         let mut out = Vec::new();
-        for id in order {
+        for id in self.compiler_module_order() {
             let Some(module) = self.modules.get(&id) else {
                 continue;
             };
@@ -8650,42 +8427,6 @@ impl TypeEnv {
             }
         }
         out
-    }
-
-    /// The compiler-owned modules in DEPENDENCY order — a module follows what
-    /// it imports.
-    ///
-    /// The typing pass needs the same order registration used: a module's bodies
-    /// are checked against its imports' schemes, so the imports must be typed
-    /// first. This is the declared graph
-    /// ([`crate::types::registry::builtin_dependencies`]), not a positional
-    /// list, so a newly added module needs no second place to be mentioned in.
-    pub fn compiler_module_order(&self) -> Vec<ModuleId> {
-        let mut order: Vec<ModuleId> = Vec::new();
-        let mut seen: HashSet<ModuleId> = HashSet::new();
-        for name in COMPILER_MODULES {
-            if let Some(id) = self.module_named(name) {
-                self.collect_dependency_order(id, &mut seen, &mut order);
-            }
-        }
-        order
-    }
-
-    /// Depth-first post-order over the dependency graph: a module follows what
-    /// it depends on.
-    fn collect_dependency_order(
-        &self,
-        id: ModuleId,
-        seen: &mut HashSet<ModuleId>,
-        order: &mut Vec<ModuleId>,
-    ) {
-        if !seen.insert(id) {
-            return;
-        }
-        for dep in self.imports_of(id).iter().copied() {
-            self.collect_dependency_order(dep, seen, order);
-        }
-        order.push(id);
     }
 
     /// The DECLARATION a value name denotes, read from the module that OWNS it.

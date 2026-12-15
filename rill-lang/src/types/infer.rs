@@ -5642,9 +5642,11 @@ fn infer_module_in(
     // Prelude, and nothing forced the two to agree. A module's implicit imports
     // are a property of the MODE, so they are asked of the function that owns
     // that answer.
-    for import in crate::types::ty::implicit_imports(m.mode) {
-        if let Some(id) = env.module_named(&import.name) {
-            env.add_import(main_module, id);
+    for module in env.builtin_modules.clone() {
+        if module.implicit_for_units {
+            if let Some(id) = env.module_named(module.name) {
+                env.add_import(main_module, id);
+            }
         }
     }
     // THE MODULE'S OWN IMPORT DECLARATIONS (Haskell 2010 §5.3).
@@ -5705,7 +5707,7 @@ fn infer_module_in(
         // language is allowed to name — the role `Control.Monad.ST` and
         // `Data.STRef` play for GHC's `GHC.Internal.ST`. A name the Prelude does
         // NOT re-export is therefore not reachable at all, which is the point.
-        if crate::types::ty::is_private_module(&decl.module) {
+        if !env.is_importable_module(&decl.module) {
             return Err(CompileError::Type {
                 msg: format!(
                     "`{}` is an internal module and cannot be imported; what the \
