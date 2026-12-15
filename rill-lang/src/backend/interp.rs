@@ -8525,8 +8525,18 @@ fn run_call<T: Transcendental, const BUF: usize>(
     let base = world.value_regs_top;
     let top = base + frag.num_value_regs;
     if top > world.value_regs.len() {
-        latch_exhaustion(ir, world, "call scratch (max_call_regs)");
-        return None;
+        // A LAZY program's recursion depth is data-dependent: `foldl` over a
+        // 1000-element list nests one fragment frame per element, so the
+        // acyclic build-time bound (`fragments × max_regs`) is only a starting
+        // capacity. Growing the call scratch here is the lazy-mode counterpart
+        // of the arena's growable pool; the RT contract keeps the hard bound.
+        if ir.suspends_calls() {
+            let new_len = top.max(world.value_regs.len().saturating_mul(2));
+            world.value_regs.resize(new_len, None);
+        } else {
+            latch_exhaustion(ir, world, "call scratch (max_call_regs)");
+            return None;
+        }
     }
     // 1. Bind the env Record fields as capture cells. For an eager call every
     //    field is a capture (the args come from the caller's registers); for a

@@ -29,12 +29,43 @@ fn split_main(src: &str) -> (&str, &str) {
 
 /// Compile `src`, run it once, and return the program and its single result.
 fn run(src: &str) -> (WorldState<f32, 256>, Value) {
-    let (decls, expr) = split_main(src);
-    let ffi = ForeignRegistry::<f32>::new();
-    let prog = eval_importing_with(&["Data.Array"], decls, expr, ffi)
-        .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
-    let v = output(&prog);
+    let (prog, v, _ir) = run_with_ir(src);
     (prog, v)
+}
+
+/// [`run`] plus the `Ir`, which a test needs to FORCE a lazy field.
+fn run_with_ir(src: &str) -> (WorldState<f32, 256>, Value, crate::ir::Ir) {
+    let (decls, expr) = split_main(src);
+    let ir = crate::compile_eval::<f32, 256>(&with_array_import(decls), expr, Mode::default())
+        .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let mut prog = WorldState::<f32, 256>::new(crate::program::WorldConfig {
+        ffi: Some(ForeignRegistry::<f32>::new()),
+        ..Default::default()
+    });
+    crate::test_eval(&ir, &mut prog).unwrap_or_else(|e| panic!("eval failed: {e}\nsrc:\n{src}"));
+    let v = output(&prog);
+    (prog, v, ir)
+}
+
+/// `decls` with `import Data.Array` stated after any leading pragma/header.
+fn with_array_import(decls: &str) -> String {
+    let mut rest = decls;
+    let mut out = String::new();
+    loop {
+        let trimmed = rest.trim_start();
+        if !trimmed.starts_with("{-#") {
+            break;
+        }
+        let Some(end) = trimmed.find("#-}") else {
+            break;
+        };
+        out.push_str(&rest[..rest.len() - trimmed.len() + end + 3]);
+        out.push('\n');
+        rest = &trimmed[end + 3..];
+    }
+    out.push_str("import Data.Array\n");
+    out.push_str(rest);
+    out
 }
 
 /// The single run result of an already-run program.
@@ -93,6 +124,14 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     )
 }
 
+/// The two field REFS of a `Tuple2` record value.
+fn pair_refs(v: &Value) -> (ArenaRef, ArenaRef) {
+    match v {
+        Value::Sum(_, fields) if fields.len() == 2 => (fields[0], fields[1]),
+        other => panic!("expected a Tuple2 record, got {other:?}"),
+    }
+}
+
 /// The stored bounds and flat element refs of an immutable `Array` output.
 fn array_parts(v: &Value) -> (ArenaRef, Vec<ArenaRef>) {
     match v {
@@ -145,12 +184,20 @@ fn starray_bounds_and_elems_read_the_whole_cell() {
          }});",
         new_array_0_to_2("7.0")
     );
-    let (prog, v) = run(&src);
-    let (bounds, elems) = pair_values(&prog, &v);
-    let (lo, hi) = pair_values(&prog, &bounds);
+    let (mut prog, v, ir) = run_with_ir(&src);
+    // A pair's fields are thunks until demanded (Complete's laziness), so
+    // each read forces the field it observes.
+    let (bounds_ref, elems_ref) = pair_refs(&v);
+    let bounds = common::field_value(&mut prog, &ir, bounds_ref);
+    let (lo_ref, hi_ref) = pair_refs(&bounds);
+    let lo = common::field_value(&mut prog, &ir, lo_ref);
+    let hi = common::field_value(&mut prog, &ir, hi_ref);
     assert_eq!(integral(&prog, &lo), 0, "the lower bound reads back");
     assert_eq!(integral(&prog, &hi), 2, "the upper bound reads back");
-    let (count, overwritten) = pair_values(&prog, &elems);
+    let elems = common::field_value(&mut prog, &ir, elems_ref);
+    let (count_ref, overwritten_ref) = pair_refs(&elems);
+    let count = common::field_value(&mut prog, &ir, count_ref);
+    let overwritten = common::field_value(&mut prog, &ir, overwritten_ref);
     assert_int_at(&prog, &count, 3);
     assert_double_at(&prog, &overwritten, 9.0);
 }
@@ -203,8 +250,10 @@ fn frozen_array_is_usable_after_the_region_closes() {
          }}));",
         new_array_0_to_2("0.0")
     );
-    let (prog, v) = run(&src);
-    let (len, last) = pair_values(&prog, &v);
+    let (mut prog, v, ir) = run_with_ir(&src);
+    let (len_ref, last_ref) = pair_refs(&v);
+    let len = common::field_value(&mut prog, &ir, len_ref);
+    let last = common::field_value(&mut prog, &ir, last_ref);
     assert_int_at(&prog, &len, 3);
     assert_double_at(&prog, &last, 30.0);
 }

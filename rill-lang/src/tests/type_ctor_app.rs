@@ -16,26 +16,23 @@ mod common;
 use crate::arena::Value32 as Value;
 use common::*;
 
+/// Run `expr` under `mode` and return the world (whose result is the expression).
+fn value_program_mode(decls: &str, expr: &str, mode: crate::mode::Mode) -> WorldState<f32, 256> {
+    eval_mode::<256>(decls, expr, crate::ffi::ForeignRegistry::new(), mode)
+        .unwrap_or_else(|e| panic!("`{expr}` must compile and run, got: {e}"))
+}
+
+fn value_of_mode(decls: &str, expr: &str, mode: crate::mode::Mode) -> Value {
+    out_value(&value_program_mode(decls, expr, mode))
+}
+
 /// Run `expr` and return the arena value it produced.
 fn value_program(decls: &str, expr: &str) -> WorldState<f32, 256> {
-    eval_mode::<256>(
-        decls,
-        expr,
-        crate::ffi::ForeignRegistry::new(),
-        crate::mode::Mode::Realtime,
-    )
-    .unwrap_or_else(|e| panic!("`{expr}` must compile and run, got: {e}"))
+    value_program_mode(decls, expr, crate::mode::Mode::Realtime)
 }
 
 fn value_of(decls: &str, expr: &str) -> Value {
-    let prog = eval_mode::<256>(
-        decls,
-        expr,
-        crate::ffi::ForeignRegistry::new(),
-        crate::mode::Mode::Realtime,
-    )
-    .unwrap_or_else(|e| panic!("`{expr}` must compile and run, got: {e}"));
-    out_value(&prog)
+    value_of_mode(decls, expr, crate::mode::Mode::Realtime)
 }
 
 /// Whether `expr` evaluates to `True` (the Prelude `data Bool = False | True`;
@@ -141,10 +138,12 @@ fn list_of_int_and_list_of_bool_are_both_constructible() {
     // `length` is a LIFTED `Int` — `data Int = I# Int#`, so the value is
     // `Sum(0, [Int#])`. `integral` reads the constructor and the bare word
     // alike, which is what a test should assert: the NUMBER, not its spelling.
+    // `length` is the recursive `Foldable []` method (`foldlOverList`), so the
+    // value is defined in Complete — Realtime's acyclic contract excludes it.
     assert_eq!(
         integral(
-            &value_program("", "length [1.0, 2.0]"),
-            &value_of("", "length [1.0, 2.0]")
+            &value_program_mode("", "length [1.0, 2.0]", crate::mode::Mode::Complete),
+            &value_of_mode("", "length [1.0, 2.0]", crate::mode::Mode::Complete)
         ),
         2,
         "length must be 2"
@@ -152,8 +151,16 @@ fn list_of_int_and_list_of_bool_are_both_constructible() {
     let decls = "data Color = Red | Green;";
     assert_eq!(
         integral(
-            &value_program(decls, "length [Red, Green, Red]"),
-            &value_of(decls, "length [Red, Green, Red]")
+            &value_program_mode(
+                decls,
+                "length [Red, Green, Red]",
+                crate::mode::Mode::Complete
+            ),
+            &value_of_mode(
+                decls,
+                "length [Red, Green, Red]",
+                crate::mode::Mode::Complete
+            )
         ),
         3,
         "a list of a declared sum type is constructible through the same `Con`"

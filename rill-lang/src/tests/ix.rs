@@ -131,14 +131,21 @@ fn output(prog: &WorldState<f32, 256>) -> Value {
 /// Compile `src` and run it once against the foreign generator registry (the
 /// buffer generators `sine`/`square` are FFI builtins), so a program may
 /// bridge buffers and arrays.
-fn buffer_program(src: &str) -> (WorldState<f32, 256>, Value) {
+fn buffer_program(src: &str) -> (WorldState<f32, 256>, Value, crate::ir::Ir) {
     let (decls, expr) = split_main(src);
+    let ir =
+        crate::compile_eval::<f32, 256>(&with_array_import(decls), expr, crate::Mode::default())
+            .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let mut ffi = ForeignRegistry::<f32>::new();
     crate::register::register_foreign_generators(&mut ffi);
-    let prog = eval_importing_with(&["Data.Array"], decls, expr, ffi)
-        .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
+    let mut prog = WorldState::<f32, 256>::new(crate::program::WorldConfig {
+        ffi: Some(ffi),
+        params: rill_core::Params::new(common::RATE),
+        ..Default::default()
+    });
+    crate::test_eval(&ir, &mut prog).unwrap_or_else(|e| panic!("eval failed: {e}\nsrc:\n{src}"));
     let v = output(&prog);
-    (prog, v)
+    (prog, v, ir)
 }
 
 /// Run `src` expecting the latched value-track fault, and return its detail.
@@ -943,8 +950,11 @@ fn array_from_buffer_round_trips_through_buffer_from_array() {
     let src = "{-# MODE complete #-}\n\
         main = (\\ arr -> (length (elems arr), bufferFromArray arr)) \
             (arrayFromBuffer (sine 440.0 0.5 0.0));";
-    let (prog, v) = buffer_program(src);
-    let (len, _buf) = pair_values(&prog, &v);
+    let (mut prog, v, ir) = buffer_program(src);
+    // A pair's fields are thunks until demanded (Complete's laziness), so
+    // reading the length forces it — the demand the assertion makes.
+    let (len_ref, _buf_ref) = pair_refs(&v);
+    let len = common::field_value(&mut prog, &ir, len_ref);
     // `length` is a LIFTED `Int` (`I# n#`), so the payload is one projection
     // down; `integral` reads either spelling.
     assert_eq!(
@@ -960,7 +970,7 @@ fn array_from_buffer_values_match_the_buffer_contents() {
     // first sample, read through the immutable accessor.
     let src = "{-# MODE complete #-}\n\
         main = (\\ buf -> (arrayFromBuffer buf) ! 0) (sine 440.0 0.5 0.0);";
-    let (prog, v) = buffer_program(src);
+    let (prog, v, _ir) = buffer_program(src);
     match un_double(&prog, &v) {
         Some(f) => assert!(f.is_finite(), "expected a real sample, got {f}"),
         None => panic!("expected a Double element, got {v:?}"),

@@ -2241,7 +2241,14 @@ fn fragment_valued_names(decls: &[Decl]) -> HashSet<String> {
     }
     let mut names = HashSet::new();
     for d in map.values() {
-        if fragment_target(&map, d.name(), &mut HashSet::new()).is_some() {
+        // EVERY value definition is a node: a self-referential VALUE
+        // (`a = a`, `a = b; b = a`, `fibs = 0.0 : (1.0 : fibs)`) is recursion in
+        // the same call graph, and omitting it let lowering INLINE the body and
+        // leave its self-reference an unbound register (`fibs` answered the
+        // second element for the whole list; `a = a` produced no value at all).
+        if matches!(d, Decl::Eval { .. }) {
+            names.insert(d.name().to_string());
+        } else if fragment_target(&map, d.name(), &mut HashSet::new()).is_some() {
             names.insert(d.name().to_string());
         }
     }
@@ -2285,24 +2292,32 @@ fn collect_static_calls(
             collect_static_calls(result, src, bound, nodes, out);
         }
         Expr::Apply { callee, arg, .. } => {
-            // Only a NAMED callee is a call edge; an expression callee (a
-            // projection, a lambda) calls into the graph through whichever
-            // name its own subtree mentions, which the walk below records.
-            if let Expr::Ref(name, _, _) = callee.as_ref() {
-                if !bound.contains(name) && nodes.contains(name) {
-                    out.push((src.to_string(), name.clone()));
-                }
-            }
+            // Every reference is walked; a named callee is an edge through the
+            // `Expr::Ref` arm below, and an argument position counts too:
+            // `fibs = 0.0 : fibs` names itself as an ARGUMENT, not as a callee,
+            // and it is just as recursive as `f x = f x` (a self-referential
+            // value has to live in a shared cell, not be inlined once).
             collect_static_calls(callee, src, bound, nodes, out);
             collect_static_calls(arg, src, bound, nodes, out);
         }
-        Expr::Ref(_, _, _)
-        | Expr::IntegerLit(_, _)
+        Expr::Ref(name, _, _) => {
+            if !bound.contains(name) && nodes.contains(name) {
+                out.push((src.to_string(), name.clone()));
+            }
+        }
+        Expr::IntegerLit(_, _)
         | Expr::FractionalLit(_, _, _)
         | Expr::Str(_, _)
         | Expr::Ch(_, _) => {}
         Expr::Neg(inner, _) => collect_static_calls(inner, src, bound, nodes, out),
         Expr::Let { decls, body, .. } => {
+            // A `let` binding shadows its own name ONLY inside its own
+            // body, and its right-hand side sees the ENCLOSING scope for
+            // OTHER names: `let x = from 10.0 in …` references the TOP-LEVEL
+            // `from`, which the old blanket `inner` shadowing treated as bound
+            // and therefore dropped from the call graph (`headv (let x = from
+            // 10.0 in x)` lost the `headv → from` edge and lowering inlined
+            // `from` into the let instead of using its shared cell).
             let mut inner = bound.clone();
             for d in decls {
                 inner.insert(d.name().to_string());
@@ -2314,9 +2329,20 @@ fn collect_static_calls(
                 // closes no cycle — so `let`/`where` recursion escaped the check
                 // and runaway lowering overflowed the compiler's stack.
                 //
-                // Its body also shadows the whole GROUP (a `let` is recursive in
-                // Haskell 2010), so every sibling name counts as bound here.
-                collect_static_calls(d.body(), d.name(), &inner, nodes, out);
+                // The group is recursive (Haskell 2010), so sibling let-bound
+                // names are in scope for a binding's body; a sibling is a node
+                // in its OWN right, so filtering by `nodes.contains` keeps the
+                // real edges and drops only the bindings' own shadowing of an
+                // outer name with the SAME spelling as a node.
+                let mut rebind: HashSet<String> = HashSet::new();
+                for other in decls {
+                    if other.name() != d.name() && !nodes.contains(other.name()) {
+                        rebind.insert(other.name().to_string());
+                    }
+                }
+                let mut d_bound = bound.clone();
+                d_bound.extend(rebind);
+                collect_static_calls(d.body(), d.name(), &d_bound, nodes, out);
             }
             collect_static_calls(body, src, &inner, nodes, out);
         }
@@ -2374,7 +2400,35 @@ fn collect_static_calls(
 /// `twice = fn f x -> f (f x)`) dispatches whatever closure the caller
 /// passes, and is not itself a recursion source.
 fn check_recursion(decls: &[Decl]) -> Result<(), CompileError> {
-    let (nodes, edges) = decl_call_graph(decls);
+    let (mut nodes, edges) = decl_call_graph(decls);
+    // A BANG binding (`let !x = x`) is diagnosed by LOWERING with its own
+    // message ("a bang binding cannot be recursive"), so it is not this
+    // call-graph judgement's subject.
+    let mut all_bang: HashSet<String> = HashSet::new();
+    for d in decls {
+        if d.is_bang() {
+            all_bang.insert(d.name().to_string());
+        }
+        for wd in d.where_decls() {
+            if wd.is_bang() {
+                all_bang.insert(wd.name().to_string());
+            }
+        }
+        if !d.is_type_declaration() {
+            let mut lets = Vec::new();
+            collect_let_decls(d.body(), &mut lets);
+            for ld in lets {
+                if ld.is_bang() {
+                    all_bang.insert(ld.name().to_string());
+                }
+            }
+        }
+    }
+    let edges: Vec<(String, String)> = edges
+        .into_iter()
+        .filter(|(src, dst)| !all_bang.contains(src) && !all_bang.contains(dst))
+        .collect();
+    nodes.retain(|n| !all_bang.contains(n));
     // Self-recursion is a self-loop; report it directly for a clear message.
     //
     // Every node is examined, not just the top-level ones: a `where`/`let`
@@ -2394,6 +2448,12 @@ fn check_recursion(decls: &[Decl]) -> Result<(), CompileError> {
     for d in all {
         let name = d.name();
         if !nodes.contains(name) {
+            continue;
+        }
+        // A BANG binding's self-reference is diagnosed by lowering with its
+        // own message ("a bang binding cannot be recursive"), before this
+        // call-graph judgement; skipping it here keeps that diagnostic.
+        if d.is_bang() {
             continue;
         }
         if edges.iter().any(|(src, dst)| src == name && dst == name) {
@@ -8238,7 +8298,7 @@ fn default_residuals(
     // stage used to) swallowed the constraint entirely and let a mixed-type
     // list literal compile.
     let mut carried: Vec<Residual> = Vec::new();
-    let mut deferred_vars: Vec<TypeVarId> = Vec::new();
+    let mut deferred_residuals: Vec<Residual> = Vec::new();
     for r in std::mem::take(&mut ctx.residual) {
         // Re-resolve: an earlier default in this same pass may have solved it.
         match ctx.subst.resolve_value(&ValueTy::Var(r.var)) {
@@ -8260,16 +8320,9 @@ fn default_residuals(
     ctx.residual = carried;
     // Variables an enclosing position may still solve keep their demand: the
     // enclosing group's own `default_residuals` (or the program's final pass)
-    // is where they are spent.
-    for id in &deferred_vars {
-        ctx.residual.push(Residual {
-            class: String::new(),
-            var: *id,
-            span: Span::new(0, 0),
-            literal: false,
-            from: None,
-        });
-    }
+    // is where they are spent. The demands travel WITH their classes, not as
+    // empty-class markers: dropping the classes lost both the instance lookup
+    // and the `dict_selections` entry for the deferred variable.
     for id in order {
         let classes = by_var.remove(&id).unwrap_or_default();
 
@@ -8304,7 +8357,15 @@ fn default_residuals(
                 ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..)
             ) || value_free_vars(&e, &ctx.subst).contains(&id)
         }) {
-            deferred_vars.push(id);
+            deferred_residuals.extend(classes.into_iter().map(|(class, span, literal, from)| {
+                Residual {
+                    class,
+                    var: id,
+                    span,
+                    literal,
+                    from,
+                }
+            }));
             continue;
         }
         // Rule 2: defaulting is the Report's rule for an AMBIGUOUS variable
@@ -8525,6 +8586,7 @@ fn default_residuals(
             });
         }
     }
+    ctx.residual.extend(deferred_residuals);
     Ok(defaulted_any)
 }
 
