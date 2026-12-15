@@ -118,6 +118,112 @@ fn foreign_fn_declaration_parses() {
 }
 
 #[test]
+fn foreign_declaration_defaults_the_external_name_to_the_local_name() {
+    let src = "foreign gain : Double -> FixedBuffer Double -> FixedBuffer Double; main = 1.0;";
+    let toks = crate::lexer::tokenize(src).unwrap();
+    let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
+    let body = prog
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            crate::ast::Decl::Foreign { name, body, .. } if name == "gain" => Some(body.clone()),
+            _ => None,
+        })
+        .expect("foreign gain not found");
+    assert_eq!(
+        body,
+        crate::ast::ForeignBody::Host {
+            symbol: "gain".to_string()
+        },
+        "an omitted external name defaults to the declaration's local name"
+    );
+}
+
+#[test]
+fn foreign_declaration_takes_an_explicit_external_name() {
+    let src = "foreign \"gain_impl\" gain : Double -> FixedBuffer Double -> FixedBuffer Double; main = 1.0;";
+    let toks = crate::lexer::tokenize(src).unwrap();
+    let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
+    let body = prog
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            crate::ast::Decl::Foreign { name, body, .. } if name == "gain" => Some(body.clone()),
+            _ => None,
+        })
+        .expect("foreign gain not found");
+    assert_eq!(
+        body,
+        crate::ast::ForeignBody::Host {
+            symbol: "gain_impl".to_string()
+        },
+        "the string annotation names the Rust factory, not the language name"
+    );
+}
+
+#[test]
+fn foreign_with_external_name_resolves_the_registry_by_that_name() {
+    use crate::ffi::ForeignRegistry;
+    use rill_core::traits::Algorithm;
+    use rill_core::traits::ParameterWrite;
+
+    struct Gain(f64);
+    impl<T: rill_core::math::Transcendental> Algorithm<T> for Gain {
+        fn process(
+            &mut self,
+            input: Option<&[T]>,
+            output: &mut [T],
+        ) -> rill_core::ProcessResult<()> {
+            let x = input.unwrap_or(&[]);
+            for (o, &i) in output.iter_mut().zip(x.iter()) {
+                *o = i * T::from_f64(self.0);
+            }
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+    impl ParameterWrite for Gain {
+        fn write_parameter(
+            &mut self,
+            name: &str,
+            value: rill_core::traits::ParamValue,
+        ) -> rill_core::ProcessResult<()> {
+            match name {
+                "gain" => {
+                    self.0 = value.as_f32().map(f64::from).unwrap_or(1.0);
+                    Ok(())
+                }
+                _ => Err(rill_core::ProcessError::parameter(format!(
+                    "`{name}` is not a parameter of `gain`"
+                ))),
+            }
+        }
+    }
+
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_block("gain_impl", |params: &[f64], _sr: f32, _alloc| {
+        Box::new(Gain(params.first().copied().unwrap_or(1.0)))
+    });
+    crate::register::register_foreign_generators(&mut ffi);
+
+    let src = r#"
+        module Test where
+        import Rill;
+        foreign "gain_impl" gain : Double -> FixedBuffer Double -> FixedBuffer Double;
+        main = gain 0.5 (square 0.0 1.0 0.0);
+    "#;
+    let (decls, expr) = src
+        .rsplit_once("main = ")
+        .expect("the source must bind `main` to the evaluated expression");
+    let expr = expr.trim().trim_end_matches(';');
+    let prog = eval_with(decls, expr, ffi).unwrap();
+    let r = prog.result().expect("whole-buffer result expected");
+    let mut out = [0.0f32; 4];
+    assert!(prog.copy_buffer(r, &mut out));
+    assert_eq!(out, [0.5, 0.5, 0.5, 0.5]);
+}
+
+#[test]
 fn foreign_sig_describes_signal_and_scalar_params() {
     use crate::ast::TypeExpr;
     use crate::types::ffi::{ffi_sig_from_typeexpr, FfiSlot};

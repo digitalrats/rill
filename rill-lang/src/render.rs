@@ -268,8 +268,16 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             write!(buf, "}}").ok();
             Ok(())
         }
-        Decl::Foreign { name, sig, .. } => {
-            write!(buf, r"{pad}foreign {name}: ").ok();
+        Decl::Foreign {
+            name, sig, body, ..
+        } => {
+            write!(buf, r"{pad}foreign ").ok();
+            if let Some(symbol) = body.host_symbol() {
+                if symbol != name {
+                    write!(buf, "{:?} ", symbol).ok();
+                }
+            }
+            write!(buf, "{name}: ").ok();
             render_type_expr(sig, buf);
             write!(buf, ";").ok();
             Ok(())
@@ -1285,6 +1293,26 @@ mod tests {
         // list — the only Haskell 2010 form that re-parses.
         let dsl = roundtrip_main("main :: (Ix i, Ix j) => Double = 1.0;");
         assert_eq!(dsl, "main :: (Ix i, Ix j) => Double = 1.0");
+    }
+
+    #[test]
+    fn render_roundtrip_foreign_with_external_name() {
+        let src =
+            "foreign \"sin_impl\" sin : FixedBuffer Double -> FixedBuffer Double;\nmain = 1.0;";
+        let tokens = crate::lexer::tokenize(src).unwrap();
+        let program = crate::parser::parse(&tokens, src.as_bytes()).unwrap();
+        let first = render(&program).unwrap();
+        let tokens2 = crate::lexer::tokenize(&first).unwrap();
+        let reparsed = crate::parser::parse(&tokens2, first.as_bytes()).unwrap();
+        let second = render(&reparsed).unwrap();
+        assert_eq!(
+            first, second,
+            "render → parse → render is not idempotent for: {src}\nfirst: {first}\nsecond: {second}"
+        );
+        assert!(
+            first.contains("\"sin_impl\""),
+            "the external name annotation must survive rendering, got: {first}"
+        );
     }
 
     #[test]

@@ -2898,16 +2898,30 @@ impl<'a> Parser<'a> {
         Ok((mname, patterns))
     }
 
-    /// `foreign name : TypeExpr;` — a foreign builtin signature declared in the
-    /// language. Parsed by the standard type parser; the carried arrow's `FixedBuffer`
+    /// `foreign ["external"] name : TypeExpr;` — a foreign builtin signature
+    /// declared in the language. The optional string names the external
+    /// entity (Haskell 2010 §8.4, §8.5.1); when omitted it defaults to `name`.
+    /// Parsed by the standard type parser; the carried arrow's `FixedBuffer`
     /// channels are ordinary buffer arguments. Like every sibling decl parser
     /// (data/sum/typeclass/instance/alias/newtype), leaves the trailing `;` for the
     /// caller (`parse_module` / `parse_where_block`) to consume.
     fn parse_foreign_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
+        let external = if let Tok::Str(s) = self.peek().tok.clone() {
+            self.bump();
+            Some(s)
+        } else {
+            None
+        };
         let (name, _) = self.expect_ident()?;
         self.eat(&Tok::Colon)?;
         let sig = self.parse_type_expr()?;
+        // §8.5.1: an omitted entity string defaults to the imported variable's
+        // name (and an explicitly empty string is the same omission).
+        let symbol = match external {
+            Some(s) if !s.is_empty() => s,
+            _ => name.clone(),
+        };
         Ok(Decl::Foreign {
             module: self.module_id,
             name,
@@ -2915,7 +2929,7 @@ impl<'a> Parser<'a> {
             // A source-written `foreign` declaration is a HOST boundary. The
             // compiler's own primitives are assembled in Rust (`compiler.rs`)
             // with `ForeignBody::Primitive`.
-            body: crate::ast::ForeignBody::Host,
+            body: crate::ast::ForeignBody::Host { symbol },
             span: self.span_from(start),
         })
     }

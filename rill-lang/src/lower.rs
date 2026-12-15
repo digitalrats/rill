@@ -6038,7 +6038,14 @@ impl<'a> Lowerer<'a> {
                 // constant → `BuiltinSpec.params`, a `?name`/param ref →
                 // `param_bindings` (pushed via `set_param` before `process`).
                 // The `Algorithm` stays a pure function over its baked params.
-                if let Some(fsig) = self.env.foreign_sig(name, self.module).cloned() {
+                let host_symbol = self.lookup(name, self.module).and_then(|d| match d {
+                    Decl::Foreign { body, .. } => body.host_symbol().map(str::to_string),
+                    _ => None,
+                });
+                if let (Some(symbol), Some(fsig)) = (
+                    host_symbol,
+                    self.env.foreign_sig(name, self.module).cloned(),
+                ) {
                     if let Some(sig) =
                         crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, self.module)
                     {
@@ -6163,7 +6170,7 @@ impl<'a> Lowerer<'a> {
                         }
                         let instance = self.builtins.len();
                         self.builtins.push(BuiltinSpec {
-                            name: name.to_string(),
+                            name: symbol,
                             params: param_values,
                             kind: crate::builtin::BuiltinKind::Block,
                             param_bindings,
@@ -11797,7 +11804,14 @@ impl<'a> Lowerer<'a> {
             self.emit_value(ValueInstr::ValueReadCell { dst, cell: idx });
             return Ok((dst, ty));
         }
-        if let Some(fsig) = self.env.foreign_sig(name, self.module).cloned() {
+        let host_symbol = self.lookup(name, self.module).and_then(|d| match d {
+            Decl::Foreign { body, .. } => body.host_symbol().map(str::to_string),
+            _ => None,
+        });
+        if let (Some(symbol), Some(fsig)) = (
+            host_symbol,
+            self.env.foreign_sig(name, self.module).cloned(),
+        ) {
             if let Some(sig) =
                 crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, self.module)
             {
@@ -11816,7 +11830,7 @@ impl<'a> Lowerer<'a> {
                     // scalars, all Buffer slots open, and return the Callable.
                     let instance = self.builtins.len();
                     self.builtins.push(BuiltinSpec {
-                        name: name.to_string(),
+                        name: symbol,
                         params: Vec::new(),
                         kind: crate::builtin::BuiltinKind::Block,
                         param_bindings: Vec::new(),

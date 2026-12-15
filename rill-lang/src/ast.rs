@@ -1295,9 +1295,11 @@ pub enum Decl {
 /// the code for it is. There are two places, and neither is AST:
 ///
 /// * [`ForeignBody::Host`] — a factory in the host's `ForeignRegistry`, looked
-///   up by the declaration's NAME. Its parameters and result must have host
-///   forms, which is why a `sine`/`lowpass`/`onepass` declaration states a
-///   `FixedBuffer` signature.
+///   up by the declaration's EXTERNAL symbol. The symbol is stated in the
+///   declaration (`foreign "symbol" name : …`, Haskell 2010 §8.4/§8.5.1) or
+///   defaults to the local name when omitted. Its parameters and result must
+///   have host forms, which is why a `sine`/`lowpass`/`onepass` declaration
+///   states a `FixedBuffer` signature.
 /// * [`ForeignBody::Primitive`] — an operation the interpreter runs
 ///   ([`crate::ir::ValueBuiltinOp`]). No host form exists for `length` or `map`,
 ///   and none is needed: the value never leaves the interpreter.
@@ -1308,10 +1310,17 @@ pub enum Decl {
 /// resolution answers from the module that declares it (see
 /// [`crate::ir::is_reserved_primitive`]). Reintroducing the word would suggest
 /// the AST node came back with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForeignBody {
-    /// The host supplies it, by name, through `ForeignRegistry`.
-    Host,
+    /// The host supplies it: the factory name in `ForeignRegistry`.
+    ///
+    /// Haskell 2010 §8.4 and §8.5.1 make the external entity string optional;
+    /// when omitted it defaults to the local variable's name. Both forms are
+    /// recorded here as the resolved symbol, so lowering never guesses.
+    Host {
+        /// The name looked up in the host's `ForeignRegistry`.
+        symbol: String,
+    },
     /// The interpreter runs it: the named Rust operation.
     Primitive(crate::ir::ValueBuiltinOp),
 }
@@ -1319,10 +1328,19 @@ pub enum ForeignBody {
 impl ForeignBody {
     /// The Rust operation the interpreter runs, when this declaration IS a
     /// language primitive rather than a host boundary.
-    pub fn primitive(self) -> Option<crate::ir::ValueBuiltinOp> {
+    pub fn primitive(&self) -> Option<crate::ir::ValueBuiltinOp> {
         match self {
-            ForeignBody::Primitive(op) => Some(op),
-            ForeignBody::Host => None,
+            ForeignBody::Primitive(op) => Some(*op),
+            ForeignBody::Host { .. } => None,
+        }
+    }
+
+    /// The external symbol looked up in `ForeignRegistry`, when this is a host
+    /// declaration.
+    pub fn host_symbol(&self) -> Option<&str> {
+        match self {
+            ForeignBody::Host { symbol } => Some(symbol.as_str()),
+            ForeignBody::Primitive(_) => None,
         }
     }
 }
