@@ -116,12 +116,12 @@ fn constrained_signature_survives_typing() {
 
 #[test]
 fn bare_named_fn_into_function_shaped_param_names_the_annotation() {
-    // PARK M9: a bare named function reference (`f`) passed to `ixmap`'s
-    // function-shaped parameter (`i -> j`) types as the empty `Thunk([], [])` —
-    // a bare ref's arity resolves only when it is applied — and the
-    // constrained-apply argument unify reports an opaque `Thunk … with Thunk …`
-    // mismatch. The diagnostic must name the callee and point at annotating
-    // the parameter's type (or wrapping the ref in a lambda).
+    // Formerly PARK M9: a bare named function reference (`f`) passed to
+    // `ixmap`'s function-shaped parameter (`i -> j`) typed as the empty
+    // `Thunk([], [])` and failed with an opaque thunk mismatch; the pin was the
+    // "annotate the parameter's type" diagnostic. A bare reference now
+    // instantiates its definition's scheme (Haskell 2010 §4.4.1), so the call
+    // typechecks — the bare reference and the lambda literal both compile.
     let src = r#"f p = p;
 main = ixmap ((0, 2)) f (listArray ((0, 2)) [1.0, 2.0, 3.0]);"#;
     let (decls, expr) = src
@@ -129,21 +129,10 @@ main = ixmap ((0, 2)) f (listArray ((0, 2)) [1.0, 2.0, 3.0]);"#;
         .expect("the source must bind `main` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let msg = match eval_importing_with(&["Data.Array"], decls, expr, ffi) {
-        Err(e) => e.to_string(),
-        Ok(_) => panic!("the bare named-function argument must fail to compile"),
-    };
-    assert!(
-        msg.contains("annotate the parameter's type"),
-        "the diagnostic must suggest the missing annotation: {msg}"
-    );
-    assert!(
-        msg.contains("ixmap"),
-        "the diagnostic must name the callee: {msg}"
-    );
+    eval_importing_with(&["Data.Array"], decls, expr, ffi)
+        .expect("a bare named function must typecheck against a function-shaped parameter");
 
-    // The lambda-literal workaround the message recommends still compiles and
-    // runs: the diagnostic must not fire on a real function value.
+    // The lambda-literal spelling still works identically.
     let ok = r#"f p = p;
 main = ixmap ((0, 2)) (\x -> x) (listArray ((0, 2)) [1.0, 2.0, 3.0]);"#;
     let (ok_defs, ok_expr) = ok

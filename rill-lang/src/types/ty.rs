@@ -2526,7 +2526,7 @@ module Prelude (
     --  are `RLC.base`'s builtins -- so naming them HERE is the one mechanism
     --  §5.2 gives. MEASURED: without them `map`/`filter`/`head`/`tail`/
     --  `concatMap` resolved to `Unknown` from a module importing `Prelude`.
-    map, filter, head, tail, concatMap
+    map, filter, head, tail, concatMap, print
 ) where
 import RLC.Classes;
 import Data.Foldable;
@@ -3123,6 +3123,8 @@ instance Integral Integer where {
 --  significand, which no kernel exposes yet (recorded, not silently rounded).
 instance Real Int where { }
 instance Real Integer where { }
+--  §9.5 / `Data.Ratio`: a Ratio is its own rational value.
+instance (Integral a) => Real (Ratio a) where { toRational r = r; }
 
 --  The instances have a POLYMORPHIC head (`Ratio a`), and they are EXPLICIT.
 --  `derive_eq_ord` also derives a structural `Eq`/`Ord` marker for every
@@ -3577,6 +3579,10 @@ data TVar a;
 -- that yield a handle).
 data InputStream  a;
 data OutputStream a;
+
+--  §9.1 `print`: render a value with `show` and write it to `stdout`. Written
+--  in the language; rill's `write`/`stdout` are the stream effect it stands on.
+print x :: Show a => a -> IO () = write (Just (show x)) stdout;
 
 -- Haskell 2010 §4.4.2 / the Prelude: `(++) :: [a] -> [a] -> [a]` is an
 -- ordinary function, MONOMORPHIC to lists (it is NOT `Monoid.mappend`
@@ -5221,6 +5227,32 @@ fn placeholder_name(i: usize) -> String {
 ///
 /// The generated text is ordinary source, so it takes the ordinary pipeline —
 /// there is no second notion of "derived" at run time.
+/// The `show` body a `deriving Show` clause produces (Haskell 2010 §4.3.3):
+/// the constructor name followed by its fields rendered by their own `show`,
+/// separated by spaces. Nullary constructors render as their name.
+fn generated_show_body(info: &DataInfo) -> String {
+    let mut arms: Vec<String> = Vec::new();
+    for ctor in info.constructors() {
+        let vars: Vec<String> = (0..ctor.fields.len())
+            .map(|i| placeholder_name(i + 1))
+            .collect();
+        let pat = if vars.is_empty() {
+            ctor.name.clone()
+        } else {
+            format!("{} {}", ctor.name, vars.join(" "))
+        };
+        let mut expr = format!(
+            "\"{}\"",
+            ctor.name.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        for v in &vars {
+            expr = format!("(__concat_string {expr} (__concat_string \" \" (show {v})))");
+        }
+        arms.push(format!("({pat}) -> {expr}"));
+    }
+    format!("show p = case p of {{ {} }};", arms.join("; "))
+}
+
 fn generated_eq_ord_body(name: &str, class: &str, info: &DataInfo) -> String {
     let ctors = info.constructors();
     let arity = ctors.first().map(|c| c.fields.len()).unwrap_or(0);
@@ -7791,7 +7823,9 @@ impl TypeEnv {
                 // type is already validated where the wrapper registers.
                 None => self.newtype_info(&name).is_some(),
             };
-            if !comparable {
+            // `deriving Show` needs no comparability: a function-valued field
+            // breaks `Eq`/`Ord` but not `Show`.
+            if !comparable && class != "Show" {
                 continue;
             }
             asked.push((name, owner));
@@ -7970,7 +8004,7 @@ impl TypeEnv {
         // tuple family's `Show` (which the generic template does not render).
         let methods = if class == "Show" && is_tuple_type(name) {
             let arity = self.type_ctor_arity_in(name, owner).unwrap_or(0);
-            crate::types::ty::parse_generated_body(&tuple_show_body(arity), owner, "show")
+            crate::types::ty::parse_generated_body(&tuple_show_body(arity), class_owner, "show")
                 .map(|m| std::iter::once(m).collect::<HashMap<_, _>>())
                 .unwrap_or_default()
         } else {
@@ -8053,7 +8087,7 @@ impl TypeEnv {
         class: &str,
         class_owner: ModuleId,
     ) -> HashMap<String, (Vec<String>, crate::ast::Expr)> {
-        if !matches!(class, "Eq" | "Ord") {
+        if !matches!(class, "Eq" | "Ord" | "Show") {
             return HashMap::new();
         }
         let Some(info) = self.data_of_owned(name, owner) else {
@@ -8062,7 +8096,11 @@ impl TypeEnv {
         if matches!(info, DataInfo::Opaque) || info.constructors().is_empty() {
             return HashMap::new();
         }
-        let src = generated_eq_ord_body(name, class, info);
+        let src = if class == "Show" {
+            generated_show_body(info)
+        } else {
+            generated_eq_ord_body(name, class, info)
+        };
         // THE HEAD AND THE CONTEXT are the type's OWN parameters.
         //
         // Haskell 2010 §4.3.3 derives the instance for a PARAMETRISED type with
@@ -9238,6 +9276,12 @@ impl TypeEnv {
     /// The subordinate-name forms matter here: `import A (T(..))` brings `T`'s
     /// constructors with it, and `import A (T(C1))` brings `C1` but not `C2`.
     fn import_allows(&self, from: ModuleId, dep: ModuleId, name: &str, space: NameSpace) -> bool {
+        // List syntax (`[]`, `:`) is built into the language (Haskell 2010
+        // §3.7), so an import list never hides it — GHC 9.10.3 compiles
+        // `import Prelude (print)` followed by `1 : []`.
+        if matches!(name, ":" | "[]") && space == NameSpace::Con {
+            return true;
+        }
         let Some(spec) = self
             .modules
             .get(&from)

@@ -4750,7 +4750,7 @@ impl<'a> Lowerer<'a> {
                 // (`Monoid mappend`, `Show show`), and constructor classes
                 // (`Functor f`, by the class-var-applied argument).
                 if !self.method_shadowed_by_decl(name, call_args) {
-                    if let Some(class_name) = self.env.class_of_method(name, self.module) {
+                    if let Some(class_name) = self.env.class_of_method(name, resolve_from) {
                         // The class may be declared in a module this program
                         // does not import (a prelude class named by a user
                         // declaration): read it from its OWNER rather than
@@ -9363,11 +9363,11 @@ impl<'a> Lowerer<'a> {
         // `\ arr -> …` that names its handle `arr` must not resolve to the
         // `Arrow` class's `arr`).
         let captured = self.fragment_captures.iter().any(|(n, _)| n == name);
-        if !self.lookup(name, self.module).is_some()
+        if !self.lookup(name, resolve_from).is_some()
             && !captured
             && !self.value_locals.iter().any(|s| s.contains_key(name))
         {
-            if let Some(class_name) = self.env.class_of_method(name, self.module) {
+            if let Some(class_name) = self.env.class_of_method(name, resolve_from) {
                 // Read at the OWNER: `class_of_method` names a declared class, and a
                 // user `class Arrow` collides with the Prelude's at every use
                 // while still having exactly one owner.
@@ -10006,11 +10006,20 @@ impl<'a> Lowerer<'a> {
         name: &str,
         ty_name: &str,
     ) -> Option<(Vec<String>, Expr)> {
-        let (params, body, owner) = match self.env.resolve_method_owned(name, ty_name, self.module)
-        {
+        // Instance selection is global (§4.3.2) and the method's class is the
+        // question `resolve_method_owned` asks first; with a narrowed import
+        // list the CALLER's module cannot name the class, so ask from the
+        // class's OWN module (a body inlined from another module is not bound
+        // by the site's import list).
+        let from = self
+            .env
+            .class_owner_of(class_name)
+            .map(|(_, m)| m)
+            .unwrap_or(self.module);
+        let (params, body, owner) = match self.env.resolve_method_owned(name, ty_name, from) {
             Some((_, params, body, owner)) => (params, body, owner),
             None => {
-                let (params, body) = self.env.class_default(class_name, name, self.module)?;
+                let (params, body) = self.env.class_default(class_name, name, from)?;
                 // A CLASS DEFAULT belongs to the module that declared the CLASS,
                 // which is where its body's free names resolve.
                 let owner = self
