@@ -10773,6 +10773,11 @@ impl TypeEnv {
     /// should ask: every branch below consults a name query, and each must see
     /// the declaration the READER names.
     pub fn type_entry_in(&self, name: &str, from: ModuleId) -> Option<TypeEntry> {
+        // `(->)` is a type constructor of kind `* -> * -> *` (Haskell 2010
+        // §4.1.2 `gtycon`), not a declared type; nameable only as a spelling.
+        if name == "(->)" {
+            return Some(TypeEntry::TypeCtor { arity: 2 });
+        }
         if let Some(vty) = self.scalar_vty_in(name, from) {
             return Some(TypeEntry::Scalar(vty));
         }
@@ -10815,6 +10820,9 @@ impl TypeEnv {
     }
 
     pub fn type_entry(&self, name: &str) -> Option<TypeEntry> {
+        if name == "(->)" {
+            return Some(TypeEntry::TypeCtor { arity: 2 });
+        }
         if let Some(vty) = self.scalar_vty(name) {
             return Some(TypeEntry::Scalar(vty));
         }
@@ -12156,6 +12164,20 @@ impl TypeEnv {
                 self.validate_type_names_in(inner, &inner_vars, from, span)
             }
             TypeExpr::TConstrained(constraints, inner) => {
+                // Haskell 2010 §4.1.1: a context may constrain only TYPE
+                // VARIABLES (`C a`). A concrete type (`C Int =>`) is a
+                // `FlexibleContexts` extension GHC refuses under H2010.
+                for (class, var) in constraints {
+                    let bound = tyvars.iter().any(|v| v == var);
+                    if !bound && !self.is_type_variable(var) {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "Non type-variable argument in the constraint: {class} {var}                                  (Haskell 2010 §4.1.1 allows only a type variable; GHC needs                                  FlexibleContexts)"
+                            ),
+                            span,
+                        });
+                    }
+                }
                 // A context's variables are bound by the context itself.
                 let mut inner_vars: Vec<String> = tyvars.to_vec();
                 inner_vars.extend(constraints.iter().map(|(_, v)| v.clone()));

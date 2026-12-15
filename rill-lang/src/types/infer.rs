@@ -3327,6 +3327,11 @@ fn conv(
                 ClassVarSubst::Var(id) => ValueTy::TyConApp(*id, vargs),
             }
         }
+        crate::ast::TypeExpr::TApp(head, args) if head == "(->)" && args.len() == 2 => {
+            let a = conv(env, from, class_var, class_var_subst, vars, fresh, &args[0]);
+            let b = conv(env, from, class_var, class_var_subst, vars, fresh, &args[1]);
+            ValueTy::thunk(a, b)
+        }
         crate::ast::TypeExpr::TApp(head, args) => {
             // A HIGHER-KINDED TYPE VARIABLE applied to arguments — `m a` in
             // `Monad m => m a`, `f b` in `Functor f` — is an APPLICATION OF A
@@ -11981,6 +11986,16 @@ fn uncurry_name_chain_owned(e: &Expr) -> Option<(String, Vec<&Expr>, crate::type
     }
 }
 
+/// The constructor name at the root of an application chain, if any: the
+/// callee of `Just 1 2`'s outer application is `Just 1`, whose root is `Just`.
+fn constructor_ref_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Ref(name, _, _) => Some(name.clone()),
+        Expr::Apply { callee, .. } => constructor_ref_name(callee),
+        _ => None,
+    }
+}
+
 /// `(expr) a b` — apply a closure-valued expression. Infer the callee, unify it
 /// against a fresh `Func` signature, infer and check args, return the result.
 /// `expected` is the expression's expected result type; it is forwarded to a
@@ -12062,10 +12077,27 @@ fn infer_apply_expr(
             (a, r)
         }
         _ => {
-            return Err(CompileError::Type {
-                msg: "applied expression must be a function value".into(),
-                span,
-            })
+            // A constructor applied to more arguments than its payload takes:
+            // `Just 1 2` is `(Just 1) 2`, and `Just 1` is a `Maybe`, not a
+            // function. Name the constructor and say what was applied to a
+            // non-function, as the constructor's own arity check does.
+            let root = constructor_ref_name(callee).unwrap_or_default();
+            let ctor = if !root.is_empty()
+                && (ctx.env.constructor_owner_of(&root, ctx.module).is_some()
+                    || !crate::types::infer::sum_types_with_ctor(ctx, &root).is_empty())
+            {
+                Some(root)
+            } else {
+                None
+            };
+            let msg = match ctor.as_deref() {
+                Some(name) => format!(
+                    "constructor `{name}` is applied to more arguments than its type takes: `{}` is not a function",
+                    ctx.env.type_spelling(&cty)
+                ),
+                None => "applied expression must be a function value".into(),
+            };
+            return Err(CompileError::Type { msg, span });
         }
     };
     let ret = ret_tys.clone();

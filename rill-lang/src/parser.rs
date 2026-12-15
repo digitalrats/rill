@@ -2056,6 +2056,14 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(TypeExpr::TName("()".into()));
         }
+        // `(->)` — the function-type constructor as a first-class type
+        // constructor (Haskell 2010 §4.1.2: `gtycon → (->)`), so
+        // `g :: (->) Double Double` names the same type as `Double -> Double`.
+        if self.peek().tok == Tok::ThinArrow {
+            self.bump();
+            self.eat(&Tok::RParen)?;
+            return Ok(TypeExpr::TName("(->)".into()));
+        }
         // `(,)`, `(,,)`, … — the tuple type CONSTRUCTOR spelled as a section
         // with no operands (Haskell 2010 §3.10: `(,)` is `Tuple2`, `(,,)` is
         // `Tuple3`). A comma chain with no type before it can only mean that.
@@ -2176,7 +2184,7 @@ impl<'a> Parser<'a> {
                 // inside the parens, so this applies to the bare-constructor
                 // form alone — which `parse_paren_type` reports as a `TName`.
                 if let TypeExpr::TName(n) = &head {
-                    if crate::types::ty::is_tuple_name(n)
+                    if (crate::types::ty::is_tuple_name(n) || n == "(->)")
                         && matches!(self.peek().tok, Tok::Ident(_) | Tok::LParen | Tok::LBracket)
                     {
                         let mut args = Vec::new();
