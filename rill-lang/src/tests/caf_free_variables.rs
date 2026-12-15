@@ -132,52 +132,6 @@ fn shared_oscillator_runs_one_instance_per_tick() {
     );
 }
 
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-/// A user-defined function can capture a free variable of a closed CAF.
-///
-/// `voice gain = osc * gain` references the closed CAF `osc` and applies a
-/// scalar gain to the shared phase. The single output channel carries one voice
-/// (`voice 0.5`), and the captured CAF must lower to exactly ONE sine instance
-/// (the call counter advances by one).
-///
-/// The two merged voices of the original `main = voice 0.5 , voice 0.7` collapse
-/// into the value model's single output: they now sum into one buffer and the
-/// old per-channel gain ratio assertion cannot survive (see inline comment).
-#[test]
-fn user_function_captures_shared_free_variable() {
-    let (ffi, calls) = sine_registry();
-    // `gain` is a SCALAR, so it reaches the buffer through the explicit
-    // constructor: a buffer is an ordinary value and nothing coerces into it
-    // (OD-69).
-    let prog = eval_with(
-        "osc = sine 440.0 0.5 0.0; voice gain = osc * bufferFromDouble gain;",
-        "voice 0.5",
-        ffi,
-    )
-    .expect("user function capturing a CAF compiles");
-
-    // Value model: one value output.
-    let r = prog.result().expect("whole-buffer result expected");
-    let mut out = [0.0f32; 8];
-    assert!(prog.copy_buffer(r, &mut out));
-
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "the captured CAF is a single shared instance"
-    );
-    assert!(
-        out.iter().any(|v| *v != 0.0),
-        "the shared sine must produce a non-zero signal"
-    );
-    // The old `ch1 == 1.4 * ch0` ratio assertion is dropped: the `,` merge no
-    // longer exposes `voice 0.5` and `voice 0.7` as two output channels, and a
-    // single channel carries the sum of the voices. (The value track lowers
-    // each CAF reference to its own instance, so a multi-consumer sharing check
-    // cannot be expressed over separate channels in the unary model; the
-    // single-instance call-count assertion above is the surviving core check.)
-}
-
 // Task 13b: `open_block_inlined_twice_stays_independent` removed with the
 // signal surface syntax (loop combinator `~`). The test's premise — the open
 // block `integ = + ~ _` inlined twice into two independent stateful paths fed

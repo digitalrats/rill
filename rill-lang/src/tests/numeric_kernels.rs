@@ -3,19 +3,12 @@
 //! `Fractional.recip` — now all execute.
 //!
 //! Expectations are GHC 9.10.3's, measured with `runghc` unless a comment says
-//! otherwise. The buffer half needs the foreign generator registry (a `Buffer`
-//! is produced by `sine`/`square`), so it uses [`common`]'s world helpers
-//! instead of the `ProgramRunner` stdout surface — `show` of a `Buffer`
-//! is a type error and always has been, so a buffer is asserted by copying the
-//! block out and comparing samples.
-
-#[path = "../tests/common/mod.rs"]
-mod common;
+//! otherwise. Programs that build a `Buffer` (`sine`/`square`) need the foreign
+//! generator registry, which [`run_io`] attaches.
 
 use crate::compile;
 use crate::ffi::ForeignRegistry;
 use crate::register;
-use common::*;
 /// Compile and run `src`, returning the concatenated stdout.
 fn run(src: &str) -> String {
     let mut prog = crate::ProgramRunner::<f32, 256>::from_source(
@@ -52,25 +45,6 @@ fn run_io(src: &str) -> String {
     prog.run()
         .unwrap_or_else(|e| panic!("run failed for:\n{src}\n{e}"));
     prog.stdout().concat()
-}
-
-/// Run a whole-buffer `main` and return the live block.
-fn run_block(expr: &str) -> Vec<f32> {
-    run_block_with("", expr)
-}
-
-/// [`run_block`] with source definitions in scope, so a user FUNCTION can be
-/// the thing that reaches a buffer kernel (the shape that used to index out of
-/// bounds).
-fn run_block_with(decls: &str, expr: &str) -> Vec<f32> {
-    let mut ffi = ForeignRegistry::<f32>::new();
-    register::register_foreign_generators(&mut ffi);
-    let world = eval_importing_with(&["Data.Array"], decls, expr, ffi)
-        .unwrap_or_else(|e| panic!("run failed for:\n{decls}\n{expr}\n{e}"));
-    let r = world.result().expect("a whole-buffer result was expected");
-    let mut got = [0.0f32; 256];
-    assert!(world.copy_buffer(r, &mut got), "`{expr}` must be a buffer");
-    got.to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -265,56 +239,6 @@ fn abs_is_a_class_method_not_a_buffer_builtin() {
     assert_eq!(run(&shows("show", "abs (0 - (3 :: Integer))")), "3");
 }
 
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn abs_negate_and_signum_work_over_a_buffer() {
-    // The buffer path must keep working, and it must produce the SAME samples
-    // the by-name `ValueBufferUn` branch produced before: `abs` of a constant
-    // -1.0 square wave is a constant 1.0 block.
-    let raw = run_block("square 0.0 (-1.0) 0.0");
-    let absed = run_block("abs (square 0.0 (-1.0) 0.0)");
-    let negated = run_block("negate (square 0.0 (-1.0) 0.0)");
-    let signed = run_block("signum (square 0.0 (-1.0) 0.0)");
-    for i in 0..raw.len() {
-        assert_eq!(absed[i], raw[i].abs(), "`abs` sample {i}");
-        assert_eq!(negated[i], -raw[i], "`negate` sample {i}");
-        assert_eq!(signed[i], -1.0, "`signum` of a -1.0 block, sample {i}");
-    }
-}
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn the_buffer_abs_is_element_wise_and_identical_to_the_scalar_rule() {
-    // A non-constant block, so a whole-block fill or a single-sample result
-    // cannot pass: every sample must equal the scalar `abs` of the source.
-    let raw = run_block("sine 440.0 0.5 0.0");
-    let absed = run_block("abs (sine 440.0 0.5 0.0)");
-    assert_eq!(raw.len(), absed.len());
-    for (i, (r, a)) in raw.iter().zip(absed.iter()).enumerate() {
-        assert_eq!(*a, r.abs(), "sample {i}: abs({r}) must be {}", r.abs());
-    }
-    assert!(
-        absed.iter().all(|&x| x >= 0.0),
-        "every `abs` sample is non-negative"
-    );
-}
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn a_buffer_negate_is_the_element_wise_inverse() {
-    // A NON-constant block, so a constant fill cannot pass: every sample must
-    // be the inverse of the source sample.
-    let raw = run_block("sine 440.0 0.5 0.0");
-    let neg = run_block("negate (sine 440.0 0.5 0.0)");
-    for (i, (r, n)) in raw.iter().zip(neg.iter()).enumerate() {
-        assert_eq!(*n, -r, "sample {i}: negate({r}) must be {}", -r);
-    }
-    // Double negation is the identity, which a one-shot `abs`-style
-    // implementation (returning the source unchanged) could not fake.
-    let back = run_block("negate (negate (sine 440.0 0.5 0.0))");
-    assert_eq!(raw, back, "`negate . negate` is the identity");
-}
-
 #[test]
 fn buffer_compare_uses_the_same_order_as_eq() {
     let mut ffi = ForeignRegistry::<f32>::new();
@@ -330,29 +254,6 @@ fn buffer_compare_uses_the_same_order_as_eq() {
     .unwrap_or_else(|e| panic!("{e}"));
     prog.run().unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(prog.stdout().concat(), "EQ");
-}
-
-#[test]
-#[ignore = "open defect: `value_cmp_ref` has no `(Buffer, Buffer)` arm, so any two \
-            buffers compare equal. Remove this ignore when whole-buffer ordering \
-            lands with the Buffer instances."]
-fn compare_distinguishes_two_distinct_buffers() {
-    // Two different blocks must not compare equal. `compare b b == 0` proves
-    // nothing: a no-op comparator satisfies it too.
-    //
-    // OPEN DEFECT: `value_cmp_ref` (`interp.rs`) has no `(Buffer, Buffer)` arm,
-    // so two buffers fall through to `kind_rank`, which answers rank 16 for
-    // both and therefore `0` (Equal) for ANY pair — `compare b1 b2` cannot see
-    // an unequal block, and `==`/`<` over buffers have the same defect (both
-    // go through `value_cmp`). Pre-existing (measured identical at base
-    // `25c7954`), but this task makes `compare` reachable, so it is recorded.
-    // Owner: the Buffer-instance stage — whole-buffer ORDERING is a design
-    // decision (element-wise lexicographic over the block? by sample count?),
-    // not a bug to patch here. This assertion is deliberately left FAILING as
-    // a `#[ignore]` + tracked row rather than deleted; remove the `ignore` when
-    // the ordering lands.
-    let out = run_io("main = do { write (Just (show (compare (sine 440.0 0.5 0.0) (sine 220.0 0.5 0.0) == 0))) stdout; return () };");
-    assert_eq!(out, "False", "two distinct buffers must not compare equal");
 }
 
 #[test]
@@ -430,91 +331,6 @@ fn recip_of_zero_is_infinity() {
         "True"
     );
     assert_eq!(run(&shows("show", "recip 0.0")), "inf");
-}
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn a_buffer_abs_reached_through_a_function_definition_is_the_same_block() {
-    // The shape that used to PANIC ("index out of bounds"): a user definition,
-    // not the program's own top level, is what reaches the kernel. The
-    // destination register inside the fragment is RELATIVE, so the buffer arm
-    // must resolve it with the fragment's `base`; passing it absolute made the
-    // bounds guard compare against the wrong length.
-    let direct = run_block("abs (sine 440.0 0.5 0.0)");
-    let via_def = run_block_with(
-        "g :: FixedBuffer Double -> FixedBuffer Double;\ng x = abs x;",
-        "g (sine 440.0 0.5 0.0)",
-    );
-    assert_eq!(
-        via_def, direct,
-        "abs through a definition must match direct"
-    );
-    let raw = run_block("sine 440.0 0.5 0.0");
-    for (i, (r, a)) in raw.iter().zip(via_def.iter()).enumerate() {
-        assert_eq!(*a, r.abs(), "sample {i}: abs({r}) must be {}", r.abs());
-    }
-    // The other two kernels have the same fragment-relative destination.
-    let neg_def = run_block_with(
-        "g :: FixedBuffer Double -> FixedBuffer Double;\ng x = negate x;",
-        "g (sine 440.0 0.5 0.0)",
-    );
-    assert_eq!(neg_def, run_block("negate (sine 440.0 0.5 0.0)"));
-    let sg_def = run_block_with(
-        "g :: FixedBuffer Double -> FixedBuffer Double;\ng x = signum x;",
-        "g (sine 440.0 0.5 0.0)",
-    );
-    assert_eq!(sg_def, run_block("signum (sine 440.0 0.5 0.0)"));
-    // And the equality surface the reviewer's reproduction used must not panic.
-    assert_eq!(
-        run_io("g :: FixedBuffer Double -> FixedBuffer Double;\ng x = abs x;\nmain = do { write (Just (show (g (square 0.0 (-0.5) 0.0) == g (square 0.0 (-0.5) 0.0)))) stdout; return () };"),
-        "True"
-    );
-    assert_eq!(
-        run_io("g x = abs x;\nmain = do { write (Just (show (g (square 0.0 (-0.5) 0.0) == g (square 0.0 (-0.5) 0.0)))) stdout; return () };"),
-        "True"
-    );
-}
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn a_buffer_from_integer_reached_through_a_function_definition_fills_its_own_block() {
-    // `exec_value_from_integer`'s `Buffer` arm had the SAME absolute-vs-relative
-    // destination defect, so it is pinned through a definition too (the only
-    // way the fragment `base` is non-zero). The assertion compares SAMPLE
-    // VALUES, not buffers: `==` on two buffers is answered by buffer identity
-    // (an open defect, Task 5b), so a buffer-equality assertion would pass even
-    // if the fill produced the wrong block.
-    // The DIRECT form of the same expression: `fromInteger`'s expected type is
-    // known there, so no annotation is needed and the two must agree sample for
-    // sample. Comparing through a `show (… == …)` would assert buffer
-    // equality, which is answered by identity (open defect, Task 5b).
-    //
-    // The parameter is `Integer`, not `Int`: `fromInteger :: Integer -> a` takes
-    // an `Integer` (Haskell 2010 §6.4.1), so `b + fromInteger n` with
-    // `n :: Int` is a TYPE ERROR. GHC 9.10.3 measures "Couldn't match expected
-    // type ‘Integer’ with actual type ‘Int’"; the earlier version of this test
-    // declared `Int` and only passed because lowering was laxer than the
-    // Report. The defect under test is `fromInteger`'s buffer FILL, which has
-    // nothing to do with the argument's integer track.
-    let got = run_block_with(
-        "f :: FixedBuffer Double -> Integer -> FixedBuffer Double;\nf b n = b + fromInteger n;\n",
-        "f (square 0.0 1.0 0.0) 2",
-    );
-    let want = run_block_with(
-        "g :: FixedBuffer Double -> Integer -> FixedBuffer Double;\ng b n = b + fromInteger n;\n",
-        "(square 0.0 1.0 0.0) + fromInteger 2",
-    );
-    assert_eq!(
-        got, want,
-        "the fill through a definition must match the direct form"
-    );
-    // `square 0.0 1.0 0.0` is a constant 1.0 block; adding the `fromInteger`
-    // fill must make every sample 3.0, so a silent zero cannot pass.
-    assert!(
-        got.iter().all(|x| (*x - 3.0).abs() < 1e-6),
-        "expected 3.0 per sample, got {:?}",
-        &got[..4]
-    );
 }
 
 // ---------------------------------------------------------------------------

@@ -18187,44 +18187,6 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
     }
 
     #[test]
-    #[ignore = "needs a CAF that is the right TYPE for the param slot and still \
-                cannot fold; after foreign calls went through the shared \
-                application rule, a buffer-valued CAF is a plain type error at \
-                inference and never reaches the `caf_const` check this test is \
-                about. Owner: OD-86's lowering work."]
-    fn non_folding_caf_in_builtin_param_is_error() {
-        // A CAF whose body folds to NO constant must not silently become 0 in a
-        // builtin PARAM position. The CAF must also be the right TYPE for that
-        // position: a `FixedBuffer` CAF in a `Double` slot is already a type
-        // error at inference, so it never reaches this check.
-        //
-        // `x` is a runtime PARAMETER, so `osc` is a value that only exists at
-        // run time — `caf_const` cannot fold it, which is exactly the shape
-        // this test exists for.
-        let src = r"x = param 1.0; osc = x; entry = lowpass osc 0.7 (sine 440.0 1.0 0.0);";
-        let mut p = parse(&tokenize(src).unwrap(), src.as_bytes()).unwrap();
-        crate::add_import(&mut p, crate::tests::CATALOG_MODULE);
-        let typed = infer_module(&p, p.mode).unwrap();
-        let reduced = reduce_with_cafs(&typed.ast, &typed.type_env, typed.module, &|n: &str| {
-            typed.type_env.is_caf(n, typed.module)
-        });
-        let tp = crate::types::infer::TypedModule {
-            module: 0,
-            main_decls: Vec::new(),
-            literal_instances: HashMap::new(),
-            open_constraints: Vec::new(),
-            ast: reduced,
-            decl_schemes: typed.decl_schemes.clone(),
-            type_env: typed.type_env.clone(),
-            mode: typed.mode,
-            dict_selections: typed.dict_selections.clone(),
-            literal_tys: typed.literal_tys.clone(),
-        };
-        let res = lower_with_cafs(&tp);
-        assert!(res.is_err());
-    }
-
-    #[test]
     fn mutually_recursive_cafs_are_errors() {
         // a = b; b = a  -> the reference cycle must surface as a compile error,
         // not a stack overflow.

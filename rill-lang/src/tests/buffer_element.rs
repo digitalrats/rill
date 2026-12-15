@@ -232,54 +232,6 @@ fn the_legal_element_check_is_data_driven() {
 // 3. `FixedBuffer Double` works end to end: build, read the block, arithmetic.
 // ---------------------------------------------------------------------------
 
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn a_double_buffer_works_end_to_end() {
-    // Build a buffer (a generator), read the block back, and confirm the samples
-    // are real values — the type is `FixedBuffer Double` throughout.
-    let samples = run_buffer("main = sine 440.0 0.5 0.0;");
-    assert!(
-        samples.iter().any(|s| s.abs() > 1e-6),
-        "a `FixedBuffer Double` generator must produce non-silent samples"
-    );
-    assert!(
-        samples.iter().all(|s| s.is_finite()),
-        "all samples must be finite"
-    );
-
-    // Elementwise arithmetic over the buffer: `b * 2.0` doubles every sample, so
-    // the two blocks differ by exactly that factor wherever it is audible.
-    let scaled = run_buffer("main = sine 440.0 0.5 0.0 * 2.0;");
-    for (a, b) in samples.iter().zip(scaled.iter()) {
-        assert!(
-            (b - a * 2.0).abs() < 1e-5,
-            "elementwise `* 2.0` must scale every sample: {a} -> {b}"
-        );
-    }
-
-    // Summing two buffers is elementwise too; `b + b` is `2 * b`.
-    let summed = run_buffer("main = sine 440.0 0.5 0.0 + sine 440.0 0.5 0.0;");
-    for (a, b) in samples.iter().zip(summed.iter()) {
-        assert!(
-            (b - a * 2.0).abs() < 1e-5,
-            "elementwise `+` must add the samples: {a} + {a} != {b}"
-        );
-    }
-}
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn a_buffer_flows_through_a_typed_annotation() {
-    // A signature that names the legal element is accepted, and the value keeps
-    // its `FixedBuffer Double` type at the call.
-    let samples = run_buffer(
-        "lerp :: FixedBuffer Double -> FixedBuffer Double -> FixedBuffer Double;\n\
-         lerp a b = a * 0.25 + b * 0.75;\n\
-         main = lerp (sine 440.0 1.0 0.0) (sine 440.0 0.0 0.0);",
-    );
-    assert!(samples.iter().all(|s| s.is_finite()));
-}
-
 // ---------------------------------------------------------------------------
 // 4. The FFI layer carries the element and distinguishes elements.
 // ---------------------------------------------------------------------------
@@ -419,31 +371,6 @@ fn a_wrong_element_is_rejected_in_data_fields_and_annotations() {
     // so it is accepted — that is an ordinary Haskell signature, and a call site
     // checks the element it actually passes.
     let samples = run_buffer("id_buf :: FixedBuffer a -> FixedBuffer a;\nid_buf x = x;\nmain = id_buf (sine 440.0 0.5 0.0);");
-    assert!(samples.iter().all(|s| s.is_finite()));
-}
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn a_polymorphic_buffer_element_is_freshened_per_instantiation() {
-    // A quantified element is part of the SCHEME: two instantiations must get
-    // DISTINCT element variables, or the second call site would silently reuse
-    // (and overwrite) the first one's element. This is what a walker that
-    // forgets the element payload breaks.
-    let samples = run_buffer(
-        "idb :: FixedBuffer a -> FixedBuffer a;\n\
-         idb x = x;\n\
-         pick b = idb b;\n\
-         main = pick (sine 440.0 0.5 0.0);",
-    );
-    assert!(samples.iter().all(|s| s.is_finite()));
-
-    // Two calls in one expression, both through the polymorphic identity, still
-    // produce one well-typed buffer.
-    let samples = run_buffer(
-        "idb :: FixedBuffer a -> FixedBuffer a;\n\
-         idb x = x;\n\
-         main = idb (sine 440.0 0.5 0.0) * 0.5 + idb (sine 440.0 0.5 0.0) * 0.5;",
-    );
     assert!(samples.iter().all(|s| s.is_finite()));
 }
 

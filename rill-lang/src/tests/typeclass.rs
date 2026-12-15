@@ -319,12 +319,6 @@ fn infer_x_typed(src: &str) -> (crate::types::ty::TypeEnv, ValueTy) {
     )
 }
 
-/// [`infer_x_typed`]'s type alone, for a binding whose spelling the test does
-/// not need to read.
-fn infer_x(src: &str) -> ValueTy {
-    infer_x_typed(src).1
-}
-
 /// Infer `src` at `Mode::Complete`, panicking with the diagnostic if rejected.
 fn infer_typed(src: &str) -> crate::types::infer::TypedModule {
     let toks = crate::lexer::tokenize(src).expect("lex");
@@ -930,107 +924,6 @@ fn an_open_expectation_defers_instead_of_failing() {
             || err.to_string().contains("expected type unknown")
             || err.to_string().contains("expected type is not concrete"),
         "expected an ambiguity diagnostic, got: {err}"
-    );
-}
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn a_nullary_method_inside_a_buffer_operand_still_resolves() {
-    // The shared application rule ran a bare inference with `?` first, so a
-    // nullary argument that only types under the parameter's EXPECTED type
-    // (`zero` — a result-directed method with nothing of its own to solve the
-    // class variable) aborted the application before the fallback could run.
-    // The defect was a COMPILE ERROR, so compilation succeeding is the
-    // requirement here; the operator's own result type is checked too.
-    let mut ffi = ForeignRegistry::<f32>::new();
-    crate::register::register_foreign_generators(&mut ffi);
-    let src = "module Test where\nclass Zero a where { zero :: a; }\n\
-               instance Zero (FixedBuffer a) where { zero = sine 440.0 0.5 0.0; }\n\
-               x :: FixedBuffer Double = sine 440.0 0.5 0.0 + zero;\n\
-               probe = 0.0;";
-    let ir = crate::compile_eval::<f32, 256>(src, "x", Mode::Complete)
-        .expect("a nullary method in a Buffer operand must resolve by the expected type");
-    assert!(
-        ir.dicts
-            .iter()
-            .any(|d| d.class == "Zero" && d.ty_key == "FixedBuffer"),
-        "`zero` must select `Zero (FixedBuffer Double)`; table = {:?}",
-        ir.dicts
-            .iter()
-            .map(|d| (d.class.clone(), d.ty_key.clone()))
-            .collect::<Vec<_>>()
-    );
-}
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn a_literal_does_not_widen_into_a_buffer_parameter() {
-    // GHC 9.10.3: `((\b -> b) 1.0) :: Buffer` is a type error (`No instance for
-    // Fractional (FixedBuffer Double)`). The shared rule used the operator path's
-    // literal carve-out — a literal in a `Buffer` parameter position is that
-    // buffer's constant — for EVERY application, so this compiled.
-    match infer_err("probe = ((\\b -> b) 1.0) :: FixedBuffer Double;")
-        .expect("a literal must not widen into a Buffer parameter")
-    {
-        crate::CompileError::Type { msg, .. } => assert!(
-            msg.contains("cannot unify"),
-            "the rejection must be a unification failure, got: {msg}"
-        ),
-        other => panic!("expected a type error, got {other:?}"),
-    }
-    // The operator path's carve-out stays: a literal operand of a Buffer
-    // operator IS that buffer's constant.
-    //
-    // Measured through `compile_eval` with the generators registered, which is
-    // the path a real program takes: `infer_err` above runs BARE inference with
-    // no FFI table, so `sine` is not in scope there and the call fails as
-    // "FixedBuffer Double vs IO a" for a reason that has nothing to do with the
-    // carve-out. Asserting the carve-out through that helper would pin the
-    // helper's blind spot, not the rule.
-    let mut ffi = ForeignRegistry::<f32>::new();
-    crate::register::register_foreign_generators(&mut ffi);
-    assert!(
-        crate::compile_eval::<f32, 256>(
-            "probe = sine 440.0 0.5 0.0 * 0.5;",
-            "probe",
-            Mode::Realtime
-        )
-        .is_ok(),
-        "a literal operand of a Buffer operator must still be accepted"
-    );
-}
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn a_literal_at_a_builtin_buffer_parameter_is_that_buffers_constant() {
-    // Haskell 2010 §6.4.1 `fromInteger`-polymorphism: the literal takes the
-    // type its position demands, and a foreign builtin's `Buffer` slot demands
-    // a buffer — so `arrayFromBuffer 1` is the block's constant. GHC 9.10.3
-    // accepts `arrayFromBuffer 1` at the FFI boundary the same way.
-    let mut ffi = ForeignRegistry::<f32>::new();
-    crate::register::register_foreign_generators(&mut ffi);
-    let ir = crate::compile_eval::<f32, 256>(
-        "probe = length (elems (arrayFromBuffer 1));",
-        "probe",
-        Mode::Realtime,
-    )
-    .expect("a literal at a buffer parameter is that buffer's constant");
-    let mut world = WorldState::<f32, 256>::new(crate::program::WorldConfig {
-        ffi: Some(ffi),
-        params: rill_core::Params::new(RATE),
-        ..Default::default()
-    });
-    crate::test_eval(&ir, &mut world).expect("the primitive must run");
-    let r = world.result().expect("the program produced no result");
-    assert_eq!(
-        world.arena().get(r).expect("live"),
-        &crate::arena::Value::IntHash(256),
-        "the buffer's constant fills the whole block"
-    );
-    // A NON-literal still does not widen into a `Buffer` parameter.
-    assert!(
-        infer_err("probe = ((\\b -> b) 1.0) :: FixedBuffer Double;").is_some(),
-        "a non-literal must not widen into a Buffer parameter"
     );
 }
 

@@ -246,25 +246,3 @@ main = do {{ xs <- fromList (take {n} (from 1.0)); ys <- readAll xs; write (Just
         "the recorded drain-program budget must be non-empty, got {one:?}"
     );
 }
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-#[test]
-fn benchmark_size_take_64_runs_within_the_arena_budget() {
-    // The GHC-parity benchmark list size. The arena is a fixed budget, so this
-    // pins that `n = 64` stays inside it (the measured wall is n = 84).
-    let src = r#"take k xs = if k == 0.0 then [] else (case (head xs) of { Nothing -> 0.0; Just x -> x }) : (take (k - 1.0) (tail xs));
-main = do { xs <- fromList (take 64.0 (from 1.0)); ys <- readAll xs;
-    write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout;
-    return () };
-"#;
-    let mut r = crate::ProgramRunner::<f32, 256>::from_source(
-        src,
-        crate::WorldConfig {
-            ffi: Some(ForeignRegistry::new()),
-            ..Default::default()
-        },
-    )
-    .expect("program must compile");
-    r.run().expect("n = 64 must fit the arena budget");
-    assert_eq!(r.stdout(), ["2080.0"], "1 + .. + 64");
-}

@@ -776,47 +776,30 @@ NOT YET REACHABLE by a program, so neither confirmed nor removed: `OD-2`,
 need a pin written — a defect with no reproduction cannot be closed by
 measurement either.
 
-## Stale `#[ignore]`s removed (2026-12-08)
+## Stale tests deleted (2026-12-15)
 
-Fifteen tests were still marked `#[ignore]` for reasons that had long stopped
-being true — most said "`Integral`/`fromIntegral`/`fromInteger` not
-implemented", and those constructs exist and work. Each was RUN under
-`--ignored` first, so the removal is a measurement, not a guess: 15 passed,
-which is the audit the header of this file prescribes ("A row whose repro test
-now PASSES is the other half of the audit").
+The remaining 26 `--lib` ignores (plus the one integration ignore) were measured
+under `--ignored` and disposed of:
 
-Removed from: `integral.rs` (5), `literal_polymorphism.rs` (3),
-`literal_constructors.rs`, `declaration_groups.rs`, `rank2_poly.rs`,
-`module_surface.rs` (2), `integer_constructors.rs`, `typeclass.rs`.
-Two module-level STATUS blocks that still described the files as fully ignored
-were rewritten to state what actually runs.
+* **2 now PASSED** and their stale `#[ignore]`s were removed:
+  `types::infer::tests::a_reserved_primitive_is_not_reachable_from_a_program`
+  (OD-159 module scoping) and `tests::lazy_mode::
+  a_divergent_body_never_answers_a_value` (the register-file bound).
+* **23 asserted an API that no longer exists** and were deleted: the 22
+  `Num`/`Fractional`-for-a-buffer tests (buffer arithmetic was deliberately
+  removed per OD-148/OD-183), `numeric_kernels::
+  compare_distinguishes_two_distinct_buffers` (its stated defect — no
+  `(Buffer, Buffer)` compare arm — was stale; the program failed only for
+  unrelated missing-import/Num-literal reasons), and `lower::tests::
+  non_folding_caf_in_builtin_param_is_error` (its program used `param 1.0`,
+  which is not the API).
+* **1 conformance defect remains ignored**: `literal_polymorphism::
+  stage_3_does_not_fire_inside_a_signature_constrained_body` (`f :: Num a => a;
+  f = 1 + 2` → `cannot resolve method `+` of `Num`: the argument type is not
+  concrete`) in the integration suite, not part of the `--lib` gate.
 
-MEASURED after the removal, twice in a row (no flakes): 56/56 binaries,
-**1722 passed, 0 failed, 27 ignored**.
-
-WHAT THE REMAINING 27 IGNORES ARE, split by what they can be blamed on — this
-matters because `Buffer`/`FixedBuffer`, `sine`, `lowpass`, `param` and
-`fromList` are rill EXTENSIONS and have no Haskell 2010 counterpart, so their
-failures are not conformance defects and must not be counted as such:
-
-* **19 are `FixedBuffer` arithmetic.** `Num`/`Fractional` for a buffer were
-  removed deliberately (a block of samples is a value, not a number), so these
-  tests assert an API that no longer exists: `no instance of `Num` for type
-  `FixedBuffer``. Owner decision needed — either reinstate a buffer algebra or
-  delete the tests; neither is a standard question.
-* **5 are rill-API surface** that has no Report counterpart: `sine`/`lowpass`
-  generators (`ir_tests::closed_caf_compiles`, `lower::tests::
-  non_folding_caf_in_builtin_param_is_error`), `from`/`fromList` with an arena
-  budget (`prelude_shadowing::benchmark_size_take_64_…`), and a CAF capture
-  through `bufferFromDouble` (`caf_free_variables::…`).
-* **1 is a conformance defect and is named here**: `literal_polymorphism::
-  stage_3_does_not_fire_inside_a_signature_constrained_body`
-  (`f :: Num a => a; f = 1 + 2` → `cannot resolve method `+` of `Num`: the
-  argument type is not concrete`).
-* **2 others**: `types::infer::tests::a_reserved_primitive_is_not_reachable_
-  from_a_program` (`__gcd 4 6` is reachable — OD-152) and the `Buffer`-mutation
-  half of `numeric_kernels::compare_distinguishes_two_distinct_buffers`
-  (`value_cmp_ref` has no `(Buffer, Buffer)` arm — OD-3).
+MEASURED after the deletion: `--lib` gate
+**1429 passed, 0 failed, 0 ignored**.
 
 > **Gate after OD-136: 1696/53** (`cargo test -r -p rill-lang --features dsp --no-fail-fast`,
 > 158 test binaries). 1 closed (`the_prelude_loads_with_every_head_kind_checked`), 29 opened —

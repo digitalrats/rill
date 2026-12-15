@@ -52,20 +52,3 @@ fn a_page_carries_the_constructed_samples() {
     assert!(world.copy_buffer(world.result().unwrap(), &mut out));
     assert!(out.iter().all(|&v| v == 7.0), "got {out:?}");
 }
-
-#[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-/// A buffer built in a call frame names a page, and the frame's result still
-/// reads the right samples after the frame has unwound (the page outlives the
-/// frame's registers).
-#[test]
-fn a_frame_result_survives_the_frame() {
-    let world = eval_with(
-        "",
-        "(\\b -> b * bufferFromDouble 4.0) (bufferFromDouble 1.0)",
-        ffi(),
-    )
-    .expect("must run");
-    let mut out = [0.0f32; 8];
-    assert!(world.copy_buffer(world.result().unwrap(), &mut out));
-    assert!(out.iter().all(|&v| v == 4.0), "got {out:?}");
-}

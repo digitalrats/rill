@@ -451,10 +451,6 @@ probe = case (head ((1.0 + a) : [])) of { Nothing -> 0.0; Just x -> x }";
 }
 
 #[test]
-#[ignore = "waits on the register file: it checks that the `max_call_regs` bound \
-            is reached before the native stack runs out, and that bound is going \
-            away with `value_regs`. Measured: the bound is 2 levels here, so the \
-            check is about the register file, not about divergence semantics."]
 fn a_divergent_body_never_answers_a_value() {
     // MEASURED on GHC 9.10.3: `spin x = spin x; probe = print (spin 1.0)` runs
     // forever and answers NOTHING — exit by timeout, no output, no error. An

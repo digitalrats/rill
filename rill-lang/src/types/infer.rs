@@ -16280,7 +16280,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "deferred: unreachability of hidden-module names is OD-159's module-scoping work"]
     fn a_reserved_primitive_is_not_reachable_from_a_program() {
         // The §5.2 half of the same story, on the level where it is actually
         // enforced: `Compiler`'s `__`-prefixed declarations are reachable from

@@ -587,38 +587,6 @@ mod ir_tests {
         assert!(res.is_err());
     }
 
-    #[ignore = "open defect (deliberate): `Num`/`Fractional` for a buffer were REMOVED. A block of samples is a value but not a number: `b + b`, `negate b`, `abs b`, `5 :: FixedBuffer Double` are now type errors. Whole-block arithmetic the signal graph needs is emitted by the lowering (`ValueBufferBin`/`ValueBufferUn`), not reached through a class method. Re-enable when a buffer algebra is designed that `Eq`/`Ord` can agree with."]
-    #[test]
-    fn closed_caf_compiles() {
-        // A closed CAF (`osc`, 0 parameters) referenced from the value model
-        // compiles. The value itself is an ordinary first-class value: `sine`
-        // produces a `FixedBuffer Double`, so `osc * 1.0` is the Buffer's
-        // `Num` instance applied to a whole buffer, exactly like `1.0 * 1.0`.
-        //
-        // `Ir::builtins` is NOT the question this asserts: that catalogue holds
-        // the FFI block specs (a foreign function reached as a first-class
-        // arrow, `BuiltinKind::Block`), and a built-in generator like `sine` is
-        // lowered to its own value block instead — measured, `ir.builtins` is
-        // empty for this program while the expression still evaluates. The
-        // observable contract is that the program COMPILES and RESOLVES to a
-        // single value, so the assertion is on the declared track.
-        let ir = compile_to_ir(
-            "module Test where\nosc = sine 440.0 1.0 0.0; entry = osc * 1.0;",
-            crate::mode::Mode::Realtime,
-        )
-        .unwrap();
-        assert!(
-            ir.decls.iter().any(|d| d.name == "osc"),
-            "the closed CAF must have a lowered track: {:?}",
-            ir.decls.iter().map(|d| d.name.clone()).collect::<Vec<_>>()
-        );
-        assert!(
-            ir.decls.iter().any(|d| d.name == "entry"),
-            "the entry must have a lowered track: {:?}",
-            ir.decls.iter().map(|d| d.name.clone()).collect::<Vec<_>>()
-        );
-    }
-
     #[test]
     fn lang_chiptune_ir_structure() {
         let src = r"module Test where
