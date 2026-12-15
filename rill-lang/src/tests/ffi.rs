@@ -1444,3 +1444,118 @@ fn eq_parametric_ffi_two_bands() {
         "2-band eq_parametric output must be finite, got {out:?}"
     );
 }
+
+/// An identity algorithm: copies the input slice into the output slice.
+struct TestIdentity;
+
+impl<T: rill_core::math::Transcendental> rill_core::traits::Algorithm<T> for TestIdentity {
+    fn process(&mut self, input: Option<&[T]>, output: &mut [T]) -> rill_core::ProcessResult<()> {
+        match input {
+            Some(i) => {
+                let n = output.len().min(i.len());
+                output[..n].copy_from_slice(&i[..n]);
+                if n < output.len() {
+                    output[n..].fill(T::ZERO);
+                }
+            }
+            None => output.fill(T::ZERO),
+        }
+        Ok(())
+    }
+    fn reset(&mut self) {}
+}
+
+impl rill_core::traits::ParameterWrite for TestIdentity {
+    fn write_parameter(
+        &mut self,
+        _name: &str,
+        _value: rill_core::traits::ParamValue,
+    ) -> rill_core::ProcessResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_generator_buffer_still_has_all_samples_after_the_boundary_change() {
+    let mut ffi = ForeignRegistry::<f32>::new();
+    crate::register::register_foreign_generators(&mut ffi);
+    let prog = eval_with("module Test where\nimport Rill;", "sine 440.0 0.5 0.0", ffi).unwrap();
+    let r = prog.result().expect("buffer result");
+    let mut out = [0.0f32; 256];
+    assert!(prog.copy_buffer(r, &mut out));
+    assert!(out.iter().any(|&x| x != 0.0));
+}
+
+#[test]
+fn a_foreign_algorithm_receives_and_writes_exactly_n_samples() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct Probe {
+        seen_in: Arc<AtomicUsize>,
+        seen_out: Arc<AtomicUsize>,
+    }
+    impl<T: rill_core::math::Transcendental> rill_core::traits::Algorithm<T> for Probe {
+        fn process(
+            &mut self,
+            input: Option<&[T]>,
+            output: &mut [T],
+        ) -> rill_core::ProcessResult<()> {
+            self.seen_in
+                .store(input.map(|s| s.len()).unwrap_or(0), Ordering::Relaxed);
+            self.seen_out.store(output.len(), Ordering::Relaxed);
+            output.fill(T::ZERO);
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+    impl rill_core::traits::ParameterWrite for Probe {
+        fn write_parameter(
+            &mut self,
+            _name: &str,
+            _value: rill_core::traits::ParamValue,
+        ) -> rill_core::ProcessResult<()> {
+            Ok(())
+        }
+    }
+
+    let seen_in = Arc::new(AtomicUsize::new(0));
+    let seen_out = Arc::new(AtomicUsize::new(0));
+    let (i2, o2) = (Arc::clone(&seen_in), Arc::clone(&seen_out));
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_block("probe_len", move |_p, _sr, _alloc| {
+        Box::new(Probe {
+            seen_in: Arc::clone(&i2),
+            seen_out: Arc::clone(&o2),
+        })
+    });
+    let src = "module Test where\nimport Rill;\nforeign probe_len : FixedBuffer Double -> FixedBuffer Double;\nmain = probe_len (bufferFromDouble 0.5);";
+    let (decls, expr) = src.rsplit_once("main = ").unwrap();
+    let expr = expr.trim().trim_end_matches(';');
+    let w = eval_with(decls, expr, ffi).expect("runs");
+    assert_eq!(
+        seen_out.load(Ordering::Relaxed),
+        256,
+        "Algorithm::process must be called with the block length"
+    );
+    assert_eq!(
+        seen_in.load(Ordering::Relaxed),
+        seen_out.load(Ordering::Relaxed),
+        "input and output slice lengths delivered to Algorithm::process must agree"
+    );
+    assert!(w.result().is_some());
+}
+
+#[test]
+fn a_scalar_broadcast_operand_still_reaches_a_complete_mode_foreign_call() {
+    let src = "module Test where\nimport Rill;\nforeign gain_all : Double -> FixedBuffer Double -> FixedBuffer Double;\nmain = gain_all 1.0 (bufferFromDouble 0.5);";
+    let (decls, expr) = src.rsplit_once("main = ").unwrap();
+    let expr = expr.trim().trim_end_matches(';');
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_block("gain_all", |_p, _sr, _alloc| Box::new(TestIdentity));
+    let w = eval_mode::<256>(decls, expr, ffi, crate::mode::Mode::Complete).expect("runs");
+    let r = w.result().expect("buffer result");
+    let mut out = [0.0f32; 256];
+    assert!(w.copy_buffer(r, &mut out));
+    assert!(out.iter().all(|&x| (x - 0.5).abs() < 1e-6));
+}

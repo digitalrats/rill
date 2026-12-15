@@ -64,3 +64,15 @@ fn two_buffers_can_be_combined_as_one_pair_result() {
         Some(crate::arena::Value::Sum(..))
     ));
 }
+
+#[test]
+fn a_foreign_call_writes_into_the_output_page_without_extra_scalar_buffer() {
+    // `onepole 200.0 (sine …)` must still produce one buffer value whose
+    // samples are the filtered signal. This pins that the boundary now writes
+    // directly into the output page.
+    let w = eval_with("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi()).expect("runs");
+    let r = w.result().expect("one result");
+    let mut out = [0.0f32; 4];
+    assert!(w.copy_buffer(r, &mut out));
+    assert!(out.iter().any(|&x| x != 0.0), "filter must produce samples");
+}

@@ -8869,20 +8869,19 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     let name = bi.name.clone();
     let n = world.block_len;
 
-    // UNBOX every operand BEFORE the algorithm runs: a buffer yields its page, a
-    // scalar yields a broadcast scratch. This is the only place that knows how a
-    // value becomes samples, and it is why `Algorithm::process` keeps its
-    // plain-slice API.
-    let mut scratches: [Vec<T>; MAX_BUILTIN_CHANNELS] = std::array::from_fn(|_| vec![T::ZERO; n]);
-    let mut src_pages: [Option<rill_core::memory::RegionHandle<T>>; MAX_BUILTIN_CHANNELS] =
-        std::array::from_fn(|_| None);
-    let mut src_scalars: [bool; MAX_BUILTIN_CHANNELS] = [false; MAX_BUILTIN_CHANNELS];
-    // The operand follows the ARGUMENT rule `ValueApply` uses: read its
-    // register ONCE, FORCE it (a complete-mode call is suspended, and an
-    // algorithm needs real samples), and pass the VALUE on. Nothing is written
-    // back to the register — `apply_callable` does not do that either, and
-    // parking a copy would spend a call-scratch slot the bound does not expect.
-    let mut scratch: [T; BUF] = [T::ZERO; BUF];
+    // UNBOX the operand BEFORE the algorithm runs: a buffer yields its page
+    // (passed directly as a `FixedBuffer` slice — no copy), a scalar yields a
+    // stack scratch broadcast. This is the only place that knows how a value
+    // becomes samples, and it is why `Algorithm::process` keeps its plain-slice
+    // API.
+    //
+    // The operand follows the ARGUMENT rule `ValueApply` uses: read its register
+    // ONCE, FORCE it (a complete-mode call is suspended, and an algorithm needs
+    // real samples), and pass the VALUE on. Nothing is written back to the
+    // register — `apply_callable` does not do that either, and parking a copy
+    // would spend a call-scratch slot the bound does not expect.
+    let mut input_page: Option<rill_core::memory::RegionHandle<T>> = None;
+    let mut scratch: Option<[T; BUF]> = None;
     match arg {
         // NILADIC: a GENERATOR (`Double -> … -> FixedBuffer elem`) has no buffer
         // parameter — its buffers are the RESULT. Nothing to unbox.
@@ -8890,12 +8889,10 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
         Some(a) => {
             let held = world.value_regs.get(a + base).copied().flatten();
             let operand = held.map(|h| force(ir, world, h, drops));
-            match operand.map(|r| unbox_samples(world, r, n, &mut scratch)) {
-                Some(Some(Unboxed::Page(p))) => src_pages[0] = Some(p),
-                Some(Some(Unboxed::Scalar(sv))) => {
-                    scratches[0][..n].copy_from_slice(sv);
-                    src_scalars[0] = true;
-                }
+            let mut scalar_scratch = [T::ZERO; BUF];
+            match operand.map(|r| unbox_samples(world, r, n, &mut scalar_scratch)) {
+                Some(Some(Unboxed::Page(p))) => input_page = Some(p),
+                Some(Some(Unboxed::Scalar(_))) => scratch = Some(scalar_scratch),
                 _ => {
                     world.value_regs[first_dst + base] = None;
                     latch_fault(ir, world, "foreign operand is not a sample value");
@@ -8913,33 +8910,30 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
         world.value_regs[first_dst + base] = None;
         return;
     };
+    let mut out_fb = rill_core::buffer::FixedBuffer::<T, BUF>::from_handle(out_page)
+        .expect("a buffer page is exactly one FixedBuffer");
 
-    // Feed the algorithm. SISO is the only registered shape today
-    // (a built-in IS an `Algorithm`), so the fast path is the whole story; the
-    // scalar broadcast means an input may be a constant.
-    let input_owned;
+    // Feed the algorithm through `FixedBuffer` slices: the input is either the
+    // operand's own page or the scalar-broadcast scratch, and the output is
+    // written DIRECTLY into the result page (no intermediate `scratch_out`).
+    let input_fb = input_page.map(|p| {
+        rill_core::buffer::FixedBuffer::<T, BUF>::from_handle(p)
+            .expect("an input buffer page is exactly one FixedBuffer")
+    });
     let input_slice: Option<&[T]> = if arg.is_none() {
         None
-    } else if src_scalars[0] {
-        input_owned = scratches[0].clone();
-        Some(&input_owned[..n])
+    } else if let Some(input_fb) = input_fb.as_ref() {
+        Some(&input_fb.as_slice()[..n])
     } else {
-        input_owned = match &src_pages[0] {
-            Some(p) => {
-                let mut v = vec![T::ZERO; n];
-                p.with_data(|s| v[..n].copy_from_slice(&s[..n]));
-                v
-            }
-            None => vec![T::ZERO; n],
-        };
-        Some(&input_owned[..n])
+        Some(&scratch.as_ref().expect("scalar broadcast fills scratch")[..n])
     };
-    let mut scratch_out: [T; BUF] = [T::ZERO; BUF];
     if let Some(inst) = world.builtins.get_mut(instance).and_then(|s| s.as_mut()) {
-        let _ = inst.algo.process(input_slice, &mut scratch_out[..n]);
+        let _ = inst
+            .algo
+            .process(input_slice, &mut out_fb.as_mut_slice()[..n]);
     }
-    out_page.with_data_mut(|o| o[..n].copy_from_slice(&scratch_out[..n]));
-    world.value_regs[first_dst + base] = alloc_owned(ir, world, Value::Buffer(out_page.clone()));
+    world.value_regs[first_dst + base] =
+        alloc_owned(ir, world, Value::Buffer(out_fb.into_handle()));
     let _ = name;
 }
 
