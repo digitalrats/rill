@@ -14916,7 +14916,10 @@ fn infer_apply_impl_scoped(
     // the program's own module answered its result type. The unary rule is not
     // a stylistic preference here: the surplus arguments are applications of a
     // RESULT, and which result they meet is decided by the step just before.
-    let callee = infer_ref(ctx, name, span)?;
+    // THE TEXT'S SCOPE, not the caller's (§5.5.2): an inlined body from
+    // another module names ITS definitions, so the fallback ref resolves from
+    // `owner` — the same qualifier every other arm uses.
+    let callee = infer_ref_owned(ctx, name, owner, span, None)?;
     if args.is_empty() {
         return Ok(callee);
     }

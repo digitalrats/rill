@@ -256,7 +256,10 @@ fn foreign_fn_wrong_arity_is_error() {
     // is the over-application: the surplus meets the result, which is not a
     // function. (Supplying a scalar in the signal slot is a separate mismatch —
     // `Double` vs `FixedBuffer Double` — and is not the arity error.)
+    // `bufferFromDouble` is declared by `RLC.base` and re-exported by `Rill`
+    // (§5.2); with only the Prelude implicit, the source names the import.
     let src = r"
+        import Rill (bufferFromDouble);
         foreign onepole : Double -> FixedBuffer Double -> FixedBuffer Double;
         main = onepole 200.0 (bufferFromDouble 0.7) (bufferFromDouble 0.5);
     ";

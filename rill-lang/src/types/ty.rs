@@ -5029,7 +5029,10 @@ instance Buffer Tape where { }
 pub(crate) const BUILTIN_FOREIGN_DECLS: &str = r#"
 --  THE BUFFER CLASS, re-exported (§5.2 form 3) so a program that imports
 --  `Rill` for `sine` also gets `Buffer` — one import for the signal extension.
-module Rill (module Rill.Classes) where
+--  `bufferFromDouble` is the named `Double -> FixedBuffer Double` constructor
+--  (OD-69), so it belongs to the same signal surface; §5.2 lets an export list
+--  name an entity the module imports from `RLC.base`.
+module Rill (module Rill.Classes, bufferFromDouble) where
 import Rill.Classes;
 
 foreign sine : Double -> Double -> Double -> FixedBuffer Double;
@@ -5299,11 +5302,20 @@ fn generated_eq_ord_body(name: &str, class: &str, info: &DataInfo) -> String {
                     if a.is_empty() {
                         "True".to_string()
                     } else {
-                        a.iter()
+                        // Nested `if` rather than `&&`: `&&` is declared in
+                        // `Prelude`, while a derived body is adopted by the
+                        // CLASS's module (`RLC.Classes`), which does not see
+                        // `Prelude`. A chain of conditionals needs no name.
+                        let conds: Vec<String> = a
+                            .iter()
                             .zip(b.iter())
                             .map(|(x, y)| format!("{x} == {y}"))
-                            .collect::<Vec<_>>()
-                            .join(" && ")
+                            .collect();
+                        let mut body = "True".to_string();
+                        for c in conds.iter().rev() {
+                            body = format!("if {c} then {body} else False");
+                        }
+                        body
                     }
                 } else {
                     "False".to_string()
@@ -9781,26 +9793,27 @@ impl TypeEnv {
     }
 
     pub fn declaring_module_visible_from(&self, name: &str, from: ModuleId) -> Option<ModuleId> {
-        // The one-entity case answers directly.
-        match self.resolve(name, NameSpace::Var, from) {
-            Resolution::Declared(b)
-                if self.declared_in(b.module, name, NameSpace::Var).is_some() =>
-            {
-                return Some(b.module)
-            }
-            _ => {}
+        // THE SURFACE DECIDES, like every other name question (§5.2): a
+        // `resolve` that reaches a declaration already names the declaring
+        // module. A multi-hop re-export is still followed, but only through
+        // modules whose surface actually re-exports `name`; walking raw
+        // imports exposed `__show_int` (declared in RLC.base) to every
+        // program through Prelude.
+        if let Resolution::Declared(b) = self.resolve(name, NameSpace::Var, from) {
+            return Some(b.module);
         }
-        // Otherwise follow the import chain to whoever DECLARES it, exactly as
-        // `collect_routes` does for the re-export arm (§5.2: "an entity that it
-        // declares, or that it imports from some other module").
         let mut seen: HashSet<ModuleId> = HashSet::new();
-        let mut stack: Vec<ModuleId> = self.imports_of(from).to_vec();
+        let mut stack: Vec<ModuleId> = vec![from];
+        stack.extend(self.imports_of(from).iter().copied());
         while let Some(m) = stack.pop() {
             if !seen.insert(m) {
                 continue;
             }
             if self.declared_in(m, name, NameSpace::Var).is_some() {
                 return Some(m);
+            }
+            if m != from && !self.exports_name(m, name, NameSpace::Var) {
+                continue;
             }
             stack.extend(self.imports_of(m).iter().copied());
         }
