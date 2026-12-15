@@ -37,5 +37,5 @@ pub use chunked::ChunkedVec;
 pub use pages::PagePool;
 pub use pool::BufferPool;
 pub use region::{BufferAllocator, MemoryRegion, RegionHandle};
-pub use source::{PageId, PageSource};
+pub use source::{PageId, PageSource, PAGE_ALIGN};
 pub use stack::{BoundedStack, FixedStack, Stack, VecStack};

@@ -1,4 +1,4 @@
-//! Alignment impact bench — FixedBuffer (16-byte aligned) vs raw Vec.
+//! Alignment impact bench — FixedBuffer (PAGE_ALIGN = 64) vs raw Vec.
 //!
 //! Run with: `cargo bench -p rill-core --bench vector_bench`
 
@@ -10,7 +10,13 @@ use rill_core::math::vector::traits::Vector as VecTrait;
 const N: usize = 256;
 
 fn bench_aligned_fixedbuffer(c: &mut Criterion) {
-    let mut buf: FixedBuffer<f32, N> = FixedBuffer::new();
+    let mut pool = rill_core::memory::PagePool::<f32>::new(
+        std::rc::Rc::new(std::cell::UnsafeCell::new(
+            rill_core::memory::PageSource::new(),
+        )),
+        N,
+    );
+    let mut buf = FixedBuffer::<f32, N>::new(&mut pool).expect("aligned buffer page");
     for (i, v) in buf.as_mut_array().iter_mut().enumerate() {
         *v = (i as f32) * 0.01;
     }
