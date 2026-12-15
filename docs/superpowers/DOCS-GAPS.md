@@ -722,7 +722,7 @@ requires, so the row was deleted:
             is ambiguous as GHC measures; pin passes
     OD-119  Tuple2 is positional (fst works, record spelling is refused)
     OD-120  positional tuple family and fst/snd are in place
-    OD-131  Num default gives 1, Fractional gives 1.0; concrete_or_double is identity
+    OD-131  Num default gives 1, Fractional gives 1.0; the dead Double fallback is deleted
     OD-134  instance C (Int, Int) is refused by the §4.3.2 head rule with the
             same verdict as GHC -XHaskell2010; pin passes
     OD-136  §4.3.2 head rules enforced (concrete argument, repeated variable,

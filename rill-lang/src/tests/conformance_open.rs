@@ -192,8 +192,8 @@ fn od124_a_constraint_over_a_concrete_type_is_illegal() {
 #[test]
 fn od131_defaulting_follows_the_class_set() {
     // GREEN: defaulting follows the class set exactly as GHC measures. The row
-    // stays open for the narrower claim in its text — `concrete_or_double`
-    // (lowering) answering `Double` where inference would say `Integer`.
+    // stays open for the narrower claim in its text — lowering's old `Double`
+    // fallback answering `Double` where inference would say `Integer`.
     let cases = [("Num b", "1"), ("Integral b", "1"), ("Fractional b", "1.0")];
     for (ctx, want) in cases {
         let src = format!(

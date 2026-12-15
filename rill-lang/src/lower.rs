@@ -10,7 +10,7 @@ use crate::ir::{
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedModule;
-use crate::types::ty::{concrete_or_double, DataInfo, Scheme, Subst, TypeEnv, ValueTy};
+use crate::types::ty::{DataInfo, Scheme, Subst, TypeEnv, ValueTy};
 use crate::types::unify::unify_value;
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -512,11 +512,9 @@ fn starray_handle_types(env: &TypeEnv, t: Option<&ValueTy>) -> (ValueTy, ValueTy
     let index = args
         .and_then(|inner| inner.get(1).cloned())
         .unwrap_or_else(|| ValueTy::int_ty(env));
-    let elem = concrete_or_double(
-        env,
-        args.and_then(|inner| inner.get(2).cloned())
-            .unwrap_or_else(|| ValueTy::double_ty(env)),
-    );
+    let elem = args
+        .and_then(|inner| inner.get(2).cloned())
+        .unwrap_or_else(|| ValueTy::double_ty(env));
     (index, elem)
 }
 
@@ -1333,10 +1331,10 @@ impl<'a> Lowerer<'a> {
     ///   `(numerator (2 % 3)) - (numerator (2 % 3))` arrives as
     ///   `arg_tys = [Integer, Var(281)]`, and the instruction was issued with
     ///   `target = Double` over `Integer` operands, which faulted;
-    /// * `concrete_or_double` is a SECOND defaulting rule that always answers
-    ///   `Double` where Haskell 2010 §4.3.4 Rule 3 answers the first default
-    ///   that satisfies the constraints (`Integer` for `Num`/`Integral`) — see
-    ///   `TypeEnv::default_for` and OD-131.
+    /// * lowering's old `Double` fallback was a SECOND defaulting rule that
+    ///   always answered `Double` where Haskell 2010 §4.3.4 Rule 3 answers the
+    ///   first default that satisfies the constraints (`Integer` for
+    ///   `Num`/`Integral`) — see `TypeEnv::default_for`.
     ///
     /// The key is already the decision, so the kernel does not decide again.
     fn instance_key_tag(&self, ty_name: &str) -> crate::ir::ValueTyTag {
@@ -2033,8 +2031,8 @@ impl<'a> Lowerer<'a> {
             args: vec![body_reg],
         });
         // The frozen `Array i e` is returned with its STRUCTURE intact.
-        // `concrete_or_double` collapsed the whole type to `Double` whenever a
-        // COMPONENT was still a variable, so an index the region never pinned
+        // The old `Double` fallback collapsed the whole type to `Double` whenever
+        // a COMPONENT was still a variable, so an index the region never pinned
         // (the common case: `newListArray (Tuple2 0 2) xs` leaves `i` free at the
         // `runSTArray` site) made the result a bare `Double`. Indexing that with
         // `!` then had no `Array i e` to read and reported "no instance of `Ix`
@@ -2044,10 +2042,10 @@ impl<'a> Lowerer<'a> {
         let frozen = match payload {
             ValueTy::Con(name, args) if name.is(self.env, "Array") && args.len() == 2 => {
                 let index = args[0].clone();
-                let elem = concrete_or_double(&self.env, args[1].clone());
+                let elem = args[1].clone();
                 ValueTy::Con(self.env.intern("Array"), vec![index, elem])
             }
-            other => concrete_or_double(&self.env, other),
+            other => other,
         };
         Ok((dst, frozen))
     }
@@ -2096,13 +2094,10 @@ impl<'a> Lowerer<'a> {
         let (index, elem) = if allocates {
             (
                 self.env.pair_index_ty(arg_tys.first()),
-                concrete_or_double(
-                    &self.env,
-                    arg_tys
-                        .get(2)
-                        .cloned()
-                        .unwrap_or(ValueTy::double_ty(&self.env)),
-                ),
+                arg_tys
+                    .get(2)
+                    .cloned()
+                    .unwrap_or(ValueTy::double_ty(&self.env)),
             )
         } else {
             starray_handle_types(&self.env, arg_tys.first())
@@ -2133,10 +2128,7 @@ impl<'a> Lowerer<'a> {
             };
             let payload = ValueTy::Con(
                 self.env.intern("STBuffer"),
-                vec![
-                    ValueTy::unit_ty(&self.env),
-                    concrete_or_double(&self.env, elem),
-                ],
+                vec![ValueTy::unit_ty(&self.env), elem],
             );
             let effect = self.fresh_value_reg();
             self.emit_value(ValueInstr::ValueEffectOp {
@@ -3662,7 +3654,7 @@ impl<'a> Lowerer<'a> {
                         op: ValueEffectOp::RunST,
                         args: vec![body_reg],
                     });
-                    return Ok((dst, concrete_or_double(&self.env, payload)));
+                    return Ok((dst, payload));
                 }
                 // `runSTArray (fn s -> body)`: the freezing sibling of `runST`.
                 // Its signature `(forall s. ST s (STArray s i e)) -> Array i e`
@@ -3717,10 +3709,10 @@ impl<'a> Lowerer<'a> {
                     for (i, a) in call_args.iter().enumerate() {
                         let (r, ty) = self.lower_value(a)?;
                         if name == "newTVar" || (name == "readTVar" && i == 0) {
-                            payload = concrete_or_double(&self.env, ty.clone());
+                            payload = ty.clone();
                         }
                         if name == "readTVar" {
-                            payload = concrete_or_double(&self.env, ty.clone());
+                            payload = ty.clone();
                         }
                         arg_regs.push(r);
                     }
@@ -3849,10 +3841,7 @@ impl<'a> Lowerer<'a> {
                                 init,
                                 ValueTy::Con(
                                     self.env.intern("STRef"),
-                                    vec![
-                                        ValueTy::unit_ty(&self.env),
-                                        concrete_or_double(&self.env, ty),
-                                    ],
+                                    vec![ValueTy::unit_ty(&self.env), ty],
                                 ),
                             ));
                         }
@@ -3862,7 +3851,7 @@ impl<'a> Lowerer<'a> {
                                 ValueTy::Con(n, args)
                                     if n.is(&self.env, "STRef") && args.len() == 2 =>
                                 {
-                                    concrete_or_double(&self.env, args[1].clone())
+                                    args[1].clone()
                                 }
                                 _ => ValueTy::double_ty(&self.env),
                             };
@@ -7343,13 +7332,7 @@ impl<'a> Lowerer<'a> {
                     .and_then(|i| i.first().cloned());
                 Ok(ValueTy::Con(
                     self.env.intern("Array"),
-                    vec![
-                        index,
-                        concrete_or_double(
-                            &self.env,
-                            elem.unwrap_or(ValueTy::double_ty(&self.env)),
-                        ),
-                    ],
+                    vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
                 ))
             }
             // Index-typed construction ops: the bounds pair gives the index
@@ -7371,13 +7354,7 @@ impl<'a> Lowerer<'a> {
                     .map(|first| self.env.pair_second_ty(Some(first)));
                 Ok(ValueTy::Con(
                     self.env.intern("Array"),
-                    vec![
-                        index,
-                        concrete_or_double(
-                            &self.env,
-                            elem.unwrap_or(ValueTy::double_ty(&self.env)),
-                        ),
-                    ],
+                    vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
                 ))
             }
             "arraySeed" => {
@@ -7386,13 +7363,7 @@ impl<'a> Lowerer<'a> {
                 let elem = args.get(2).cloned();
                 Ok(ValueTy::Con(
                     self.env.intern("Array"),
-                    vec![
-                        index,
-                        concrete_or_double(
-                            &self.env,
-                            elem.unwrap_or(ValueTy::double_ty(&self.env)),
-                        ),
-                    ],
+                    vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
                 ))
             }
             "arrayBounds" => {
@@ -7461,13 +7432,7 @@ impl<'a> Lowerer<'a> {
                     .and_then(|i| i.first().cloned());
                 Ok(ValueTy::Con(
                     self.env.intern("Array"),
-                    vec![
-                        index,
-                        concrete_or_double(
-                            &self.env,
-                            elem.unwrap_or(ValueTy::double_ty(&self.env)),
-                        ),
-                    ],
+                    vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
                 ))
             }
             _ => Err(CompileError::Unsupported(format!(
@@ -7886,7 +7851,7 @@ impl<'a> Lowerer<'a> {
         // own scheme, so `snd`'s result is `Var(294)` — measured). The fresh
         // variables in `subst` are `Var(16)`/`Var(17)`, so `subst.resolve` on
         // `Var(294)` answers the dangling variable itself, and the caller then
-        // reads it through `concrete_or_double` as `Double`.
+        // read the unsolved variable as `Double`.
         //
         // A scheme is instantiated as a UNIT (Haskell 2010 §4.6): `forall a b. a
         // -> b` becomes `t1 -> t2`, never `t1 -> b`.
@@ -7900,7 +7865,7 @@ impl<'a> Lowerer<'a> {
         // The order matters and is the whole point: the parameter type has to be
         // SOLVED before the argument is lowered, because lowering an argument at
         // an unsolved `Var` commits the wrong representation (a `Var` becomes
-        // `Double` through `concrete_or_double`, and the body's own
+        // `Double` through the old fallback, and the body's own
         // `fromInteger` then converts to the wrong type — measured on
         // `ixmap`'s `snd p`).
         //
@@ -15044,7 +15009,7 @@ impl<'a> Lowerer<'a> {
                     // variables (ones appearing solely in constraints); a
                     // variable in a TYPE waits for its caller, so passing it
                     // through is the honest answer and costs nothing (measured
-                    // on `concrete_or_double`: 21 failing either way, zero new).
+                    // on the old `Double` fallback: 21 failing either way, zero new).
                     // INFERENCE HAS ALREADY CHECKED THE ARITY, so a missing
                     // payload entry is a COMPILER BUG, not a type nobody knows.
                     //

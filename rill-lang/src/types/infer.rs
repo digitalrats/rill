@@ -3934,7 +3934,7 @@ pub(crate) fn dispatch_by_typing_body(
     // context above is the CALL SITE's for exactly this reason, but a `Ctx` is
     // per-request and `env` is read-only here, so the record is RETURNED and the
     // caller keeps it: measured, without this the index of a user `Ix` instance
-    // fell back to `concrete_or_double` and became `Double`.
+    // fell back to `Double`.
     //
     // Only fully-resolved entries travel — a variable that was never solved
     // names nothing to the caller.
@@ -4749,7 +4749,7 @@ fn bind_refining(pat: &str, actual: &ValueTy, out: &mut HashMap<String, ValueTy>
 ///
 /// The lambda's RESULT is a bare `Var` (its body was not yet typed), while the
 /// `Array` position carries the real index type. First-binding-wins left `j` a
-/// variable, and the `Var` then became `Double` through `concrete_or_double` —
+/// variable, and the `Var` then became `Double` through the old fallback —
 /// so the ANSWER depended on the order the parameters were visited in, which is
 /// not a property of the program.
 ///
@@ -7185,7 +7185,7 @@ fn refresh_value_tys(ctx: &mut Ctx) {
             // type of the expression at this span", so an entry is a claim. A
             // claim containing a variable is not one: nothing outside this pass
             // can solve it, and a consumer that reads it substitutes its own
-            // guess — measured, `concrete_or_double` then turned `rangeSize b`
+            // guess — measured, the old `Double` fallback then turned `rangeSize b`
             // (recorded `Tuple2 Var(310) Var(310)` from the body of `listArray`,
             // typed with an ABSTRACT head) into `Ix Double`.
             //

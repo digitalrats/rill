@@ -204,44 +204,6 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
     }
 }
 
-/// Resolve a leftover inference variable to the runtime's default numeric type.
-///
-/// Lowering has no unification substitution: an effect payload whose static type
-/// was still an inference variable (`Var`/`TyConVar`/`TyConApp`) types as
-/// `Double`, the runtime representation of every scalar the effects manipulate.
-///
-/// Lives here rather than in `lower` because a type helper that reads an
-/// element type would otherwise need to reach across into the lowering pass;
-/// `lower` re-imports it.
-pub fn concrete_or_double(_env: &TypeEnv, t: ValueTy) -> ValueTy {
-    // A VARIABLE IS THE ANSWER, not a gap to fill.
-    //
-    // This used to replace every unresolved type with `Double`, described as
-    // "the runtime representation of every scalar the effects manipulate". That
-    // is not what Haskell 2010 §4.3.4 says, and it is not what the language
-    // needs: defaulting applies to AMBIGUOUS variables — ones that appear only
-    // in constraints (§4.3.4 Rule 1). A variable that appears in a TYPE is not
-    // ambiguous, so nothing defaults it; it waits for the caller to bind it.
-    //
-    // Measured on the whole gate, three ways:
-    //
-    // | `concrete_or_double` | failing |
-    // |---|---|
-    // | replace with `Double` (the old behaviour) | 21 |
-    // | panic on a variable | 37 — 16 NEW, every one `ST`/`Array` |
-    // | pass the variable through (this) | 21, ZERO new |
-    //
-    // The panic is the wrong reading of the same principle: those 16 sites have
-    // a legitimately abstract parameter (`e` in `Array i e` inside a region),
-    // not a missing answer. Substituting `Double` merely hid that they are
-    // abstract; passing the variable through says so, and costs nothing.
-    //
-    // The function keeps its name and shape because its CALLERS are asking
-    // "materialise this for the value track", and the honest answer when the
-    // type is not yet settled is the type itself.
-    t
-}
-
 /// The DEFAULT type for an ambiguous numeric variable constrained by `classes`,
 /// or `None` when no candidate satisfies them all.
 ///
@@ -251,8 +213,8 @@ pub fn concrete_or_double(_env: &TypeEnv, t: ValueTy) -> ValueTy {
 /// the module declares otherwise (there is no `default` declaration in rill
 /// yet, so this is the Standard's list).
 ///
-/// The CLASS CHECK is what [`concrete_or_double`] omits, and the omission is
-/// observable. Measured on GHC 9.10.3 (`-ddump-ds`), bare `print (show h)` with
+/// The class check is what lowering's dead `Double` fallback omitted. Measured on
+/// GHC 9.10.3 (`-ddump-ds`), bare `print (show h)` with
 /// `h :: C b => b; h = 1`:
 ///
 /// | constraint        | GHC passes        |
@@ -6118,8 +6080,8 @@ impl TypeEnv {
     /// The index type `i` of an `Array i e` value type, or the builtin constant
     /// `Int` when the argument is not an array.
     ///
-    /// Deliberately NOT routed through `concrete_or_double`: an unresolved index
-    /// type is not a `Double`. Arrays store their bounds verbatim as a `Tuple2 i i`
+    /// An unresolved index type is not a `Double`: arrays store their bounds
+    /// verbatim as a `Tuple2 i i`
     /// whose fields the buffer bridge always builds as `Int`, so a `Double`
     /// fallback would mistype the stored value the caller is about to read.
     pub fn array_index_ty(&self, t: Option<&ValueTy>) -> ValueTy {
@@ -6130,19 +6092,16 @@ impl TypeEnv {
 
     /// The element type `e` of an `Array i e` value type; `Double` when unknown.
     pub fn array_elem_ty(&self, t: Option<&ValueTy>) -> ValueTy {
-        concrete_or_double(
-            self,
-            t.and_then(|t| self.array_type_args(t))
-                .and_then(|inner| inner.get(1).cloned())
-                .unwrap_or_else(|| ValueTy::double_ty(self)),
-        )
+        t.and_then(|t| self.array_type_args(t))
+            .and_then(|inner| inner.get(1).cloned())
+            .unwrap_or_else(|| ValueTy::double_ty(self))
     }
 
     /// The index type `i` of a `Tuple2 i i` value type (`arrayFromList`'s bounds), or
     /// the builtin constant `Int` when the argument is not a pair.
     ///
     /// As with [`array_index_ty`], the fallback is the builtin `Int`, not a
-    /// `concrete_or_double` numeric fallback: the stored bounds are `Int` pairs on
+    /// numeric `Double` fallback: the stored bounds are `Int` pairs on
     /// every path that the interpreter builds (`arrayFromBuffer`), so typing an
     /// unresolved parameter as `Double` would drift from the runtime value.
     pub fn pair_index_ty(&self, t: Option<&ValueTy>) -> ValueTy {
