@@ -293,8 +293,9 @@ impl<T> ChunkedVec<T> {
                 };
                 let len = self.chunk_cap;
                 // SAFETY: the page holds at least `len * size_of::<T>()` bytes
-                // and is 8-aligned; `T` in this family is at most 8-aligned
-                // (4-byte samples, 8-byte slots), so the pointer is aligned for
+                // and is PAGE_ALIGN-aligned; `T` in this family has alignment
+                // at most 8 (4-byte samples, 8-byte slots) <= PAGE_ALIGN, so the
+                // pointer is aligned for
                 // `T` and the range is wholly inside the page.
                 #[allow(unsafe_code)]
                 let ptr = unsafe { &mut *source.get() }.bytes_mut(page).as_mut_ptr() as *mut T;

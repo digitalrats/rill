@@ -19,11 +19,6 @@ use crate::arena::{Arena, BufferPool, Value};
 use crate::error::CompileError;
 use crate::ir::{BuiltinSpec, Ir, ParamDef, ValueBlock};
 
-/// Upper bound on built-in signal channels routed through one call site.
-///
-/// Used for stack scratch storage in the interpreter's foreign-block path.
-pub(crate) const MAX_BUILTIN_CHANNELS: usize = 8;
-
 /// Tag distinguishing a stream handle from an `ST` region/cell handle in the
 /// shared `Value::Opaque(u32)` payload space. Stream handles occupy the high
 /// half; region ids and `STRef` cell ids stay below it.
@@ -304,9 +299,8 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     pub stderr: Vec<String>,
     /// Delay lines: region-backed ring buffers, one per `@` site.
     /// Module-level buffer table: one
-    /// `RegionHandle<T>` per `Value::Buffer` index, each carved at length
-    /// `BUF` from a [`BufferAllocator`] at build. `Value::Buffer(i)` resolves
-    /// against `buffers[i]`; mutation is in-place via `with_data_mut`.
+    /// One `RegionHandle<T>` per buffer value, each carved at length `BUF`
+    /// from the world's page pool. Mutation is in-place via `with_data_mut`.
     pub(crate) page_pool: rill_core::memory::PagePool<T>,
     /// Current tick's processing length (the external output slice length),
     /// stored so whole-buffer value ops operate on exactly `n` samples.
@@ -951,17 +945,12 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// (`0..num_value_regs`) are cleared — the pre-allocated call scratch is
     /// drained by `run_call` on every dispatch return, so its slots are
     /// already `None`.
-    /// Return every page a dropped value released to the buffer pool.
+    /// Retained hook called after run-end register cleanup.
     ///
-    /// A value's page is released by the ARENA when the slot's count reaches
-    /// zero (the arena owns no page pool — it is generic over the payload), so
-    /// the world drains that list here. Called wherever values are dropped, so a
-    /// page returns as soon as the last value naming it dies.
-    pub(crate) fn recycle_pages(&mut self) {
-        // A buffer owns its page through the handle's `Rc`, so a dropped value
-        // already released it. Nothing to drain: the pool's slots stay reusable
-        // because `PagePool::release` was called where the value died.
-    }
+    /// A page is reclaimed by `PagePool::take` when the pool's own handle is
+    /// its last remaining owner (every value naming the page has died), so no
+    /// separate drain list exists.
+    pub(crate) fn recycle_pages(&mut self) {}
 
     /// Release the FRAME a run walked, `0..num_value_regs`.
     ///

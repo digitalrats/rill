@@ -17,21 +17,24 @@ fn bench_aligned_fixedbuffer(c: &mut Criterion) {
         N,
     );
     let mut buf = FixedBuffer::<f32, N>::new(&mut pool).expect("aligned buffer page");
-    for (i, v) in buf.as_mut_array().iter_mut().enumerate() {
-        *v = (i as f32) * 0.01;
-    }
+    buf.with_array_mut(|arr| {
+        for (i, v) in arr.iter_mut().enumerate() {
+            *v = (i as f32) * 0.01;
+        }
+    });
     let mut out = vec![0.0f32; N];
 
     c.bench_function("aligned_FixedBuffer", |bench| {
         bench.iter(|| {
-            let arr = buf.as_array();
-            let chunks = N / 4;
-            for c in 0..chunks {
-                let o = c * 4;
-                let v = ScalarVector4::load(&arr[o..o + 4]);
-                let s = v.mul(&ScalarVector4::splat(2.0));
-                s.store(&mut out[o..o + 4]);
-            }
+            buf.with_array(|arr| {
+                let chunks = N / 4;
+                for c in 0..chunks {
+                    let o = c * 4;
+                    let v = ScalarVector4::load(&arr[o..o + 4]);
+                    let s = v.mul(&ScalarVector4::splat(2.0));
+                    s.store(&mut out[o..o + 4]);
+                }
+            });
         });
     });
 }

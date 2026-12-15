@@ -1547,8 +1547,8 @@ fn a_foreign_algorithm_receives_and_writes_exactly_n_samples() {
 }
 
 #[test]
-fn a_scalar_broadcast_operand_still_reaches_a_complete_mode_foreign_call() {
-    let src = "module Test where\nimport Rill;\nforeign gain_all : Double -> FixedBuffer Double -> FixedBuffer Double;\nmain = gain_all 1.0 (bufferFromDouble 0.5);";
+fn a_thunked_buffer_operand_still_reaches_a_complete_mode_foreign_call() {
+    let src = "module Test where\nimport Rill;\nforeign gain_all : Double -> FixedBuffer Double -> FixedBuffer Double;\nmain = gain_all 1.0 (bufferFromDouble 2.0);";
     let (decls, expr) = src.rsplit_once("main = ").unwrap();
     let expr = expr.trim().trim_end_matches(';');
     let mut ffi = ForeignRegistry::<f32>::new();
@@ -1557,5 +1557,32 @@ fn a_scalar_broadcast_operand_still_reaches_a_complete_mode_foreign_call() {
     let r = w.result().expect("buffer result");
     let mut out = [0.0f32; 256];
     assert!(w.copy_buffer(r, &mut out));
-    assert!(out.iter().all(|&x| (x - 0.5).abs() < 1e-6));
+    assert!(out.iter().all(|&x| (x - 2.0).abs() < 1e-6));
+}
+
+#[test]
+fn an_exhausted_page_pool_latches_a_fault_instead_of_panicking() {
+    // 8192 bytes lets seating finish (arena slots + payload pages) but not a
+    // 1024-byte buffer page on top: creating the foreign built-in takes a
+    // buffer page, so the pool's refusal must surface as a clean error, not a
+    // panic.
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_block("idb", |_p, _sr, _alloc| Box::new(TestIdentity));
+    let src = "module Test where\nimport Rill;\nforeign idb : FixedBuffer Double -> FixedBuffer Double;\nmain = idb (bufferFromDouble 0.0);";
+    let (decls, expr) = src.rsplit_once("main = ").unwrap();
+    let expr = expr.trim().trim_end_matches(';');
+    let ir =
+        crate::compile_eval::<f32, 256>(decls, expr, crate::mode::Mode::Complete).expect("lowers");
+    let mut world = crate::WorldState::<f32, 256>::new(crate::WorldConfig {
+        ffi: Some(ffi),
+        page_limit_bytes: 8192,
+        ..Default::default()
+    });
+    let err = crate::test_eval(&ir, &mut world)
+        .expect_err("an exhausted page source must report a clean error");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("resource exhausted") || msg.contains("capacity"),
+        "expected a resource-exhaustion error, got: {msg}"
+    );
 }

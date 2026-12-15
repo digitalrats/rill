@@ -11,16 +11,16 @@
 //! (`ChunkedVec` hands out `slab_slice`, `Value` buffers hand out samples, a
 //! tape ring hands out its backing). A page therefore must keep ONE address for
 //! the source's whole lifetime. That is why the backing is one allocation per
-//! page SLOT (`Vec<Box<[u64]>>`) rather than one growing slab per class: growing
-//! a slab would either move the carved pages or copy them.
+//! page SLOT (`PageBuf`, an explicit `alloc_zeroed` allocation) rather than one
+//! growing slab per class: growing a slab would either move the carved pages or
+//! copy them.
 //!
-//! # Why `u64`
+//! # Alignment (`PAGE_ALIGN`)
 //!
-//! Pages are handed out as `[u64]` so the 8-byte alignment is a property of the
-//! ELEMENT TYPE, not of a runtime request. `align_of::<Slot<Value>>()` is 8 and
-//! every other element in the family needs 4, so one alignment serves all — and
-//! a consumer can cast the bytes to `[T]` for any `T` with `align_of::<T>() <= 8`
-//! without a custom allocator or a `#[repr(align)]` wrapper.
+//! Every page is allocated with [`PAGE_ALIGN`] = 64 bytes of alignment — one
+//! control point for every target (x86, ARM, wasm). Pages are still borrowed as
+//! `[u64]`, and a consumer may cast the bytes to `[T]` for any `T` with
+//! `align_of::<T>() <= PAGE_ALIGN`.
 //!
 //! # Size classes
 //!
@@ -33,9 +33,10 @@
 //!
 //! # Safety
 //!
-//! This module adds no `unsafe`: pages are `Box<[u64]>` and borrowing one is a
-//! plain slice borrow. A consumer that needs to cast to `[T]` owns that `unsafe`
-//! block and its `SAFETY` argument, next to the type that knows `T`.
+//! `PageBuf` owns its allocation: `alloc_zeroed` and `dealloc` use the same
+//! `Layout` (byte count, [`PAGE_ALIGN`]), and the page's address never moves
+//! while the slot holds it. A consumer that casts the bytes to `[T]` owns that
+//! `unsafe` block and its `SAFETY` argument, next to the type that knows `T`.
 
 /// A page slot: the size class it belongs to and its index within that class.
 ///
@@ -145,8 +146,8 @@ struct Slot {
     live: bool,
 }
 
-/// A monotonic-with-reuse byte arena that hands out 8-aligned pages by size
-/// class.
+/// A monotonic-with-reuse byte arena that hands out [`PAGE_ALIGN`]-aligned
+/// pages by size class.
 #[derive(Debug)]
 pub struct PageSource {
     /// Indexed by class (`log2(bytes)`); an entry exists once its class is first

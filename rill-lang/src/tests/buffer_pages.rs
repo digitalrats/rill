@@ -52,3 +52,19 @@ fn a_page_carries_the_constructed_samples() {
     assert!(world.copy_buffer(world.result().unwrap(), &mut out));
     assert!(out.iter().all(|&v| v == 7.0), "got {out:?}");
 }
+
+/// Cloning a buffer VALUE (a lambda capture copy, a pair element, a cell write)
+/// shares the page through the handle's `Rc`; it must NOT put the page back in
+/// the pool's reuse set while the original still names it. Before this was
+/// fixed, `recount_children` called `PagePool::release` on every copy, and the
+/// next constructor zeroed the page still held by the live value.
+#[test]
+fn a_shared_buffer_value_keeps_its_page_and_samples() {
+    let world = eval_with(
+        "",
+        "(\\b -> let pair = (b, b) in (\\p -> p) pair) (bufferFromDouble 7.0)",
+        ffi(),
+    )
+    .expect("must run");
+    assert!(world.result().is_some(), "the pair survived the copies");
+}

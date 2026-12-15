@@ -5,8 +5,6 @@
 //!
 //! Generic over [`crate::math::Scalar`] — supports f32, f64, and integer types.
 
-use core::ops::{Deref, DerefMut};
-
 use crate::buffer::BufferStats;
 use crate::math::{Scalar, Transcendental};
 use crate::memory::{PagePool, RegionHandle};
@@ -62,8 +60,8 @@ pub trait Buffer<T: Scalar> {
 /// The page is exactly one buffer by size (`BUF * size_of::<T>()` bytes),
 /// [`PAGE_ALIGN`](crate::memory::PAGE_ALIGN)-aligned, and accessed through the
 /// [`RegionHandle`] that also lets the buffer live in an arena. `Clone` shares
-/// the page through the handle's `Rc`; release back to the pool is explicit
-/// (`PagePool::release`).
+/// the page through the handle's `Rc`; the pool reclaims a page once the pool's
+/// entry is its last remaining handle (`PagePool::take`).
 #[derive(Debug, Clone)]
 pub struct FixedBuffer<T, const BUF: usize> {
     handle: RegionHandle<T>,
@@ -90,28 +88,31 @@ impl<T, const BUF: usize> FixedBuffer<T, BUF> {
         self.handle.same_page(&other.handle)
     }
 
-    /// Borrow the buffer's samples.
-    pub fn as_slice(&self) -> &[T] {
-        self.handle.as_slice()
+    /// Access the buffer's samples inside a closure.
+    ///
+    /// The closure form keeps the single-threaded, single-writer invariant
+    /// documented on `RegionHandle::with_data` in one place; handing out an
+    /// unbounded `&[T]` from a cloneable handle would let safe code alias a
+    /// live `&mut [T]` over the same page.
+    pub fn with_data(&self, f: impl FnOnce(&[T])) {
+        self.handle.with_data(f);
     }
 
-    /// Mutably borrow the buffer's samples.
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.handle.as_mut_slice()
+    /// Mutate the buffer's samples inside a closure.
+    pub fn with_data_mut(&self, f: impl FnOnce(&mut [T])) {
+        self.handle.with_data_mut(f);
     }
 
-    /// Borrow the buffer as a fixed-size array.
-    pub fn as_array(&self) -> &[T; BUF] {
-        self.as_slice()
-            .try_into()
-            .expect("FixedBuffer page length equals BUF")
+    /// Access the buffer as a fixed-size array inside a closure.
+    pub fn with_array(&self, f: impl FnOnce(&[T; BUF])) {
+        self.handle
+            .with_data(|s| f(s.try_into().expect("FixedBuffer page length equals BUF")));
     }
 
-    /// Mutably borrow the buffer as a fixed-size array.
-    pub fn as_mut_array(&mut self) -> &mut [T; BUF] {
-        self.as_mut_slice()
-            .try_into()
-            .expect("FixedBuffer page length equals BUF")
+    /// Mutate the buffer as a fixed-size array inside a closure.
+    pub fn with_array_mut(&self, f: impl FnOnce(&mut [T; BUF])) {
+        self.handle
+            .with_data_mut(|s| f(s.try_into().expect("FixedBuffer page length equals BUF")));
     }
 }
 
@@ -132,62 +133,35 @@ impl<T: Transcendental, const BUF: usize> FixedBuffer<T, BUF> {
 
     /// Take a new page from `pool` and fill it with `data`.
     pub fn from_array(pool: &mut PagePool<T>, data: [T; BUF]) -> Option<Self> {
-        let mut buffer = Self::new(pool)?;
-        buffer.as_mut_slice().copy_from_slice(&data);
+        let buffer = Self::new(pool)?;
+        buffer.with_data_mut(|s| s.copy_from_slice(&data));
         Some(buffer)
     }
 
     /// Take a new page from `pool` and copy `slice` into it, zero-padding the
     /// rest of the buffer.
     pub fn from_slice(pool: &mut PagePool<T>, slice: &[T]) -> Option<Self> {
-        let mut buffer = Self::new(pool)?;
+        let buffer = Self::new(pool)?;
         let len = slice.len().min(BUF);
-        buffer.as_mut_slice()[..len].copy_from_slice(&slice[..len]);
+        buffer.with_data_mut(|s| s[..len].copy_from_slice(&slice[..len]));
         Some(buffer)
     }
 }
 
-impl<T, const BUF: usize> Deref for FixedBuffer<T, BUF> {
-    type Target = [T];
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
-impl<T, const BUF: usize> DerefMut for FixedBuffer<T, BUF> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.as_mut_slice()
-    }
-}
-
-impl<T: Scalar, const BUF: usize> Buffer<T> for FixedBuffer<T, BUF> {
-    fn capacity(&self) -> usize {
+impl<T, const BUF: usize> FixedBuffer<T, BUF> {
+    /// Element count of the buffer (`BUF`).
+    pub fn len(&self) -> usize {
         BUF
     }
 
-    fn len(&self) -> usize {
+    /// Whether the buffer is empty (always `false`: `BUF > 0` for a real buffer).
+    pub fn is_empty(&self) -> bool {
+        BUF == 0
+    }
+
+    /// Number of elements the buffer holds.
+    pub fn capacity(&self) -> usize {
         BUF
-    }
-
-    fn as_slice(&self) -> &[T] {
-        FixedBuffer::as_slice(self)
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [T] {
-        FixedBuffer::as_mut_slice(self)
-    }
-
-    fn fill(&mut self, value: T) {
-        self.as_mut_slice().fill(value);
-    }
-
-    fn copy_from(&mut self, src: &[T]) {
-        let len = src.len().min(BUF);
-        self.as_mut_slice()[..len].copy_from_slice(&src[..len]);
-    }
-
-    fn clear(&mut self) {
-        self.as_mut_slice().fill(T::default());
     }
 }
 
@@ -265,7 +239,7 @@ mod tests {
         let mut p = pool();
         let b = FixedBuffer::<f32, 256>::new(&mut p).unwrap();
         assert_eq!(b.len(), 256);
-        assert!(b.as_slice().iter().all(|&x| x == 0.0));
+        b.with_data(|s| assert!(s.iter().all(|&x| x == 0.0)));
         assert_eq!(p.capacity(), 1);
     }
 
@@ -274,24 +248,24 @@ mod tests {
         let mut p = pool();
         let data = [2.0f32; 256];
         let b = FixedBuffer::<f32, 256>::from_array(&mut p, data).unwrap();
-        assert!(b.as_slice().iter().all(|&x| x == 2.0));
-        assert_eq!(b.as_array(), &data);
+        b.with_data(|s| assert!(s.iter().all(|&x| x == 2.0)));
+        b.with_array(|a| assert_eq!(a, &data));
     }
 
     #[test]
     fn from_slice_pads_with_zero() {
         let mut p = pool();
         let b = FixedBuffer::<f32, 256>::from_slice(&mut p, &[1.0, 2.0]).unwrap();
-        assert_eq!(&b.as_slice()[..3], &[1.0, 2.0, 0.0]);
+        b.with_data(|s| assert_eq!(&s[..3], &[1.0, 2.0, 0.0]));
     }
 
     #[test]
     fn clone_shares_the_same_page() {
         let mut p = pool();
-        let mut b = FixedBuffer::<f32, 256>::new(&mut p).unwrap();
+        let b = FixedBuffer::<f32, 256>::new(&mut p).unwrap();
         let c = b.clone();
-        b.as_mut_slice()[0] = 9.0;
-        assert_eq!(c.as_slice()[0], 9.0);
+        b.with_data_mut(|s| s[0] = 9.0);
+        c.with_data(|s| assert_eq!(s[0], 9.0));
         assert!(b.same_page(&c));
     }
 
@@ -303,12 +277,13 @@ mod tests {
     }
 
     #[test]
-    fn deref_gives_a_slice_for_an_algorithm() {
+    fn with_data_gives_a_slice_for_an_algorithm() {
         let mut p = pool();
-        let mut b = FixedBuffer::<f32, 256>::new(&mut p).unwrap();
-        b.as_mut_slice().fill(1.5);
-        let slice: &[f32] = &b;
-        assert_eq!(slice.len(), 256);
-        assert_eq!(slice[0], 1.5);
+        let b = FixedBuffer::<f32, 256>::new(&mut p).unwrap();
+        b.with_data_mut(|s| s.fill(1.5));
+        b.with_data(|s| {
+            assert_eq!(s.len(), 256);
+            assert_eq!(s[0], 1.5);
+        });
     }
 }

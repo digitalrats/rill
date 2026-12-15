@@ -67,12 +67,66 @@ fn two_buffers_can_be_combined_as_one_pair_result() {
 
 #[test]
 fn a_foreign_call_writes_into_the_output_page_without_extra_scalar_buffer() {
-    // `onepole 200.0 (sine …)` must still produce one buffer value whose
-    // samples are the filtered signal. This pins that the boundary now writes
-    // directly into the output page.
-    let w = eval_with("", "onepole 200.0 (sine 440.0 0.5 0.0)", ffi()).expect("runs");
+    // The output page the algorithm writes is the page the result value names:
+    // a probe that records the `output` pointer sees the same address the
+    // arena result exposes through `copy_buffer`'s page. Replacing the direct
+    // write with a scratch round-trip would still pass a "nonzero samples"
+    // check, so this pins the pointer identity instead.
+    use rill_core::traits::{Algorithm, ParameterWrite};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct AddrProbe(Arc<AtomicUsize>);
+    impl<T: rill_core::math::Transcendental> Algorithm<T> for AddrProbe {
+        fn process(
+            &mut self,
+            _input: Option<&[T]>,
+            output: &mut [T],
+        ) -> rill_core::ProcessResult<()> {
+            self.0.store(output.as_ptr() as usize, Ordering::Relaxed);
+            output.fill(T::ONE);
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+    impl ParameterWrite for AddrProbe {
+        fn write_parameter(
+            &mut self,
+            _name: &str,
+            _value: rill_core::traits::ParamValue,
+        ) -> rill_core::ProcessResult<()> {
+            Ok(())
+        }
+    }
+
+    let addr = Arc::new(AtomicUsize::new(0));
+    let a = Arc::clone(&addr);
+    let mut f = ForeignRegistry::<f32>::new();
+    f.register_block("addr_probe", move |_p, _sr, _alloc| {
+        Box::new(AddrProbe(Arc::clone(&a)))
+    });
+    let src = "module Test where\nimport Rill;\nforeign addr_probe : FixedBuffer Double -> FixedBuffer Double;\nmain = addr_probe (bufferFromDouble 0.0);";
+    let (decls, expr) = src.rsplit_once("main = ").unwrap();
+    let expr = expr.trim().trim_end_matches(';');
+    let w = eval_with(decls, expr, f).expect("runs");
     let r = w.result().expect("one result");
+    let ptr = addr.load(Ordering::Relaxed);
+    assert_ne!(ptr, 0, "Algorithm::process must be called");
+    // The page the result value names is the very slice the algorithm wrote:
+    // its pointer equals the `output` pointer `process` observed.
+    match w.arena().get(r) {
+        Some(crate::arena::Value::Buffer(handle)) => {
+            handle.with_data(|s| {
+                assert_eq!(
+                    s.as_ptr() as usize,
+                    ptr,
+                    "the algorithm writes directly into the result page"
+                )
+            });
+        }
+        other => panic!("expected a buffer value, got {other:?}"),
+    }
     let mut out = [0.0f32; 4];
     assert!(w.copy_buffer(r, &mut out));
-    assert!(out.iter().any(|&x| x != 0.0), "filter must produce samples");
+    assert_eq!(out, [1.0; 4], "the result must be what the algorithm wrote");
 }

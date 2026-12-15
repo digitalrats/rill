@@ -11,9 +11,7 @@ use crate::arena::{Arena, ArenaRef, ThunkState, Value};
 use crate::ir::{
     BinArith, CmpOp, Fault, FragmentIr, Ir, UnOp, ValueBlock, ValueBuiltinOp, ValueInstr, ValueTerm,
 };
-use crate::program::{
-    StCell, StreamHandle, WorldState, MAX_BUILTIN_CHANNELS, STREAM_HANDLE_TAG, WORLD_TOKEN,
-};
+use crate::program::{StCell, StreamHandle, WorldState, STREAM_HANDLE_TAG, WORLD_TOKEN};
 
 pub(crate) fn param_to_f64(pv: &rill_core::traits::ParamValue) -> f64 {
     match pv {
@@ -1056,62 +1054,7 @@ fn buffer_len<T: Transcendental, const BUF: usize>(
     }
 }
 
-/// UNBOX a value into samples, the FFI boundary's INPUT step.
-///
-/// The algorithm keeps its plain-slice API (`Algorithm::process(Option<&[T]>,
-/// &mut [T])`), so everything about how a rill VALUE becomes samples belongs on
-/// this side of the call. Two shapes are accepted:
-///
-/// * `Value::Buffer(page)` — the page's own samples (no copy: the page IS the
-///   region the allocator handed out earlier);
-/// * `Value::DoubleHash(x)` / `Value::IntHash(i)` — a SCALAR, broadcast over `len`
-///   samples into a caller-owned scratch array.
-///
-/// The borrow ends immediately (the caller copies into the algorithm's input),
-/// so returning a borrow of the scratch is not needed and the lifetime stays
-/// local — which is why nothing outside `rill-lang` changes.
-enum Unboxed<'a, T> {
-    /// The value's own page.
-    Page(rill_core::memory::RegionHandle<T>),
-    /// A scalar broadcast into the caller's scratch.
-    Scalar(&'a [T]),
-}
-
-/// Unbox `value_ref`, or `None` when the value is not something an algorithm
-/// can consume. A `None` is a lowering bug, so the caller faults rather than
-/// inventing samples.
-///
-/// It takes the VALUE, not a register: the caller has already read the register
-/// and forced it to WHNF, exactly as `apply_callable` does before `run_call`.
-/// Reading a register here instead made the boundary miss a suspended operand
-/// (`Value::Callable { cell: Some(_) }` in `Mode::Complete`).
-fn unbox_samples<'a, T: Transcendental, const BUF: usize>(
-    world: &WorldState<T, BUF>,
-    value_ref: crate::arena::ArenaRef,
-    len: usize,
-    scratch: &'a mut [T; BUF],
-) -> Option<Unboxed<'a, T>> {
-    match world.arena.get(value_ref)? {
-        Value::Buffer(handle) => Some(Unboxed::Page(handle.clone())),
-        Value::DoubleHash(x) => {
-            let t = T::from_f64(*x);
-            for s in scratch[..len].iter_mut() {
-                *s = t;
-            }
-            Some(Unboxed::Scalar(&scratch[..len]))
-        }
-        Value::IntHash(i) => {
-            let t = T::from_f64(*i as f64);
-            for s in scratch[..len].iter_mut() {
-                *s = t;
-            }
-            Some(Unboxed::Scalar(&scratch[..len]))
-        }
-        _ => None,
-    }
-}
-
-/// Recount (RC++) every child of a value/// Recount (RC++) every child of a value for a fresh slot that will own them
+/// Recount (RC++) every child of a value for a fresh slot that will own them
 /// independently of the original owner.
 fn recount_children<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
@@ -1180,11 +1123,9 @@ fn recount_children<T: Transcendental, const BUF: usize>(
             _ = world.arena.copy(*h);
             _ = world.arena.copy(*t);
         }
-        // A buffer owns its page through the handle's `Rc`: dropping the last
-        // value over a page frees it, so there is nothing to release here. The
-        // POOL is told separately (see `WorldState::recycle_pages`) so it can
-        // reuse the slot.
-        Value::Buffer(handle) => world.page_pool.release(handle),
+        // A buffer clone shares the page through the handle's `Rc`. Cloning a
+        // value must not free or release the page: `PagePool::take` reclaims a
+        // slot only when the pool's entry is its last remaining handle.
         // A built-in handle releases the instance on its LAST reference, so an
         // algorithm lives exactly as long as a value still points at it — the
         // rule that makes handing one out of a `runST` region safe.
@@ -2465,8 +2406,9 @@ fn buffer_unary_page<T: Transcendental, const BUF: usize>(
 
 /// Take a fresh page for a buffer constructor, or fault.
 ///
-/// A buffer value names a PAGE (`Value::Buffer(u32)`), and the page is assigned
-/// here by the pool — never derived from a value-register number. That coupling
+/// A buffer value carries its page (`Value::Buffer(RegionHandle<T>)`), and the
+/// page is assigned here by the pool — never derived from a value-register
+/// number. That coupling
 /// is what made a buffer built inside a call frame address outside the table
 /// (OD-77); a constructor that cannot get a page faults instead.
 fn take_buffer_page<T: Transcendental, const BUF: usize>(
@@ -8850,7 +8792,7 @@ fn memoize_bottom<T: Transcendental, const BUF: usize>(
 ///
 /// The operand is FORCED first. A foreign arrow is an ordinary function value,
 /// so in `Mode::Complete` the register may hold a suspended call
-/// (`Value::Callable { cell: Some(_) }`); `unbox_samples` knows only real
+/// (`Value::Callable { cell: Some(_) }`); the unbox below knows only real
 /// values. MEASURED before this: `onepole 200.0 (square 0.0 1.0 0.0)` under
 /// `ProgramRunner` (which always compiles `Mode::Complete`) faulted with
 /// "foreign operand is not a sample value" while the same expression under
@@ -8865,15 +8807,12 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     base: usize,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) {
-    let bi = &ir.builtins[instance];
-    let name = bi.name.clone();
     let n = world.block_len;
 
     // UNBOX the operand BEFORE the algorithm runs: a buffer yields its page
-    // (passed directly as a `FixedBuffer` slice — no copy), a scalar yields a
-    // stack scratch broadcast. This is the only place that knows how a value
-    // becomes samples, and it is why `Algorithm::process` keeps its plain-slice
-    // API.
+    // (passed directly as a `FixedBuffer` slice — no copy). A scalar at a
+    // `FixedBuffer` parameter is a TYPE error, so only `Value::Buffer` reaches
+    // this boundary; this is why `Algorithm::process` keeps its plain-slice API.
     //
     // The operand follows the ARGUMENT rule `ValueApply` uses: read its register
     // ONCE, FORCE it (a complete-mode call is suspended, and an algorithm needs
@@ -8881,7 +8820,6 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     // register — `apply_callable` does not do that either, and parking a copy
     // would spend a call-scratch slot the bound does not expect.
     let mut input_page: Option<rill_core::memory::RegionHandle<T>> = None;
-    let mut scratch: Option<[T; BUF]> = None;
     match arg {
         // NILADIC: a GENERATOR (`Double -> … -> FixedBuffer elem`) has no buffer
         // parameter — its buffers are the RESULT. Nothing to unbox.
@@ -8889,13 +8827,11 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
         Some(a) => {
             let held = world.value_regs.get(a + base).copied().flatten();
             let operand = held.map(|h| force(ir, world, h, drops));
-            let mut scalar_scratch = [T::ZERO; BUF];
-            match operand.map(|r| unbox_samples(world, r, n, &mut scalar_scratch)) {
-                Some(Some(Unboxed::Page(p))) => input_page = Some(p),
-                Some(Some(Unboxed::Scalar(_))) => scratch = Some(scalar_scratch),
+            match operand.and_then(|r| world.arena.get(r)) {
+                Some(Value::Buffer(handle)) => input_page = Some(handle.clone()),
                 _ => {
                     world.value_regs[first_dst + base] = None;
-                    latch_fault(ir, world, "foreign operand is not a sample value");
+                    latch_fault(ir, world, "foreign operand is not a buffer value");
                     return;
                 }
             }
@@ -8913,28 +8849,28 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     let mut out_fb = rill_core::buffer::FixedBuffer::<T, BUF>::from_handle(out_page)
         .expect("a buffer page is exactly one FixedBuffer");
 
-    // Feed the algorithm through `FixedBuffer` slices: the input is either the
-    // operand's own page or the scalar-broadcast scratch, and the output is
-    // written DIRECTLY into the result page (no intermediate `scratch_out`).
+    // Feed the algorithm through `FixedBuffer` accessors: the input is the
+    // operand's own page, and the output is written DIRECTLY into the result
+    // page (no intermediate `scratch_out`).
     let input_fb = input_page.map(|p| {
         rill_core::buffer::FixedBuffer::<T, BUF>::from_handle(p)
             .expect("an input buffer page is exactly one FixedBuffer")
     });
-    let input_slice: Option<&[T]> = if arg.is_none() {
-        None
-    } else if let Some(input_fb) = input_fb.as_ref() {
-        Some(&input_fb.as_slice()[..n])
-    } else {
-        Some(&scratch.as_ref().expect("scalar broadcast fills scratch")[..n])
-    };
     if let Some(inst) = world.builtins.get_mut(instance).and_then(|s| s.as_mut()) {
-        let _ = inst
-            .algo
-            .process(input_slice, &mut out_fb.as_mut_slice()[..n]);
+        if arg.is_none() {
+            out_fb.with_data_mut(|o| {
+                let _ = inst.algo.process(None, &mut o[..n]);
+            });
+        } else if let Some(input_fb) = input_fb.as_ref() {
+            input_fb.with_data(|i| {
+                out_fb.with_data_mut(|o| {
+                    let _ = inst.algo.process(Some(&i[..n]), &mut o[..n]);
+                });
+            });
+        }
     }
     world.value_regs[first_dst + base] =
         alloc_owned(ir, world, Value::Buffer(out_fb.into_handle()));
-    let _ = name;
 }
 
 // ---- T-typed whole-buffer ops (block steps) via the vector eDSL ----

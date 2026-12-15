@@ -54,11 +54,9 @@ pub struct PagePool<T: Transcendental> {
     /// One entry per page ever carved; a released page keeps its slot so the
     /// next `take` can hand the SAME handle back.
     entries: Vec<Entry<T>>,
-    /// Slots whose consumer reference count dropped to zero.
-    free: Vec<u32>,
     /// Usable elements per page.
     len: usize,
-    /// Byte request per page (rounded by the source to its size class).
+    /// Exact byte size of one buffer page (`BUF * size_of::<T>()`).
     bytes: usize,
     _elem: PhantomData<T>,
 }
@@ -66,13 +64,13 @@ pub struct PagePool<T: Transcendental> {
 impl<T: Transcendental> PagePool<T> {
     /// A pool of `len`-element buffers over `source`.
     ///
-    /// `len` is in ELEMENTS; the byte request is `len * size_of::<T>()`, which
-    /// the source rounds up to a power of two.
+    /// `len` is in ELEMENTS; one page is exactly `len * size_of::<T>()` bytes
+    /// and must be a power of two at least [`MIN_PAGE_BYTES`] with alignment
+    /// not exceeding [`PAGE_ALIGN`]. `len == 0` is the degenerate empty pool.
     pub fn new(source: Rc<UnsafeCell<PageSource>>, len: usize) -> Self {
         Self {
             source,
             entries: Vec::new(),
-            free: Vec::new(),
             len,
             bytes: len.max(1) * core::mem::size_of::<T>(),
             _elem: PhantomData,
@@ -82,6 +80,11 @@ impl<T: Transcendental> PagePool<T> {
 
     fn checked(self) -> Self {
         if self.len > 0 {
+            assert!(
+                self.bytes >= crate::memory::source::MIN_PAGE_BYTES,
+                "PagePool: buffer byte size {} is below MIN_PAGE_BYTES",
+                self.bytes
+            );
             assert!(
                 self.bytes.is_power_of_two(),
                 "PagePool: buffer byte size {} must be a power of two",
@@ -108,7 +111,7 @@ impl<T: Transcendental> PagePool<T> {
         self.len == 0
     }
 
-    /// A page's handle, reusing a released one first.
+    /// A page's handle, reusing a page all of whose handles have died first.
     ///
     /// The returned handle is a fresh `Rc` reference, so the caller owns the
     /// page exactly as long as it keeps the handle. `None` when the source
@@ -117,8 +120,12 @@ impl<T: Transcendental> PagePool<T> {
         if self.len == 0 {
             return None;
         }
-        if let Some(id) = self.free.pop() {
-            let entry = &self.entries[id as usize];
+        // A page is reusable when the pool's entry is its ONLY handle: every
+        // value over the page has died, so the `Rc` strong count is 1. This
+        // makes the page's lifetime follow the handles (copying a value clones
+        // the handle and must NOT free the page) without a separate release
+        // call that the generic arena cannot perform.
+        if let Some(entry) = self.entries.iter().find(|e| e.handle.handle_count() == 1) {
             let handle = entry.handle.clone();
             handle.with_data_mut(|s| s.fill(T::ZERO));
             return Some(handle);
@@ -156,27 +163,6 @@ impl<T: Transcendental> PagePool<T> {
         Some(handle)
     }
 
-    /// Return a page to the pool once the caller's handle is gone.
-    ///
-    /// The handle's `Rc` count is the real ownership, so the pool cannot free on
-    /// its own schedule: the caller drops its handle FIRST, and this marks the
-    /// slot reusable.
-    ///
-    /// # Panics
-    /// Debug-asserts when a handle handed out for that slot is still alive, which
-    /// would mean handing the same page to two owners.
-    pub fn release(&mut self, handle: &RegionHandle<T>) {
-        let Some(slot) = self.entries.iter().position(|e| e.handle.same_page(handle)) else {
-            debug_assert!(false, "release of a foreign handle");
-            return;
-        };
-        if self.free.contains(&(slot as u32)) {
-            debug_assert!(false, "double release of a page");
-            return;
-        }
-        self.free.push(slot as u32);
-    }
-
     /// How many slots the pool has carved (`live` + idle).
     pub fn capacity(&self) -> usize {
         self.entries.len()
@@ -189,7 +175,14 @@ impl<T: Transcendental> std::fmt::Debug for PagePool<T> {
             .field("len", &self.len)
             .field("bytes", &self.bytes)
             .field("slots", &self.entries.len())
-            .field("idle", &self.free.len())
+            .field(
+                "idle",
+                &self
+                    .entries
+                    .iter()
+                    .filter(|e| e.handle.handle_count() == 1)
+                    .count(),
+            )
             .finish()
     }
 }
@@ -208,21 +201,39 @@ mod tests {
         let mut pool = PagePool::<f32>::new(source(), 256);
         let h = pool.take().unwrap();
         assert_eq!(h.len(), 256);
-        assert_eq!(h.as_slice().len() * core::mem::size_of::<f32>(), 256 * 4);
-        assert_eq!(h.as_slice().as_ptr() as usize % PAGE_ALIGN, 0);
+        h.with_data(|s| {
+            assert_eq!(s.len() * core::mem::size_of::<f32>(), 256 * 4);
+            assert_eq!(s.as_ptr() as usize % PAGE_ALIGN, 0);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "PagePool")]
+    fn a_buffer_smaller_than_min_page_bytes_is_rejected() {
+        let _ = PagePool::<f32>::new(source(), 1);
     }
 
     #[test]
     fn a_reused_slot_is_zeroed() {
         let mut pool = PagePool::<f32>::new(source(), 256);
-        let h = pool.take().unwrap();
         {
-            let mut h = h.clone();
-            h.as_mut_slice().fill(7.0);
+            let mut h = pool.take().unwrap();
+            h.with_data_mut(|s| s.fill(7.0));
         }
-        pool.release(&h);
         let h2 = pool.take().unwrap();
-        assert!(h2.as_slice().iter().all(|&x| x == 0.0));
+        h2.with_data(|s| assert!(s.iter().all(|&x| x == 0.0)));
+    }
+
+    #[test]
+    fn a_live_slot_is_not_reused() {
+        let mut pool = PagePool::<f32>::new(source(), 256);
+        let h = pool.take().unwrap();
+        let h2 = pool.take().unwrap();
+        assert!(
+            !h.same_page(&h2),
+            "a live page must not be handed out twice"
+        );
+        assert_eq!(pool.capacity(), 2);
     }
 
     #[test]
@@ -242,7 +253,7 @@ mod tests {
         let mut pool = PagePool::<f32>::new(source(), 256);
         let mut h = pool.take().unwrap();
         assert_eq!(pool.capacity(), 1);
-        h.as_mut_slice()[0] = 1.0;
-        assert_eq!(h.as_slice()[0], 1.0);
+        h.with_data_mut(|s| s[0] = 1.0);
+        h.with_data(|s| assert_eq!(s[0], 1.0));
     }
 }
