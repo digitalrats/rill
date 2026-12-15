@@ -77,6 +77,23 @@ impl<T: Transcendental> PagePool<T> {
             bytes: len.max(1) * core::mem::size_of::<T>(),
             _elem: PhantomData,
         }
+        .checked()
+    }
+
+    fn checked(self) -> Self {
+        if self.len > 0 {
+            assert!(
+                self.bytes.is_power_of_two(),
+                "PagePool: buffer byte size {} must be a power of two",
+                self.bytes
+            );
+            assert!(
+                align_of::<T>() <= crate::memory::source::PAGE_ALIGN,
+                "PagePool: element alignment {} exceeds PAGE_ALIGN",
+                align_of::<T>()
+            );
+        }
+        self
     }
 
     /// The usable element count of a page.
@@ -97,9 +114,14 @@ impl<T: Transcendental> PagePool<T> {
     /// page exactly as long as it keeps the handle. `None` when the source
     /// cannot carve a page of this size.
     pub fn take(&mut self) -> Option<RegionHandle<T>> {
+        if self.len == 0 {
+            return None;
+        }
         if let Some(id) = self.free.pop() {
             let entry = &self.entries[id as usize];
-            return Some(entry.handle.clone());
+            let handle = entry.handle.clone();
+            handle.with_data_mut(|s| s.fill(T::ZERO));
+            return Some(handle);
         }
         // A fresh slot: build a MemoryRegion over exactly one page, hand out a
         // handle covering it, and keep one reference for the slot.
@@ -107,6 +129,12 @@ impl<T: Transcendental> PagePool<T> {
         // carve, and the returned page never moves. The borrow ends here.
         #[allow(unsafe_code)]
         let page = unsafe { &mut *self.source.get() }.page(self.bytes)?;
+        assert!(
+            page.bytes() == self.bytes,
+            "PagePool: PageSource page size {} != requested {}",
+            page.bytes(),
+            self.bytes
+        );
         // SAFETY: as above; the page is ours until a handle exists.
         #[allow(unsafe_code)]
         let capacity = core::mem::size_of_val(unsafe { &*self.source.get() }.bytes(page))
@@ -163,5 +191,58 @@ impl<T: Transcendental> std::fmt::Debug for PagePool<T> {
             .field("slots", &self.entries.len())
             .field("idle", &self.free.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::source::PAGE_ALIGN;
+
+    fn source() -> Rc<UnsafeCell<PageSource>> {
+        Rc::new(UnsafeCell::new(PageSource::new()))
+    }
+
+    #[test]
+    fn a_pool_page_is_exactly_its_requested_buffer_size() {
+        let mut pool = PagePool::<f32>::new(source(), 256);
+        let h = pool.take().unwrap();
+        assert_eq!(h.len(), 256);
+        assert_eq!(h.as_slice().len() * core::mem::size_of::<f32>(), 256 * 4);
+        assert_eq!(h.as_slice().as_ptr() as usize % PAGE_ALIGN, 0);
+    }
+
+    #[test]
+    fn a_reused_slot_is_zeroed() {
+        let mut pool = PagePool::<f32>::new(source(), 256);
+        let h = pool.take().unwrap();
+        {
+            let mut h = h.clone();
+            h.as_mut_slice().fill(7.0);
+        }
+        pool.release(&h);
+        let h2 = pool.take().unwrap();
+        assert!(h2.as_slice().iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn an_empty_pool_hands_out_nothing() {
+        let mut pool = PagePool::<f32>::new(source(), 0);
+        assert!(pool.take().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "PagePool")]
+    fn a_non_power_of_two_buffer_byte_size_is_rejected() {
+        let _ = PagePool::<f32>::new(source(), 3);
+    }
+
+    #[test]
+    fn a_pool_keeps_the_handle_alive_across_take_and_release() {
+        let mut pool = PagePool::<f32>::new(source(), 256);
+        let mut h = pool.take().unwrap();
+        assert_eq!(pool.capacity(), 1);
+        h.as_mut_slice()[0] = 1.0;
+        assert_eq!(h.as_slice()[0], 1.0);
     }
 }
