@@ -924,7 +924,8 @@ impl GivenVar {
         // (`Ix a` with `a := Tuple2 V4 V5`), and there is no id to look for: the
         // question is whether the call site's type IS that component. Unifying is
         // the honest test, and it is decisive where an id search cannot be.
-        if self.id.is_none() && !matches!(self.ty, ValueTy::Con(_, _) if self.ty_is_bare_name(env))
+        if self.id.is_none()
+            && !matches!(self.ty, ValueTy::Con(_, _, _) if self.ty_is_bare_name(env))
         {
             let mut probe = Subst::default();
             return unify_value(env, &self.ty, t, &mut probe, Span::new(0, 0)).is_ok();
@@ -959,7 +960,7 @@ impl GivenVar {
             // fall back to the NAME the signature spells.
             None => matches!(
                 t,
-                ValueTy::Con(n, _) if n.is(env, &self.name)
+                ValueTy::Con(n, _, _) if n.is(env, &self.name)
             ),
         }
     }
@@ -967,7 +968,7 @@ impl GivenVar {
     /// Whether this given's type is just the bare NAME the signature spells (a
     /// constructor class `Functor f`), rather than a concrete component type.
     fn ty_is_bare_name(&self, env: &TypeEnv) -> bool {
-        matches!(&self.ty, ValueTy::Con(n, args) if args.is_empty() && n.is(env, &self.name))
+        matches!(&self.ty, ValueTy::Con(n, _, args) if args.is_empty() && n.is(env, &self.name))
     }
 
     /// The type this given stands for, in the spelling the signature conversion
@@ -985,7 +986,11 @@ impl GivenVar {
     fn abstract_ty(&self, env: &TypeEnv) -> ValueTy {
         match self.id {
             Some(id) => ValueTy::Var(id),
-            None if self.ty_is_bare_name(env) => ValueTy::Con(env.intern(&self.name), Vec::new()),
+            None if self.ty_is_bare_name(env) => ValueTy::Con(
+                env.intern(&self.name),
+                env.builtin_owner(&self.name),
+                Vec::new(),
+            ),
             None => self.ty.clone(),
         }
     }
@@ -1440,7 +1445,9 @@ fn selection_evidence(env: &TypeEnv, cv: &ClassVarSubst) -> ValueTy {
         // The applied form, so the evidence describes the whole type:
         // `Ctor("Kleisli", [Maybe])` is `Kleisli Maybe`, which is what a
         // constraint-parameterised instance is keyed against.
-        ClassVarSubst::Ctor(c, lead) => ValueTy::Con(env.intern(c), lead.clone()),
+        ClassVarSubst::Ctor(c, lead) => {
+            ValueTy::Con(env.intern(c), env.builtin_owner(c), lead.clone())
+        }
         ClassVarSubst::Var(id) => ValueTy::Var(*id),
     }
 }
@@ -1901,7 +1908,14 @@ fn sum_ctor_scheme_from(
         .iter()
         .map(|p| substitute_field_params(p, &subst_args))
         .collect();
-    (params, ValueTy::Con(ctx.env.intern(sum_name), result_args))
+    (
+        params,
+        ValueTy::Con(
+            ctx.env.intern(sum_name),
+            ctx.env.tycon_owner_in(sum_name, module),
+            result_args,
+        ),
+    )
 }
 
 /// The largest placeholder index a declared field/payload type mentions (`1`
@@ -1911,7 +1925,7 @@ fn max_placeholder(ty: &ValueTy) -> u32 {
     match ty {
         ValueTy::Var(k) | ValueTy::TyConVar(k) => *k,
         ValueTy::TyConApp(f, xs) => xs.iter().map(max_placeholder).fold(*f, |acc, x| acc.max(x)),
-        ValueTy::Con(_, xs) => xs.iter().map(max_placeholder).max().unwrap_or(0),
+        ValueTy::Con(_, _, xs) => xs.iter().map(max_placeholder).max().unwrap_or(0),
         ValueTy::Thunk(arg, ret) => max_placeholder(arg).max(max_placeholder(ret)),
         _ => 0,
     }
@@ -2008,7 +2022,7 @@ pub(crate) fn data_field_vty_scoped(
             if let Some(k) = tyvars.iter().position(|t| *t == head) {
                 ValueTy::TyConApp((k + 1) as u32, vargs)
             } else {
-                ValueTy::Con(env.intern(&head), vargs)
+                ValueTy::Con(env.intern(&head), env.tycon_owner_in(&head, owner), vargs)
             }
         }
         crate::ast::TypeExpr::TFunc(args, ret) => {
@@ -2059,10 +2073,10 @@ pub(crate) fn substitute_field_params(fty: &ValueTy, args: &[ValueTy]) -> ValueT
                     // `v = MyK { unMyK = \x -> Just x }`, `v.unMyK 3.0`):
                     // the projection reported `Con(MyK, [Maybe])` where GHC
                     // gives `Maybe Double`.
-                    Some(ValueTy::Con(c, bound)) => {
+                    Some(ValueTy::Con(c, c_owner, bound)) => {
                         let mut all = bound;
                         all.extend(sub_args);
-                        ValueTy::Con(c, all)
+                        ValueTy::Con(c, c_owner, all)
                     }
                     Some(ValueTy::TyConApp(h, bound)) => {
                         let mut all = bound;
@@ -2079,8 +2093,9 @@ pub(crate) fn substitute_field_params(fty: &ValueTy, args: &[ValueTy]) -> ValueT
                 }
             }
             ValueTy::Thunk(a, r) => ValueTy::thunk(sub(a, args), sub(r, args)),
-            ValueTy::Con(n, a) => ValueTy::Con(n.clone(), a.iter().map(|x| sub(x, args)).collect()),
-            ValueTy::Con(n, a) => ValueTy::Con(n.clone(), a.iter().map(|x| sub(x, args)).collect()),
+            ValueTy::Con(n, owner, a) => {
+                ValueTy::Con(n.clone(), *owner, a.iter().map(|x| sub(x, args)).collect())
+            }
             t => t.clone(),
         }
     }
@@ -2548,7 +2563,11 @@ fn class_var_pattern(ctx: &mut Ctx, sig: &crate::ast::TypeExpr, idx: usize) -> V
             // the argument type does not apply `f` ``). The nominal spelling is
             // therefore the correct one for a PATTERN: it is never unified as a
             // concrete type, only matched name-first and then discarded.
-            ValueTy::Con(ctx.env.intern(&head), fresh)
+            ValueTy::Con(
+                ctx.env.intern(&head),
+                ctx.env.tycon_owner_in(&head, ctx.module),
+                fresh,
+            )
         }
         _ => unreachable!(
             "class_var_pattern requires a TApp at container_idx (class_var_arg_index guarantees it)"
@@ -2666,7 +2685,7 @@ fn bind_constraint_instance(
     // declares `IO`/`ST s`/`STM` as newtypes, so a partial instance head
     // (`instance Monad (ST s)`) must read `s` from the newtype's arguments.
     let concrete_args = match container_vty {
-        ValueTy::Con(_, a) => a.clone(),
+        ValueTy::Con(_, _, a) => a.clone(),
         _ => vec![],
     };
     for (k, hv) in head_args.iter().enumerate() {
@@ -2909,7 +2928,7 @@ fn raise_context_demands(
         None => inst.class_var_ty(&ctx.env, ctx.module),
     };
     let args: Vec<ValueTy> = match head_ty {
-        ValueTy::Con(_, a) => a,
+        ValueTy::Con(_, _, a) => a,
         _ => return,
     };
     if args.len() < inst.head_args.len() {
@@ -3035,7 +3054,7 @@ pub(crate) fn method_dispatch_key(
     // m)` applied to `Kleisli Maybe b c` binds `m := Maybe`. They travel with the
     // evidence so the dictionary planner can name the pair it cannot build.
     let lead: Vec<ValueTy> = match selector_ty {
-        ValueTy::Con(_, args) => {
+        ValueTy::Con(_, _, args) => {
             // §4.3.2: the instance is a GLOBAL fact, and this body may be
             // inlined from the class's own module (`RLC.Classes`), which sits
             // BELOW the Prelude and cannot import it. A visible-only lookup
@@ -3083,7 +3102,7 @@ pub(crate) fn first_arg_solves_class_var(
     fn value_has_var(ty: &ValueTy, var: TypeVarId) -> bool {
         match ty {
             ValueTy::Var(id) | ValueTy::TyConVar(id) => *id == var,
-            ValueTy::Con(_, args) => args.iter().any(|t| value_has_var(t, var)),
+            ValueTy::Con(_, _, args) => args.iter().any(|t| value_has_var(t, var)),
             ValueTy::Thunk(arg, ret) => value_has_var(arg, var) || value_has_var(ret, var),
             ValueTy::TyConApp(id, args) => *id == var || args.iter().any(|t| value_has_var(t, var)),
             // The element is part of the buffer type.
@@ -3254,7 +3273,9 @@ fn conv(
             // the application's arguments onto that placeholder gave `W` TWO
             // arguments, so `fmap g m` in `instance Functor W` could not unify
             // with the real `W a`.
-            ClassVarSubst::Ctor(c, lead) => ValueTy::Con(env.intern(c), lead.clone()),
+            ClassVarSubst::Ctor(c, lead) => {
+                ValueTy::Con(env.intern(c), env.tycon_owner_in(c, from), lead.clone())
+            }
             ClassVarSubst::Ty(t) => t.clone(),
             ClassVarSubst::Var(id) => ValueTy::Var(*id),
         },
@@ -3309,12 +3330,11 @@ fn conv(
                 // constructor: splice its own arguments ahead of the new ones
                 // (arity-0 classes never reach this).
                 ClassVarSubst::Ty(t) => match t {
-                    ValueTy::Con(n, pre) => {
-                        ValueTy::Con(n.clone(), pre.iter().cloned().chain(vargs).collect())
-                    }
-                    ValueTy::Con(n, pre) => {
-                        ValueTy::Con(n.clone(), pre.iter().cloned().chain(vargs).collect())
-                    }
+                    ValueTy::Con(n, n_owner, pre) => ValueTy::Con(
+                        n.clone(),
+                        *n_owner,
+                        pre.iter().cloned().chain(vargs).collect(),
+                    ),
                     // The class variable is a VARIABLE of higher kind (`m` in
                     // `Monad m`): the applied form is `TyConApp(m, args)`, NOT
                     // the bare variable. Returning `other.clone()` here dropped
@@ -3416,7 +3436,7 @@ fn conv(
 /// `cannot unify Tuple2 with (State# World, a)`.
 fn resolve_type_name(env: &TypeEnv, from: crate::types::ty::ModuleId, name: &str) -> ValueTy {
     env.vty_of_name_in(name, from)
-        .unwrap_or_else(|| ValueTy::Con(env.intern(name), vec![]))
+        .unwrap_or_else(|| ValueTy::Con(env.intern(name), env.tycon_owner_in(name, from), vec![]))
 }
 
 /// The wrapper's type arguments, recovered from the field type its constructor
@@ -3472,8 +3492,9 @@ fn freshen_placeholders(
             freshen_placeholders(a, bindings, fresh),
             freshen_placeholders(r, bindings, fresh),
         ),
-        ValueTy::Con(n, a) => ValueTy::Con(
+        ValueTy::Con(n, owner, a) => ValueTy::Con(
             n.clone(),
+            *owner,
             a.iter()
                 .map(|x| freshen_placeholders(x, bindings, fresh))
                 .collect(),
@@ -3510,7 +3531,8 @@ fn wrapper_args_from_field(env: &TypeEnv, name: &str, field: &ValueTy) -> Vec<Va
 fn field_at_var(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueTy> {
     match (probed, concrete) {
         (ValueTy::Var(v), other) if *v == probe => Some(other.clone()),
-        (ValueTy::Con(_, pa), ValueTy::Con(_, ca)) | (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
+        (ValueTy::Con(_, _, pa), ValueTy::Con(_, _, ca))
+        | (ValueTy::Con(_, _, pa), ValueTy::Con(_, _, ca))
             if pa.len() == ca.len() =>
         {
             pa.iter()
@@ -3716,7 +3738,7 @@ struct InlineCall<'a> {
 /// real information.
 fn type_key_identity(env: &crate::types::ty::TypeEnv, t: &ValueTy) -> String {
     match t {
-        ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => {
+        ValueTy::Con(_, _, args) | ValueTy::TyConApp(_, args) => {
             let mut out = String::new();
             for a in args {
                 out.push('(');
@@ -3742,7 +3764,7 @@ fn type_shape_with_ids(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usiz
             }
             out
         }
-        ValueTy::Con(n, args) => {
+        ValueTy::Con(n, _, args) => {
             let mut out = n.as_str(env);
             for a in args {
                 out.push_str(&format!("({})", type_shape_with_ids(env, a, depth + 1)));
@@ -3763,7 +3785,7 @@ fn type_shape_with_ids(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usiz
 
 fn type_key_spelling(env: &crate::types::ty::TypeEnv, t: &ValueTy) -> String {
     match t {
-        ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => {
+        ValueTy::Con(_, _, args) | ValueTy::TyConApp(_, args) => {
             let mut out = String::new();
             for a in args {
                 out.push('(');
@@ -3787,7 +3809,7 @@ fn type_shape(env: &crate::types::ty::TypeEnv, t: &ValueTy, depth: usize) -> Str
         return "…".to_string();
     }
     match t {
-        ValueTy::Con(n, args) => {
+        ValueTy::Con(n, _, args) => {
             let mut out = n.as_str(env);
             for a in args {
                 out.push(' ');
@@ -4358,7 +4380,7 @@ fn prepend_head_args_into_class_var(
     head_values: &[ValueTy],
 ) {
     match t {
-        ValueTy::Con(c, args) if c.is(env, ctor) => {
+        ValueTy::Con(c, c_owner, args) if c.is(env, ctor) => {
             // Only a PARTIAL application of the constructor is the class
             // variable's own form (`m a` in `ST s` is `Con("ST", [a])`, one
             // argument short of `data ST s a`). An occurrence that already has
@@ -4375,7 +4397,7 @@ fn prepend_head_args_into_class_var(
                 full.extend(args.clone());
                 // The head values themselves may mention the container kind;
                 // they are opaque to this repair (they come from the call site).
-                *t = ValueTy::Con(c.clone(), full);
+                *t = ValueTy::Con(c.clone(), *c_owner, full);
             }
         }
         ValueTy::Thunk(arg, ret) => {
@@ -4660,7 +4682,7 @@ fn tyvar_weight(v: &ValueTy) -> usize {
     match v {
         ValueTy::Var(_) | ValueTy::TyConVar(_) => 1,
         ValueTy::TyConApp(_, args) => 1 + args.iter().map(tyvar_weight).sum::<usize>(),
-        ValueTy::Con(_, args) => args.iter().map(tyvar_weight).sum(),
+        ValueTy::Con(_, _, args) => args.iter().map(tyvar_weight).sum(),
         ValueTy::Thunk(a, r) => tyvar_weight(a) + tyvar_weight(r),
         ValueTy::Dict(_) => 1,
         _ => 0,
@@ -4684,7 +4706,7 @@ fn ty_structure_weight(v: &ValueTy) -> usize {
     match v {
         ValueTy::Var(_) | ValueTy::TyConVar(_) => 1,
         ValueTy::TyConApp(_, args) => 1 + args.iter().map(ty_structure_weight).sum::<usize>(),
-        ValueTy::Con(_, args) => 1 + args.iter().map(ty_structure_weight).sum::<usize>(),
+        ValueTy::Con(_, _, args) => 1 + args.iter().map(ty_structure_weight).sum::<usize>(),
         ValueTy::Thunk(a, r) => 1 + ty_structure_weight(a) + ty_structure_weight(r),
         ValueTy::Dict(_) => 1,
         _ => 1,
@@ -4771,7 +4793,7 @@ pub(crate) fn bind_sig_type_vars(
         }
         crate::ast::TypeExpr::TApp(head, args) => {
             let actual_args: &[ValueTy] = match actual {
-                ValueTy::Con(_, a) => a,
+                ValueTy::Con(_, _, a) => a,
                 _ => &[],
             };
             if !is_declared_type_name(env, head) {
@@ -4779,7 +4801,11 @@ pub(crate) fn bind_sig_type_vars(
                 // to the bare constructor (`m := Maybe`), the value-type form
                 // the instance registry is keyed by.
                 if let Some(c) = env.type_name_of_vty(actual) {
-                    bind_refining(&head.clone(), &ValueTy::Con(env.intern(&c), vec![]), out);
+                    bind_refining(
+                        &head.clone(),
+                        &ValueTy::Con(env.intern(&c), env.builtin_owner(&c), vec![]),
+                        out,
+                    );
                 }
             }
             // A synonym HEAD expands first, so the pattern's arguments line up
@@ -4995,7 +5021,7 @@ fn validate_instances(ctx: &mut Ctx) -> Result<(), CompileError> {
             // TWO on `f a` (`Con("W", [Var(1), Var(12)])`), and the instance
             // body's `m` then could not unify with the real `W a`.
             let all_args: Vec<ValueTy> = match info.class_var_ty(&ctx.env, ctx.module) {
-                ValueTy::Con(_, a) => a,
+                ValueTy::Con(_, _, a) => a,
                 _ => Vec::new(),
             };
             let bound = info.head_args.len().min(all_args.len());
@@ -6618,7 +6644,7 @@ fn infer_decl_body(ctx: &mut Ctx, decl: &Decl) -> Result<DefBodyTy, CompileError
     let entry_expectation: Option<ValueTy> = match sig_tys.is_none() {
         true if is_main_module && decl.name() == "main" && params.is_empty() => {
             let payload = ctx.fresh_vty();
-            Some(ValueTy::Con(ctx.env.intern("IO"), vec![payload]))
+            Some(ValueTy::builtin_ty(&ctx.env, "IO", vec![payload]))
         }
         _ => None,
     };
@@ -8600,7 +8626,7 @@ fn contains_unresolved(t: &ValueTy, subst: &Subst) -> bool {
     let t = subst.resolve_value(t);
     match &t {
         ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => true,
-        ValueTy::Con(_, args) => args.iter().any(|a| contains_unresolved(a, subst)),
+        ValueTy::Con(_, _, args) => args.iter().any(|a| contains_unresolved(a, subst)),
         ValueTy::Thunk(a, r) => contains_unresolved(a, subst) || contains_unresolved(r, subst),
         _ => false,
     }
@@ -8813,7 +8839,7 @@ fn decl_scheme(
                 });
             }
             let demanded: Option<&str> = match &concrete {
-                ValueTy::Con(n, _) if n.as_str(&ctx.env) == "Integer" => Some("Num"),
+                ValueTy::Con(n, _, _) if n.as_str(&ctx.env) == "Integer" => Some("Num"),
                 v if ctx.env.is_double_ty(v) => Some("Fractional"),
                 _ => None,
             };
@@ -8950,7 +8976,7 @@ fn escapes_the_region(env: &crate::types::ty::TypeEnv, t: &ValueTy) -> bool {
         // handle is an ordinary `Con` whose head is that declared name. A
         // `newtype` needs no separate arm: `ValueTy` has ONE application shape
         // (`Con`), and whether a head is a newtype is a registry question.
-        ValueTy::Con(head, args) => {
+        ValueTy::Con(head, _, args) => {
             env.names.sym_is(*head, "STRef")
                 || env.names.sym_is(*head, "STArray")
                 || args.iter().any(|a| escapes_the_region(env, a))
@@ -9001,7 +9027,7 @@ fn value_free_vars_into(t: &ValueTy, subst: &Subst, acc: &mut Vec<TypeVarId>) {
             value_free_vars_into(a, subst, acc);
             value_free_vars_into(r, subst, acc);
         }
-        ValueTy::Con(_, a) => {
+        ValueTy::Con(_, _, a) => {
             for x in a {
                 value_free_vars_into(x, subst, acc);
             }
@@ -9033,13 +9059,9 @@ fn value_instantiate(t: &ValueTy, fresh: &HashMap<TypeVarId, TypeVarId>) -> Valu
         ValueTy::Thunk(a, r) => {
             ValueTy::thunk(value_instantiate(a, fresh), value_instantiate(r, fresh))
         }
-        ValueTy::Con(name, a) => {
+        ValueTy::Con(name, owner, a) => {
             let a = a.iter().map(|x| value_instantiate(x, fresh)).collect();
-            match t {
-                ValueTy::Con(..) => ValueTy::Con(name.clone(), a),
-                ValueTy::Con(..) => ValueTy::Con(name.clone(), a),
-                _ => ValueTy::Con(name.clone(), a),
-            }
+            ValueTy::Con(name.clone(), *owner, a)
         }
         _ => t.clone(),
     }
@@ -9171,7 +9193,7 @@ fn bind_pattern(
                 // parameter type was an unsubstituted variable — the body then
                 // reported "unknown identifier".
                 let scrutinee_args: Vec<ValueTy> = match ctx.subst.resolve_value(vty) {
-                    ValueTy::Con(_, a) => a,
+                    ValueTy::Con(_, _, a) => a,
                     _ => Vec::new(),
                 };
                 let field_ty = ctx
@@ -9198,7 +9220,7 @@ fn bind_pattern(
                 // other (`Void`'s field, `Tuple2`'s `first`/`second`). Requiring
                 // more than one constructor made a product's constructor
                 // unknown to the matcher.
-                ValueTy::Con(n, _)
+                ValueTy::Con(n, _, _)
                     if ctx
                         .data_of(&n.as_str(&ctx.env))
                         .is_some_and(|i| !i.constructors().is_empty()) =>
@@ -9240,7 +9262,7 @@ fn bind_pattern(
                 None => ctx.m().type_ctor_arity(&sum_name).is_some(),
             };
             let scrutinee_args: Vec<ValueTy> = match &resolved {
-                ValueTy::Con(_, a) => a.clone(),
+                ValueTy::Con(_, _, a) => a.clone(),
                 _ => vec![],
             };
             let payload = match sum_ctor_payload(ctx, &sum_name, name) {
@@ -9323,7 +9345,7 @@ fn bind_pattern(
                 // the honest answer, and the nested level resolves it once the
                 // unification above has settled it.
                 let inner_fallback = match &resolved_pt {
-                    ValueTy::Con(n, _) => n.as_str(&ctx.env),
+                    ValueTy::Con(n, _, _) => n.as_str(&ctx.env),
                     // AN OPEN COMPONENT IS NOT THIS LEVEL'S SUM. `case v of
                     // { (Just (x, y)) -> x }` leaves `Just`'s payload open
                     // (`Var(3)`), and the inner `(,)` PINS it — that is what a
@@ -9432,7 +9454,7 @@ fn check_scalar_pattern(
         Pattern::LitCh(_) => unify_value(
             &ctx.env,
             scrutinee_vty,
-            &ValueTy::Con(ctx.env.intern("Char"), Vec::new()),
+            &ValueTy::builtin_ty(&ctx.env, "Char", Vec::new()),
             &mut ctx.subst,
             arm_span,
         ),
@@ -9789,8 +9811,9 @@ fn infer_expr_expected(
         Expr::Str(_, _) => Ok(ArrowTy::value_channel(ValueTy::string_ty(&ctx.env))),
         // `Char` is `data Char = C# Char#` (GHC's own declaration), so a
         // character literal has the declared application, not a leaf.
-        Expr::Ch(_, _) => Ok(ArrowTy::value_channel(ValueTy::Con(
-            ctx.env.intern("Char"),
+        Expr::Ch(_, _) => Ok(ArrowTy::value_channel(ValueTy::builtin_ty(
+            &ctx.env,
+            "Char",
             Vec::new(),
         ))),
         Expr::Let {
@@ -10041,7 +10064,7 @@ fn infer_expr_expected(
             // The shared record cannot be reached from here (the arm returns),
             // so it is taken here with the same rule: only a finished value
             // (arity 0→1) whose type is fully solved.
-            let ctor_ty = ValueTy::Con(ctx.env.intern(&ty_name), resolved.clone());
+            let ctor_ty = ValueTy::Con(ctx.env.intern(&ty_name), ty_owner, resolved.clone());
             let resolved_ctor_ty = ctx.subst.resolve_value(&ctor_ty);
             if !contains_unresolved(&resolved_ctor_ty, &ctx.subst) {
                 ctx.value_tys
@@ -10051,6 +10074,7 @@ fn infer_expr_expected(
             // is an `R`), not the constructor's own spelling.
             Ok(ArrowTy::value_channel(ValueTy::Con(
                 ctx.env.intern(&ty_name),
+                ty_owner,
                 resolved,
             )))
         }
@@ -10108,7 +10132,11 @@ fn infer_expr_expected(
                 // raw `Var(2)`).
                 let arity = ctx.m().type_ctor_arity(rec_name).unwrap_or(0);
                 let args = (0..arity).map(|_| ctx.fresh_vty()).collect::<Vec<_>>();
-                Some(ValueTy::Con(ctx.env.intern(rec_name), args))
+                Some(ValueTy::Con(
+                    ctx.env.intern(rec_name),
+                    ctx.env.tycon_owner_in(rec_name, ctx.module),
+                    args,
+                ))
             } else {
                 None
             };
@@ -10124,7 +10152,7 @@ fn infer_expr_expected(
                 });
             }
             match &t.vty {
-                ValueTy::Con(name, args) if !ctx.env.is_newtype(&name.as_str(&ctx.env)) => {
+                ValueTy::Con(name, _, args) if !ctx.env.is_newtype(&name.as_str(&ctx.env)) => {
                     match ctx.data_of(&name.as_str(&ctx.env)) {
                         // A HANDLE has no fields, and saying so is a different
                         // answer from "no field `x` here".
@@ -10168,7 +10196,7 @@ fn infer_expr_expected(
                 // and a data type share the one `Con` shape: without it every
                 // non-record `Con` (`Tuple2`) fell into this arm and reported
                 // "unknown newtype `Tuple2`".
-                ValueTy::Con(name, args) if ctx.env.is_newtype(&name.as_str(&ctx.env)) => {
+                ValueTy::Con(name, _, args) if ctx.env.is_newtype(&name.as_str(&ctx.env)) => {
                     // A record-style newtype projects its single field, exactly
                     // like a record: `newtype Age = Age { unAge :: Int }` makes
                     // `a.unAge` the wrapped value, with the wrapper's parameters
@@ -10207,7 +10235,7 @@ fn infer_expr_expected(
                     // record defers to a fresh var, resolved when the function
                     // is called with a concrete argument (`reduce` β-reduces).
                     let field_ty = match &rec_expected {
-                        Some(ValueTy::Con(name, args)) => ctx
+                        Some(ValueTy::Con(name, _, args)) => ctx
                             .data_of(&name.as_str(&ctx.env))
                             .and_then(|info| info.field_named(field))
                             .map(|(_, ft)| {
@@ -10248,7 +10276,7 @@ fn infer_expr_expected(
                 });
             }
             match &rt.vty {
-                ValueTy::Con(name, args) => {
+                ValueTy::Con(name, _, args) => {
                     if ctx.env.is_handle(&name.as_str(&ctx.env), ctx.module) {
                         return Err(CompileError::Type {
                             msg: format!("opaque type `{}` has no fields", ctx.env.name_of(*name)),
@@ -10323,7 +10351,11 @@ fn infer_expr_expected(
                         let wrapper = ctx.env.newtype_of_ctor(name).unwrap().to_string();
                         let arity = ctx.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
                         let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
-                        Some(ValueTy::Con(ctx.env.intern(&wrapper), args))
+                        Some(ValueTy::Con(
+                            ctx.env.intern(&wrapper),
+                            ctx.env.tycon_owner_in(&wrapper, ctx.module),
+                            args,
+                        ))
                     }
                     _ => None,
                 });
@@ -10410,7 +10442,11 @@ fn infer_expr_expected(
                             while args.len() < arity {
                                 args.push(ctx.fresh_vty());
                             }
-                            ValueTy::Con(ctx.env.intern(n), args)
+                            ValueTy::Con(
+                                ctx.env.intern(n),
+                                ctx.env.tycon_owner_in(n, ctx.module),
+                                args,
+                            )
                         })
                     })
                 })
@@ -10447,7 +10483,7 @@ fn infer_expr_expected(
             let resolved = ctx.subst.resolve_value(&scrutinee_vty);
             // An opaque value has no constructors or fields to inspect: it
             // cannot be pattern-matched (`data W; f w = case w of { … }`).
-            if let ValueTy::Con(name, _) = &resolved {
+            if let ValueTy::Con(name, _, _) = &resolved {
                 // A HANDLE is the case with nothing to match against. Asked of
                 // the DECLARATION, because a CONTAINER also has no `DataInfo`
                 // and matching it is an ordinary "not a sum" error.
@@ -10463,7 +10499,7 @@ fn infer_expr_expected(
             // constructors decide. That is a question about the constructor
             // (`is_declared_data`), not about the type's shape.
             let scrutinee_sum = match &resolved {
-                ValueTy::Con(name, _)
+                ValueTy::Con(name, _, _)
                     if ctx.env.is_declared_data(&name.as_str(&ctx.env), ctx.module) =>
                 {
                     Some(name.as_str(&ctx.env))
@@ -10489,8 +10525,8 @@ fn infer_expr_expected(
                 // branch and skip sum totality entirely (measured:
                 // `case True of { True -> 1.0 }` compiled, so a `Bool`/`Maybe`
                 // match missing a constructor was silently accepted).
-                ValueTy::Con(nw, args) if ctx.env.is_newtype(&nw.as_str(&ctx.env)) => {
-                    Some(ValueTy::Con(*nw, args.clone()))
+                ValueTy::Con(nw, nw_owner, args) if ctx.env.is_newtype(&nw.as_str(&ctx.env)) => {
+                    Some(ValueTy::Con(*nw, *nw_owner, args.clone()))
                 }
                 ValueTy::Con(..) => None,
                 ValueTy::Var(_) => {
@@ -10502,7 +10538,11 @@ fn infer_expr_expected(
                             {
                                 let arity = ctx.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
                                 let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
-                                found = Some(ValueTy::Con(ctx.env.intern(&wrapper), args));
+                                found = Some(ValueTy::Con(
+                                    ctx.env.intern(&wrapper),
+                                    ctx.env.tycon_owner_in(&wrapper, ctx.module),
+                                    args,
+                                ));
                                 break;
                             }
                         }
@@ -10513,7 +10553,7 @@ fn infer_expr_expected(
             };
             if let Some(ty) = newtype_scrutinee {
                 let nw_name = match &ty {
-                    ValueTy::Con(nw, _) => nw.as_str(&ctx.env),
+                    ValueTy::Con(nw, _, _) => nw.as_str(&ctx.env),
                     _ => String::new(),
                 };
                 unify_value(&ctx.env, &scrutinee_vty, &ty, &mut ctx.subst, *span)?;
@@ -10630,7 +10670,7 @@ fn infer_expr_expected(
                 // answer can only be wrong.
                 let pin_ty = {
                     let mut args: Vec<ValueTy> = match &scrutinee_vty {
-                        ValueTy::Con(_, a) => a.clone(),
+                        ValueTy::Con(_, _, a) => a.clone(),
                         _ => vec![],
                     };
                     let arity = args.len().max(
@@ -10641,7 +10681,11 @@ fn infer_expr_expected(
                     while args.len() < arity {
                         args.push(ctx.fresh_vty());
                     }
-                    ValueTy::Con(ctx.env.intern(&sum_name), args)
+                    ValueTy::Con(
+                        ctx.env.intern(&sum_name),
+                        ctx.env.tycon_owner_in(&sum_name, ctx.module),
+                        args,
+                    )
                 };
                 unify_value(&ctx.env, &scrutinee_vty, &pin_ty, &mut ctx.subst, *span)?;
                 let result =
@@ -11065,7 +11109,7 @@ fn infer_ref_owned(
                         // instance — carries them (`Kleisli Var Var Var`).
                         cv_subst: ClassVarSubst::Ty({
                             let lead: Vec<ValueTy> = match &exp {
-                                ValueTy::Con(_, a) => {
+                                ValueTy::Con(_, _, a) => {
                                     let n = ctx
                                         .env
                                         .instance_of(&class_name, &ty_name, from)
@@ -11075,7 +11119,11 @@ fn infer_ref_owned(
                                 }
                                 _ => Vec::new(),
                             };
-                            ValueTy::Con(ctx.env.intern(&ty_name), lead)
+                            ValueTy::Con(
+                                ctx.env.intern(&ty_name),
+                                ctx.env.tycon_owner_in(&ty_name, ctx.module),
+                                lead,
+                            )
                         }),
                         sig,
                         body: &body,
@@ -11231,7 +11279,7 @@ fn infer_ref_owned(
         // scheme. Only a real type may pin a bare reference here.
         let nominal_pattern = matches!(
             &exp,
-            ValueTy::Con(name, _) if !ctx.env.is_type_name(&name.as_str(&ctx.env))
+            ValueTy::Con(name, _, _) if !ctx.env.is_type_name(&name.as_str(&ctx.env))
         );
         if !nominal_pattern
             && t.arity_in() == 0
@@ -11329,9 +11377,11 @@ fn infer_ref_inner_owned(
             // `list` is the polymorphic empty list: the element type is a
             // fresh var that unifies with the context. `mempty = list` (Monoid
             // List) must be usable at any element type.
-            return Ok(ArrowTy::value_channel(ValueTy::Con(
-                ctx.env.intern(crate::types::ty::LIST_TY),
-                vec![ctx.fresh_vty()],
+            let fresh = ctx.fresh_vty();
+            return Ok(ArrowTy::value_channel(ValueTy::builtin_ty(
+                &ctx.env,
+                crate::types::ty::LIST_TY,
+                vec![fresh],
             )));
         }
         _ => {}
@@ -11445,8 +11495,11 @@ fn infer_ref_inner_owned(
     }
     // Foreign (FFI) declaration: type through the language-side signature. A bare
     // ref is valid when every param is a signal channel (no scalar params yet).
-    if let Some(fsig) = ctx.env.foreign_sig(name, from).cloned() {
-        if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, from) {
+    if let Some((fowner, fsig)) = ctx.env.value_decl(name, from).and_then(|(o, d)| match d {
+        crate::ast::Decl::Foreign { sig, .. } => Some((o, sig.clone())),
+        _ => None,
+    }) {
+        if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, fowner) {
             if sig
                 .roles(&ctx.env)
                 .iter()
@@ -11588,9 +11641,17 @@ fn field_selector_scheme(ctx: &mut Ctx, name: &str) -> Option<ArrowTy> {
     // result type and the argument type share them.
     let args: Vec<ValueTy> = (0..arity).map(|_| ctx.fresh_vty()).collect();
     let arg_ty = if ctx.env.is_newtype(&record) {
-        ValueTy::Con(ctx.env.intern(&record), args.clone())
+        ValueTy::Con(
+            ctx.env.intern(&record),
+            ctx.env.tycon_owner_in(&record, ctx.module),
+            args.clone(),
+        )
     } else {
-        ValueTy::Con(ctx.env.intern(&record), args.clone())
+        ValueTy::Con(
+            ctx.env.intern(&record),
+            ctx.env.tycon_owner_in(&record, ctx.module),
+            args.clone(),
+        )
     };
     let result_ty = if args.is_empty() {
         field_ty
@@ -12150,7 +12211,7 @@ fn is_concrete_vty(t: &ValueTy) -> bool {
             false
         }
         ValueTy::Dict(_) => false,
-        ValueTy::Con(_, args) => args.iter().all(is_concrete_vty),
+        ValueTy::Con(_, _, args) => args.iter().all(is_concrete_vty),
         _ => true,
     }
 }
@@ -12565,7 +12626,7 @@ fn infer_apply_impl_scoped(
         // region result whatever it was, which let `runST 1.0` and
         // `runST (outer Double)` compile here and nowhere else.
         let (ret_vty, is_st) = match &resolved_body {
-            ValueTy::Con(n, st_args) if n.is(&ctx.env, "ST") && st_args.len() == 2 => {
+            ValueTy::Con(n, _, st_args) if n.is(&ctx.env, "ST") && st_args.len() == 2 => {
                 // ONE REGION HAS ONE RUNNER.
                 //
                 // This call is about to supply a region for the computation it
@@ -12636,7 +12697,9 @@ fn infer_apply_impl_scoped(
         if is_runst_array {
             let payload = ctx.subst.resolve_value(&ret_vty);
             let (index, elem) = match (is_st, &payload) {
-                (true, ValueTy::Con(n, args)) if n.is(&ctx.env, "STArray") && args.len() == 3 => {
+                (true, ValueTy::Con(n, _, args))
+                    if n.is(&ctx.env, "STArray") && args.len() == 3 =>
+                {
                     unify_value(
                         &ctx.env,
                         &args[0],
@@ -12660,9 +12723,11 @@ fn infer_apply_impl_scoped(
             // linking the body's region to `s_id` is what puts `s_id` in
             // `value_map`, so requiring that key to be absent refused every
             // legal `runSTArray` whose body used its own region.
-            let frozen = ctx
-                .subst
-                .resolve_value(&ValueTy::Con(ctx.env.intern("Array"), vec![index, elem]));
+            let frozen = ctx.subst.resolve_value(&ValueTy::Con(
+                ctx.env.intern("Array"),
+                ctx.env.builtin_owner("Array"),
+                vec![index, elem],
+            ));
             if escapes_the_region(&ctx.env, &frozen) {
                 return Err(CompileError::Type {
                     msg: "ST region result escapes the phantom type s".into(),
@@ -13066,6 +13131,7 @@ fn infer_apply_impl_scoped(
         let result_args = wrapper_args_from_field(&ctx.env, &name, &vt);
         return Ok(ArrowTy::value_channel(ValueTy::Con(
             ctx.env.intern(&name),
+            ctx.env.tycon_owner_in(&name, ctx.module),
             result_args,
         )));
     }
@@ -13254,7 +13320,7 @@ fn infer_apply_impl_scoped(
                             // `Ord a` there.
                             let open_structure = matches!(
                                 &evidence,
-                                ValueTy::Con(_, args)
+                                ValueTy::Con(_, _, args)
                                     if args.iter().any(|a| contains_unresolved(a, &ctx.subst))
                             );
                             if !open_structure {
@@ -13585,7 +13651,7 @@ fn infer_apply_impl_scoped(
                         // instance — carries them (`Kleisli Var Var Var`).
                         cv_subst: ClassVarSubst::Ty({
                             let lead: Vec<ValueTy> = match &exp {
-                                ValueTy::Con(_, a) => {
+                                ValueTy::Con(_, _, a) => {
                                     let n = ctx
                                         .env
                                         .instance_of(&class_name, &ty_name, ctx.module)
@@ -13595,7 +13661,11 @@ fn infer_apply_impl_scoped(
                                 }
                                 _ => Vec::new(),
                             };
-                            ValueTy::Con(ctx.env.intern(&ty_name), lead)
+                            ValueTy::Con(
+                                ctx.env.intern(&ty_name),
+                                ctx.env.tycon_owner_in(&ty_name, ctx.module),
+                                lead,
+                            )
                         }),
                         sig,
                         body: &body,
@@ -13813,8 +13883,10 @@ fn infer_apply_impl_scoped(
                     // Unregistered, but the class variable IS concrete: that is
                     // a genuine stage-2 failure and stays with the resolver,
                     // which reports it.
-                    !matches!(selection_evidence(&ctx.env, cv_subst), ValueTy::Con(_, _))
-                        || !cv_subst_is_head_only(cv_subst, ty_name)
+                    !matches!(
+                        selection_evidence(&ctx.env, cv_subst),
+                        ValueTy::Con(_, _, _)
+                    ) || !cv_subst_is_head_only(cv_subst, ty_name)
                 });
                 // THE INSTANCE'S CONTEXT OBLIGES THE CALLER (§4.3.2), and those
                 // demands are what make its type arguments recoverable — see
@@ -14142,7 +14214,7 @@ fn infer_apply_impl_scoped(
             // leading args, the remaining class-var slots freshened.
             let class_info_for_container = ctx.class_of(&class_name).cloned();
             let container_expected: Option<ValueTy> = match &expected {
-                Some(ValueTy::Con(c, args)) => {
+                Some(ValueTy::Con(c, _, args)) => {
                     let inst = ctx
                         .env
                         .instance_of(&class_name, &c.as_str(&ctx.env), ctx.module);
@@ -14158,10 +14230,11 @@ fn infer_apply_impl_scoped(
                             while cargs.len() < head_len + arity {
                                 cargs.push(ctx.fresh_vty());
                             }
-                            Some(match expected {
-                                Some(ValueTy::Con(..)) => ValueTy::Con(c.clone(), cargs),
-                                _ => ValueTy::Con(c.clone(), cargs),
-                            })
+                            Some(ValueTy::Con(
+                                c.clone(),
+                                ctx.env.builtin_owner(&c.as_str(&ctx.env)),
+                                cargs,
+                            ))
                         }
                         None => None,
                     }
@@ -14279,7 +14352,7 @@ fn infer_apply_impl_scoped(
             // for all three, and every method call on them failed with "the
             // argument type does not apply `m`".
             let container_head: Option<String> = match &container_vty {
-                ValueTy::Con(c, _) => Some(c.as_str(&ctx.env)),
+                ValueTy::Con(c, _, _) => Some(c.as_str(&ctx.env)),
                 _ => None,
             };
             let (head_args, _) = match &container_head {
@@ -14292,7 +14365,7 @@ fn infer_apply_impl_scoped(
             // EMPTY argument list and every method call on them failed with
             // "the argument type does not apply `m`".
             let concrete_args = match &container_vty {
-                ValueTy::Con(_, a) => a.clone(),
+                ValueTy::Con(_, _, a) => a.clone(),
                 _ => vec![],
             };
             // The pattern was built BEFORE the argument was typed, so that it
@@ -14304,11 +14377,8 @@ fn infer_apply_impl_scoped(
                 container_vty.clone()
             } else {
                 match &container_vty {
-                    ValueTy::Con(c, _) => {
-                        ValueTy::Con(c.clone(), concrete_args[head_args.len()..].to_vec())
-                    }
-                    ValueTy::Con(c, _) => {
-                        ValueTy::Con(c.clone(), concrete_args[head_args.len()..].to_vec())
+                    ValueTy::Con(c, owner, _) => {
+                        ValueTy::Con(c.clone(), *owner, concrete_args[head_args.len()..].to_vec())
                     }
                     _ => container_vty.clone(),
                 }
@@ -14540,10 +14610,15 @@ fn infer_apply_impl_scoped(
     // occupy positional arg slots in declaration order (`gain _ 0.5` → the
     // buffer at args[0], the constant at args[1]). The arity is the DECLARED
     // count: a signature has no variadic tail.
-    if let Some(fsig) = ctx.env.foreign_sig(name, ctx.module).cloned() {
-        if let Some(sig) =
-            crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, ctx.module)
-        {
+    if let Some((fowner, fsig)) = ctx
+        .env
+        .value_decl(name, ctx.module)
+        .and_then(|(o, d)| match d {
+            crate::ast::Decl::Foreign { sig, .. } => Some((o, sig.clone())),
+            _ => None,
+        })
+    {
+        if let Some(sig) = crate::types::ffi::ffi_sig_from_typeexpr(&ctx.env, name, &fsig, fowner) {
             // A foreign signature is an ordinary arrow: applying FEWER
             // arguments than it declares is PARTIAL APPLICATION (Haskell 2010
             // §4.3.3), and the result is the remaining arrow. There is no
@@ -15406,7 +15481,7 @@ mod tests {
         let t = ty_of("foo = do { write Nothing stdout; return () }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t.type_env.intern("IO"), vec![ValueTy::unit_ty(&t.type_env)])
+            ValueTy::builtin_ty(&t.type_env, "IO", vec![ValueTy::unit_ty(&t.type_env)])
         );
     }
 
@@ -15809,7 +15884,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t.type_env.intern("Point"), vec![])
+            ValueTy::Con(
+                t.type_env.intern("Point"),
+                t.type_env.tycon_owner_in("Point", t.module),
+                vec![]
+            )
         );
     }
 
@@ -15845,7 +15924,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t.type_env.intern("Point"), vec![])
+            ValueTy::Con(
+                t.type_env.intern("Point"),
+                t.type_env.tycon_owner_in("Point", t.module),
+                vec![]
+            )
         );
     }
 
@@ -15949,7 +16032,7 @@ mod tests {
         let t2 = ty_of("foo = if 1.0 < 2.0 then 1 else 2").unwrap();
         assert_eq!(
             t2.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t2.type_env.intern("Integer"), vec![])
+            ValueTy::builtin_ty(&t2.type_env, "Integer", vec![])
         );
     }
 
@@ -15986,7 +16069,7 @@ mod tests {
         let t2 = ty_of(r"foo = case 0.0 of { 0.0 -> 1; _ -> 2; }").unwrap();
         assert_eq!(
             t2.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t2.type_env.intern("Integer"), vec![])
+            ValueTy::builtin_ty(&t2.type_env, "Integer", vec![])
         );
     }
 
@@ -16024,7 +16107,11 @@ mod tests {
             ty_of("data P = P { x :: Angles }; type Angles = Double; foo = P { x = 1.0 }").unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t.type_env.intern("P"), vec![])
+            ValueTy::Con(
+                t.type_env.intern("P"),
+                t.type_env.tycon_owner_in("P", t.module),
+                vec![]
+            )
         );
     }
 
@@ -16037,7 +16124,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t.type_env.intern("P"), vec![])
+            ValueTy::Con(
+                t.type_env.intern("P"),
+                t.type_env.tycon_owner_in("P", t.module),
+                vec![]
+            )
         );
         // Newtypes are distinct wrappers: a bare Double does not satisfy a Hz
         // field (no automatic wrapping) — this is what the ordering fix buys
@@ -16053,7 +16144,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t.type_env.intern("P"), vec![])
+            ValueTy::Con(
+                t.type_env.intern("P"),
+                t.type_env.tycon_owner_in("P", t.module),
+                vec![]
+            )
         );
     }
 
@@ -16106,7 +16201,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             t.decl_schemes["foo"].ty.vty,
-            ValueTy::Con(t.type_env.intern("Point"), vec![])
+            ValueTy::Con(
+                t.type_env.intern("Point"),
+                t.type_env.tycon_owner_in("Point", t.module),
+                vec![]
+            )
         );
     }
 
@@ -16126,7 +16225,7 @@ mod tests {
         let t = ty_of(r"foo = \x -> (x , x)").unwrap();
         match &t.decl_schemes["foo"].ty.vty {
             ValueTy::Thunk(_, ret) => match ret.as_ref() {
-                ValueTy::Con(name, _) => {
+                ValueTy::Con(name, _, _) => {
                     assert_eq!(name.as_str(&t.type_env), "Tuple2");
                 }
                 other => panic!("expected Tuple2 result, got {other:?}"),

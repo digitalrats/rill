@@ -365,7 +365,11 @@ impl Compiler {
                             },
                             ConstructorField {
                                 name: None,
-                                ty: ValueTy::Con(list_sym, vec![ValueTy::Var(1)]),
+                                ty: ValueTy::Con(
+                                    list_sym,
+                                    crate::types::ty::ModuleId::default(),
+                                    vec![ValueTy::Var(1)],
+                                ),
                                 strict: false,
                             },
                         ],

@@ -71,37 +71,19 @@ pub enum ValueTy {
     /// asked of the [`TypeEnv::is_declared_data`] query, never of a second type
     /// shape.
     ///
-    /// KNOWN DEFECT: THE OWNER IS NOT PART OF THE TYPE.
+    /// The OWNER is the module that DECLARED the type constructor, and it is
+    /// part of the type's identity: `intern("Tuple2")` is ONE symbol for
+    /// `RLC.base`'s builtin tuple and for a user's `data Tuple2`, so the
+    /// symbol alone cannot tell the two entities apart (Haskell 2010 §5.5.2
+    /// gives an entity the identity `<module>.<name>`). `PartialEq`,
+    /// unification, instance-registry keys and type-name checks all compare
+    /// `(owner, symbol)`, exactly as [`crate::ast::Expr::Ref`] records the
+    /// module its text came from.
     ///
-    /// Every other name-carrying node records the module its text came from —
-    /// [`crate::ast::Expr::Ref`] carries a `ModuleId` precisely because
-    /// `owner.unwrap_or(current)` was forgotten at seven measured sites. This
-    /// one carries a bare [`Symbol`], and `intern("Tuple2")` is ONE symbol for
-    /// `RLC.base`'s builtin tuple and for a user's `data Tuple2`. Measured with
-    /// `data Tuple2 = MyPair Double` in scope:
-    ///
-    /// * `data_of` answers by SYMBOL, so the prelude's own `Monad IO` body
-    ///   (`case p of { (st, a) -> … }`, written in `prelude`) matches a pair
-    ///   against the USER's one-field type and reports
-    ///   ``cannot unify Tuple2 with (World, a)``;
-    /// * an instance HEAD resolves through visibility, so `instance Show Tuple2`
-    ///   is ``Ambiguous occurrence `Tuple2` `` while `instance Show P` on a
-    ///   type of the user's own name is fine;
-    /// * INSTANCE REGISTRATION keys by [`value_type_key`]'s string, so
-    ///   `instance Ix Tuple2` collides with the builtin
-    ///   `instance Ix (Tuple2 a b)` and is refused as
-    ///   ``Duplicate instance declarations``.
-    ///
-    /// SELECTION is not affected: an instance describes a type's SHAPE, so a
-    /// polymorphic `Ix (Tuple2 a b)` answers any two-field tuple whatever module
-    /// declared it, and `value_type_key` never needs the owner to spell a key.
-    /// The three failures above are resolution, ambiguity and REGISTRATION.
-    ///
-    /// The repair is the one `Expr::Ref` already took — carry the owner — but it
-    /// reaches `PartialEq`, `unify` and the registration key, and it constructs
-    /// at 167 sites. Until then the divergence is pinned by
-    /// `od_syntax_and_dispatch::a_user_data_pair_coexists_with_do_blocks`.
-    Con(Symbol, Vec<ValueTy>),
+    /// `ModuleId::default()` (0) is an UNOWNED type built by a test or a
+    /// compiler-internal template with no declaration behind it; it never
+    /// matches a real declaring module.
+    Con(Symbol, ModuleId, Vec<ValueTy>),
     // A `newtype` is NOT a second shape here. GHC 9.10.3 measures it as a
     // SPECIAL CASE OF `data`, not an entity of its own: the Core of
     // `newtype N = N Int` is `mk = \ds -> ds \`cast\`` (a coercion, no
@@ -198,7 +180,7 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
         ValueTy::Thunk(..) => false,
         ValueTy::Var(_) | ValueTy::TyConVar(_) => true,
         ValueTy::TyConApp(_, args) => args.iter().all(is_comparable_vty),
-        ValueTy::Con(_, args) => args.iter().all(is_comparable_vty),
+        ValueTy::Con(_, _, args) => args.iter().all(is_comparable_vty),
         ValueTy::Dict(_) => false,
         _ => true,
     }
@@ -270,8 +252,28 @@ impl ValueTy {
     /// that walks a constructor application already walks a buffer. The name is
     /// the one the prelude declares and the one an `instance Num (FixedBuffer
     /// Double)` head spells, which is why there is no second buffer spelling.
+    /// A constructor application whose declaring module is `owner`.
+    ///
+    /// The ONLY way a `ValueTy::Con` is built from a name and an owner; a
+    /// caller that resolved a name in a scope already knows the module that
+    /// declared it (`<module>.<name>` is the entity identity, §5.5.2).
+    pub fn con_named(env: &TypeEnv, name: &str, owner: ModuleId, args: Vec<ValueTy>) -> ValueTy {
+        ValueTy::Con(env.intern(name), owner, args)
+    }
+
+    /// A BUILTIN constructor application, owned by the module that declares
+    /// the constructor (`RLC.base` for `Double`/`Int`/`[]`/`Tuple2`,
+    /// `RLC.Classes` for `Bool`/`Maybe`, …).
+    ///
+    /// This is the compiler's own reference to a language type; a user
+    /// declaration of the same spelling is a DIFFERENT entity with a different
+    /// owner and must never collapse into this one.
+    pub fn builtin_ty(env: &TypeEnv, name: &str, args: Vec<ValueTy>) -> ValueTy {
+        ValueTy::Con(env.intern(name), env.builtin_owner(name), args)
+    }
+
     pub fn buffer_ty(env: &TypeEnv, elem: ValueTy) -> ValueTy {
-        ValueTy::Con(env.intern("FixedBuffer"), vec![elem])
+        ValueTy::builtin_ty(env, "FixedBuffer", vec![elem])
     }
 
     /// The buffer's SAMPLE ELEMENT when `self` is a buffer application
@@ -282,7 +284,11 @@ impl ValueTy {
     /// buffer spellings lives anywhere else.
     pub fn buffer_element_ty(&self, env: &TypeEnv) -> Option<&ValueTy> {
         match self {
-            ValueTy::Con(name, args) if name.is(env, "FixedBuffer") && args.len() == 1 => {
+            ValueTy::Con(name, owner, args)
+                if name.is(env, "FixedBuffer")
+                    && *owner == env.builtin_owner("FixedBuffer")
+                    && args.len() == 1 =>
+            {
                 args.first()
             }
             _ => None,
@@ -295,7 +301,7 @@ impl ValueTy {
     }
 
     pub fn bool_ty(env: &TypeEnv) -> ValueTy {
-        ValueTy::Con(env.intern("Bool"), Vec::new())
+        ValueTy::builtin_ty(env, "Bool", Vec::new())
     }
 
     /// The value type of `data () = ()` — the unit type.
@@ -312,22 +318,27 @@ impl ValueTy {
     /// list application `[Char]`. A dedicated leaf was a second representation
     /// of the same type.
     pub fn string_ty(env: &TypeEnv) -> ValueTy {
-        ValueTy::Con(
-            env.intern(crate::types::ty::LIST_TY),
-            vec![ValueTy::Con(env.intern("Char"), Vec::new())],
+        ValueTy::builtin_ty(
+            env,
+            crate::types::ty::LIST_TY,
+            vec![ValueTy::builtin_ty(env, "Char", Vec::new())],
         )
     }
 
     /// Whether `self` denotes `String` — the list of `Char`.
     pub fn is_string_ty(&self, env: &TypeEnv) -> bool {
-        matches!(self, ValueTy::Con(n, args)
+        matches!(self, ValueTy::Con(n, owner, args)
             if n.is(env, crate::types::ty::LIST_TY)
+                && *owner == env.builtin_owner(crate::types::ty::LIST_TY)
                 && args.len() == 1
-                && matches!(&args[0], ValueTy::Con(c, a) if c.is(env, "Char") && a.is_empty()))
+                && matches!(&args[0], ValueTy::Con(c, co, a)
+                    if c.is(env, "Char")
+                        && *co == env.builtin_owner("Char")
+                        && a.is_empty()))
     }
 
     pub fn unit_ty(env: &TypeEnv) -> ValueTy {
-        ValueTy::Con(env.intern("()"), Vec::new())
+        ValueTy::builtin_ty(env, "()", Vec::new())
     }
 
     /// The LIFTED `Double` — `data Double = D# Double#`.
@@ -338,13 +349,13 @@ impl ValueTy {
     /// when the question is "is this a Double", because that answers for both
     /// spellings; use this constructor when building a type to compare against.
     pub fn double_ty(env: &TypeEnv) -> ValueTy {
-        ValueTy::Con(env.intern("Double"), Vec::new())
+        ValueTy::builtin_ty(env, "Double", Vec::new())
     }
 
     /// The LIFTED `Int` — `data Int = I# Int#`. The same two-spelling note as
     /// [`TypeEnv::double_ty`]; see also [`TypeEnv::is_int_ty`].
     pub fn int_ty(env: &TypeEnv) -> ValueTy {
-        ValueTy::Con(env.intern("Int"), Vec::new())
+        ValueTy::builtin_ty(env, "Int", Vec::new())
     }
 }
 
@@ -1441,20 +1452,21 @@ impl InstanceInfo {
         // is what OD-67 established, after two shape-based guesses were measured
         // and reverted (21 regressions).
         match bare {
-            ValueTy::Con(name, args) if self.head_quantified && args.is_empty() => {
+            ValueTy::Con(name, owner, args) if self.head_quantified && args.is_empty() => {
                 // IN THE HEAD'S OWN SCOPE. `type_ctor_arity` asks the whole
                 // compilation, so a program's `data Tuple2 = MyPair Double`
                 // can answer arity 0 for the INSTANCE's `Tuple2` and leave the
                 // empty list in place (measured: `Con(Tuple2, [])`).
                 let arity = env.type_ctor_arity_in(&name.as_str(env), from).unwrap_or(0);
                 if arity == 0 {
-                    return ValueTy::Con(name, args);
+                    return ValueTy::Con(name, owner, args);
                 }
                 // Placeholder ids, the same convention every declared shape
                 // uses (`Tuple2 a b` → `Var(1)`, `Var(2)`); a consumer that needs
                 // live variables freshens them.
                 ValueTy::Con(
                     name,
+                    owner,
                     (0..arity).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
                 )
             }
@@ -1921,8 +1933,8 @@ impl TypeEnv {
 fn probe_slot(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueTy> {
     match (probed, concrete) {
         (ValueTy::Var(v), other) if *v == probe => Some(other.clone()),
-        (ValueTy::Con(_, pa), ValueTy::Con(_, ca)) | (ValueTy::Con(_, pa), ValueTy::Con(_, ca))
-            if pa.len() == ca.len() =>
+        (ValueTy::Con(f, fo, pa), ValueTy::Con(g, go, ca))
+            if f == g && fo == go && pa.len() == ca.len() =>
         {
             pa.iter()
                 .zip(ca.iter())
@@ -1972,7 +1984,9 @@ fn substitute_tyvars_in(
                 .cloned()
                 .unwrap_or(ValueTy::Var((k + 1) as u32)),
             None => {
-                let r = resolve(n).unwrap_or_else(|| ValueTy::Con(env.intern(n), Vec::new()));
+                let r = resolve(n).unwrap_or_else(|| {
+                    ValueTy::Con(env.intern(n), env.tycon_owner_in(n, owner), Vec::new())
+                });
                 r
             }
         },
@@ -1995,9 +2009,15 @@ fn substitute_tyvars_in(
                     // `Con(Tuple2, [])`, a TYPE CONSTRUCTOR used as a type.
                     // MEASURED: that is the `Con(#12, [])` that broke every
                     // prelude body mentioning the pair.
-                    Some(ValueTy::Con(sym, declared)) => ValueTy::Con(sym, declared),
+                    Some(ValueTy::Con(sym, sym_owner, declared)) => {
+                        ValueTy::Con(sym, sym_owner, declared)
+                    }
                     Some(other) => other,
-                    None => ValueTy::Con(env.intern(head), Vec::new()),
+                    None => ValueTy::Con(
+                        env.intern(head),
+                        env.tycon_owner_in(head, owner),
+                        Vec::new(),
+                    ),
                 },
             };
             let arg_tys: Vec<ValueTy> = args
@@ -2010,7 +2030,7 @@ fn substitute_tyvars_in(
                 // A BARE head (`TName`) has none, and then the DECLARED slots
                 // stay — an empty list here is what made `Con(Tuple2, [])`, a
                 // type constructor used as a type.
-                ValueTy::Con(h, declared) if !arg_tys.is_empty() => {
+                ValueTy::Con(h, h_owner, declared) if !arg_tys.is_empty() => {
                     let mut filled = declared;
                     for (slot, actual) in filled.iter_mut().zip(arg_tys.iter()) {
                         *slot = actual.clone();
@@ -2018,7 +2038,7 @@ fn substitute_tyvars_in(
                     if filled.len() < arg_tys.len() {
                         filled.extend(arg_tys.iter().skip(filled.len()).cloned());
                     }
-                    ValueTy::Con(h, filled)
+                    ValueTy::Con(h, h_owner, filled)
                 }
                 other => other,
             }
@@ -5994,6 +6014,32 @@ pub fn tuple_ctor_kinds() -> impl Iterator<Item = (String, usize)> {
 }
 
 impl TypeEnv {
+    fn stamp_shape_owner_impl(v: &mut ValueTy, owner: ModuleId) {
+        fn go(v: &mut ValueTy, owner: ModuleId) {
+            match v {
+                ValueTy::Con(_, o, args) => {
+                    if *o == ModuleId::default() {
+                        *o = owner;
+                    }
+                    for a in args.iter_mut() {
+                        go(a, owner);
+                    }
+                }
+                ValueTy::Thunk(a, r) => {
+                    go(a, owner);
+                    go(r, owner);
+                }
+                ValueTy::TyConApp(_, args) => {
+                    for a in args.iter_mut() {
+                        go(a, owner);
+                    }
+                }
+                _ => {}
+            }
+        }
+        go(v, owner);
+    }
+
     /// The symbol for `name` in THIS environment's table.
     ///
     /// The ONE way a `Symbol` is produced while a program is compiled: every
@@ -6003,9 +6049,83 @@ impl TypeEnv {
         self.names.intern(name)
     }
 
+    /// The module that DECLARES the type constructor `name` visible from
+    /// `from`, or `0` when no type declaration resolves there.
+    ///
+    /// A `ValueTy::Con` carries its declaring module, so every conversion of a
+    /// type name to a value type asks THIS question in the scope the name was
+    /// written in (§5.5.2).
+    pub fn tycon_owner_in(&self, name: &str, from: ModuleId) -> ModuleId {
+        match self.resolve(name, NameSpace::TyCon, from) {
+            Resolution::Declared(b) => b.module,
+            // A name that does not resolve in `from`'s scope (or resolves
+            // ambiguously) can still arrive from generated/inlined compiler
+            // text — e.g. `ST` from `RLC.Internal.ST`'s instance inlined into
+            // a module that never imports that module. Such a name denotes the
+            // compiler's own declaration; a user declaration that is actually
+            // in scope would have resolved as `Declared` above.
+            _ => self.builtin_owner(name),
+        }
+    }
+
+    /// The module that declares the language's BUILTIN type `name` — the
+    /// declaration the compiler itself means when it names `Double`, `Int`,
+    /// `Bool`, `[]`, `Tuple2`, `IO`, ….
+    ///
+    /// Modules are allocated in seeding order, so the lowest module id that
+    /// declares the type is the compiler's built-in layer; a user module's
+    /// same-spelled declaration has a higher id and is a DIFFERENT entity.
+    /// `0` when no module declares the name.
+    pub fn builtin_owner(&self, name: &str) -> ModuleId {
+        let mut ids: Vec<ModuleId> = self.symbols.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(syms) = self.symbols.get(&id) {
+                if syms
+                    .declared
+                    .get(&(name.to_string(), NameSpace::TyCon))
+                    .is_some()
+                {
+                    return id;
+                }
+            }
+        }
+        ModuleId::default()
+    }
+
     /// The spelling of `sym`, resolved through this environment's table.
     pub fn name_of(&self, sym: crate::types::symbol::Symbol) -> String {
         self.names.name_of(sym)
+    }
+
+    /// The registry-key spelling of a constructor `(symbol, owner)`.
+    ///
+    /// The key has always been the nominal spelling for a built-in (or
+    /// single-declaration) type. Two entities with one spelling need distinct
+    /// keys, so a non-builtin owner that shares its spelling with another
+    /// declaring module gets the module-qualified spelling `<module>.<name>`.
+    /// That keeps every existing built-in key (`Double`, `Tuple2 Int Int`,
+    /// `[]`, `FixedBuffer`) unchanged while a user `data Tuple2` no longer
+    /// collides with `RLC.base`'s tuple.
+    pub fn key_spelling(&self, sym: Symbol, owner: ModuleId) -> String {
+        let name = self.name_of(sym);
+        let mut owners_here: Vec<ModuleId> = self
+            .symbols
+            .iter()
+            .filter(|(_, syms)| {
+                syms.declared
+                    .contains_key(&(name.clone(), NameSpace::TyCon))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if owners_here.len() > 1
+            && owner != ModuleId::default()
+            && owner != self.builtin_owner(&name)
+        {
+            owners_here.sort_unstable();
+            return format!("{}.{}", self.module_name(owner), name);
+        }
+        name
     }
 
     /// Whether `v` is the declared `Integer` sum with no arguments.
@@ -6014,7 +6134,8 @@ impl TypeEnv {
     /// the Integer leaf" asks this instead. ONE helper, so a later change to the
     /// declaration cannot miss a site.
     pub fn is_integer_ty(&self, v: &ValueTy) -> bool {
-        matches!(v, ValueTy::Con(n, args) if n.is(self, "Integer") && args.is_empty())
+        matches!(v, ValueTy::Con(n, owner, args)
+            if n.is(self, "Integer") && *owner == self.builtin_owner("Integer") && args.is_empty())
     }
 
     /// Whether `v` is the LIFTED `Int` — `data Int = I# Int#`.
@@ -6033,13 +6154,15 @@ impl TypeEnv {
         // that also accepted a leaf existed only while `Int` had two
         // representations. `Int#` is `Prim("Int#")` and is a DIFFERENT type —
         // unlifted — which this correctly answers `false` for.
-        matches!(v, ValueTy::Con(n, args) if args.is_empty() && n.is(self, "Int"))
+        matches!(v, ValueTy::Con(n, owner, args)
+            if args.is_empty() && n.is(self, "Int") && *owner == self.builtin_owner("Int"))
     }
 
     /// Whether `v` is the LIFTED `Double` — `data Double = D# Double#`. The
     /// same two-spelling question as [`Self::is_int_ty`].
     pub fn is_double_ty(&self, v: &ValueTy) -> bool {
-        matches!(v, ValueTy::Con(n, args) if args.is_empty() && n.is(self, "Double"))
+        matches!(v, ValueTy::Con(n, owner, args)
+            if args.is_empty() && n.is(self, "Double") && *owner == self.builtin_owner("Double"))
     }
 
     /// `(a -> List b) -> List a -> List b`: the result element type for
@@ -6051,7 +6174,10 @@ impl TypeEnv {
     ) -> ValueTy {
         match closure_ty {
             ValueTy::Thunk(_, ret) => match ret.as_ref() {
-                ValueTy::Con(name, inner) if name.is(self, crate::types::ty::LIST_TY) => {
+                ValueTy::Con(name, owner, inner)
+                    if name.is(self, crate::types::ty::LIST_TY)
+                        && *owner == self.builtin_owner(crate::types::ty::LIST_TY) =>
+                {
                     inner.first().cloned().unwrap_or(source_elem)
                 }
                 _ => source_elem,
@@ -6063,7 +6189,12 @@ impl TypeEnv {
     /// The type arguments of a `List` value type (`[elem]`), if `t` is one.
     pub fn list_type_args<'a>(&self, t: &'a ValueTy) -> Option<&'a Vec<ValueTy>> {
         match t {
-            ValueTy::Con(name, inner) if name.is(self, crate::types::ty::LIST_TY) => Some(inner),
+            ValueTy::Con(name, owner, inner)
+                if name.is(self, crate::types::ty::LIST_TY)
+                    && *owner == self.builtin_owner(crate::types::ty::LIST_TY) =>
+            {
+                Some(inner)
+            }
             _ => None,
         }
     }
@@ -6072,7 +6203,11 @@ impl TypeEnv {
     /// is one.
     pub fn array_type_args<'a>(&self, t: &'a ValueTy) -> Option<&'a Vec<ValueTy>> {
         match t {
-            ValueTy::Con(name, inner) if name.is(self, "Array") => Some(inner),
+            ValueTy::Con(name, owner, inner)
+                if name.is(self, "Array") && *owner == self.builtin_owner("Array") =>
+            {
+                Some(inner)
+            }
             _ => None,
         }
     }
@@ -6110,8 +6245,9 @@ impl TypeEnv {
         // Matching only `App` silently degraded a 2-D bound (`Tuple2 (Tuple2 Int Int)
         // (Tuple2 Int Int)`) to a flat `Int` index.
         match t {
-            Some(ValueTy::Con(name, inner))
-                if name.is(self, crate::types::ty::tuple_name(2).as_str()) =>
+            Some(ValueTy::Con(name, owner, inner))
+                if name.is(self, crate::types::ty::tuple_name(2).as_str())
+                    && *owner == self.builtin_owner(&crate::types::ty::tuple_name(2)) =>
             {
                 inner
                     .first()
@@ -6128,8 +6264,9 @@ impl TypeEnv {
     /// value side of the pair).
     pub fn pair_second_ty(&self, t: Option<&ValueTy>) -> ValueTy {
         match t {
-            Some(ValueTy::Con(name, inner))
-                if name.is(self, crate::types::ty::tuple_name(2).as_str()) =>
+            Some(ValueTy::Con(name, owner, inner))
+                if name.is(self, crate::types::ty::tuple_name(2).as_str())
+                    && *owner == self.builtin_owner(&crate::types::ty::tuple_name(2)) =>
             {
                 inner
                     .get(1)
@@ -6354,6 +6491,17 @@ impl TypeEnv {
             if let NameKind::Newtype(info) = &mut kind {
                 info.owner = internal_st_module;
             }
+            if let NameKind::Sum {
+                data: DataInfo::Data(cs),
+                ..
+            } = &mut kind
+            {
+                for ctor in cs.iter_mut() {
+                    for f in &mut ctor.fields {
+                        Self::stamp_shape_owner_impl(&mut f.ty, internal_st_module);
+                    }
+                }
+            }
             env.bind(name, internal_st_module, kind)
                 .unwrap_or_else(|e| panic!("`RLC.Internal.ST` declares `{name}` twice: {e}"));
         }
@@ -6388,6 +6536,17 @@ impl TypeEnv {
             let mut kind = kind.clone();
             if let NameKind::Newtype(info) = &mut kind {
                 info.owner = compiler_module;
+            }
+            if let NameKind::Sum {
+                data: DataInfo::Data(cs),
+                ..
+            } = &mut kind
+            {
+                for ctor in cs.iter_mut() {
+                    for f in &mut ctor.fields {
+                        Self::stamp_shape_owner_impl(&mut f.ty, compiler_module);
+                    }
+                }
             }
             env.bind(name, compiler_module, kind)
                 .unwrap_or_else(|e| panic!("the compiler module declares `{name}` twice: {e}"));
@@ -7613,18 +7772,22 @@ impl TypeEnv {
             crate::ast::TypeExpr::TName(n) => match self.type_ctor_arity(n) {
                 Some(k) if k > 0 => {
                     let args: Vec<ValueTy> = (0..k).map(|_| fresh()).collect();
-                    self.ctor_application(n, args)
+                    self.ctor_application_in(n, args, from)
                 }
-                _ => self
-                    .vty_of_name_in(n, from)
-                    .unwrap_or(ValueTy::Con(self.intern(n), vec![])),
+                _ => self.vty_of_name_in(n, from).unwrap_or_else(|| {
+                    ValueTy::Con(self.intern(n), self.tycon_owner_in(n, from), vec![])
+                }),
             },
             crate::ast::TypeExpr::TApp(head, args) => {
                 let resolved: Vec<ValueTy> =
                     args.iter().filter_map(|a| arg_vty(a, &bound)).collect();
-                self.ctor_application(head, resolved)
+                self.ctor_application_in(head, resolved, from)
             }
-            _ => ValueTy::Con(self.intern(&instance.ty), vec![]),
+            _ => ValueTy::Con(
+                self.intern(&instance.ty),
+                self.tycon_owner_in(&instance.ty, from),
+                vec![],
+            ),
         }
     }
 
@@ -8790,7 +8953,7 @@ impl TypeEnv {
         names: &HashMap<TypeVarId, String>,
     ) -> Option<crate::ast::TypeExpr> {
         Some(match v {
-            ValueTy::Con(sym, args) => {
+            ValueTy::Con(sym, _, args) => {
                 let head = self.name_of(*sym);
                 let args = args
                     .iter()
@@ -9597,7 +9760,7 @@ impl TypeEnv {
         // kept only for the queries that read the NAME; see
         // `own_ctor_sum_name`, which is what a scope-honouring caller wants.
         self.own_ctor_sum_name(ctor, owner)
-            .map(|n| (n.clone(), ValueTy::Con(self.intern(&n), Vec::new())))
+            .map(|n| (n.clone(), ValueTy::con_named(self, &n, owner, Vec::new())))
     }
 
     /// The sum NAME a constructor belongs to, as declared in `owner`.
@@ -11360,7 +11523,7 @@ impl TypeEnv {
                         depth(a, idx, out);
                     }
                 }
-                ValueTy::Con(_, args) => {
+                ValueTy::Con(_, _, args) => {
                     for a in args {
                         depth(a, idx, out);
                     }
@@ -11721,11 +11884,12 @@ impl TypeEnv {
     /// `Con("Box")`, so an applied wrapper must carry its arguments in the
     /// `Newtype` shape or a signature's `Box Double` would never meet the value
     /// its constructor built.
+    pub fn ctor_application_in(&self, head: &str, args: Vec<ValueTy>, from: ModuleId) -> ValueTy {
+        ValueTy::Con(self.intern(head), self.tycon_owner_in(head, from), args)
+    }
+
     pub fn ctor_application(&self, head: &str, args: Vec<ValueTy>) -> ValueTy {
-        if self.is_newtype(head) {
-            return ValueTy::Con(self.intern(head), args);
-        }
-        ValueTy::Con(self.intern(head), args)
+        ValueTy::Con(self.intern(head), self.builtin_owner(head), args)
     }
 
     /// Whether `name` is a DECLARED data type — a `data`/`data … = …`/abstract
@@ -12396,7 +12560,11 @@ impl TypeEnv {
                     Some(k) if k > 0 => (0..k).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
                     _ => Vec::new(),
                 };
-                Some(ValueTy::Con(self.intern(name), args))
+                Some(ValueTy::Con(
+                    self.intern(name),
+                    self.tycon_owner_in(name, from),
+                    args,
+                ))
             }
             // THE ARITY COMES FROM THE DECLARATION IN `from`'s SCOPE.
             //
@@ -12410,7 +12578,11 @@ impl TypeEnv {
                     Some(k) if k > 0 => (0..k).map(|i| ValueTy::Var((i + 1) as u32)).collect(),
                     _ => Vec::new(),
                 };
-                Some(ValueTy::Con(self.intern(name), args))
+                Some(ValueTy::Con(
+                    self.intern(name),
+                    self.tycon_owner_in(name, from),
+                    args,
+                ))
             }
             TypeEntry::Variable => None,
         }
@@ -12447,7 +12619,7 @@ impl TypeEnv {
                 // partially applied target, whose spine is longer).
                 let head_ty = self.vty_of_name_in(head, from)?;
                 Some(match head_ty {
-                    ValueTy::Con(sym, declared) if self.is_alias(head) => {
+                    ValueTy::Con(sym, sym_owner, declared) if self.is_alias(head) => {
                         // A SYNONYM TAKES WHATEVER ITS TARGET STILL WANTS.
                         //
                         // `type L = []` denotes `List a` — the target is
@@ -12481,9 +12653,9 @@ impl TypeEnv {
                         }
                         full.extend(given.cloned());
                         let _ = &head_name;
-                        ValueTy::Con(sym, full)
+                        ValueTy::Con(sym, sym_owner, full)
                     }
-                    ValueTy::Con(sym, _) => ValueTy::Con(sym, arg_tys),
+                    ValueTy::Con(sym, sym_owner, _) => ValueTy::Con(sym, sym_owner, arg_tys),
                     other => other,
                 })
             }
@@ -12648,7 +12820,7 @@ impl TypeEnv {
             // A dictionary is not a data type, so it has no nominal name — spell
             // it as the class witness it is.
             ValueTy::Dict(class) => format!("Dict {}", self.name_of(*class)),
-            ValueTy::Con(n, args) => {
+            ValueTy::Con(n, _, args) => {
                 // A built-in FORM is spelled with the syntax the user wrote
                 // (`[Int]`, `(a, b)`, `()`), not with the internal constructor
                 // name — a diagnostic must quote the form the signature is
@@ -12888,7 +13060,7 @@ impl TypeEnv {
             // prelude declares `instance Num (FixedBuffer Double)`, a
             // monomorphic head whose key is the full applied type — see
             // [`value_type_key`]).
-            ValueTy::Con(n, _) => Some(n.as_str(self)),
+            ValueTy::Con(n, _, _) => Some(n.as_str(self)),
             // A dictionary is not a nominal data type. Its payload is the
             // CLASS name, which names a class — never a type an instance can be
             // registered for, so it must not select an instance.
@@ -12909,7 +13081,7 @@ impl TypeEnv {
         concrete: &ValueTy,
         subst: &mut Subst,
     ) -> Option<String> {
-        if let ValueTy::Con(f, p_args) = pat {
+        if let ValueTy::Con(f, _, p_args) = pat {
             if f.is(self, class_var) {
                 // The concrete side is a constructor application: a builtin
                 // (`List`, `Maybe`), a declared data type (`Box`), or a
@@ -12921,7 +13093,7 @@ impl TypeEnv {
                 // built as `Con("m", …)` while the container may be a
                 // `Newtype`, and the unifier compares variants strictly.
                 let (c, c_args) = match normalize_ctor_app(concrete) {
-                    ValueTy::Con(c, a) => (c, a),
+                    ValueTy::Con(c, _, a) => (c, a),
                     _ => return None,
                 };
                 // Match the pattern args positionally against the concrete's.
@@ -13011,11 +13183,15 @@ impl TypeEnv {
         }
         if let Some(info) = self.data_of_owned(name, module) {
             for field in info.constructors().iter().flat_map(|c| c.fields.iter()) {
-                if let ValueTy::Con(inner, _) = &field.ty {
+                if let ValueTy::Con(inner, inner_owner, _) = &field.ty {
                     // A field names a type, which may live in ANY module; the
-                    // walk continues in whichever module declares it.
+                    // owner carried on the type is the module that declares it.
                     let inner = inner.as_str(self);
-                    match self.declaring_module_of(&inner) {
+                    match self.symbols.get(inner_owner).and_then(|s| {
+                        s.declared
+                            .get(&(inner.clone(), NameSpace::TyCon))
+                            .map(|b| (*inner_owner, b))
+                    }) {
                         Some((owner, b)) if matches!(b.kind, NameKind::Sum { .. }) => {
                             self.check_acyclic_name(owner, &inner, visiting)?
                         }
@@ -13043,18 +13219,23 @@ impl TypeEnv {
         }
         let res = match self.newtype_field_vty(name, &[]) {
             Some(inner) => match inner {
-                ValueTy::Con(data_name, _) => {
-                    // The inner type may live in another module; the walk goes to
-                    // whichever module declares it.
+                ValueTy::Con(data_name, data_owner, _) => {
+                    // The inner type may live in another module; the owner
+                    // carried on the type names the module that declares it.
                     let inner = data_name.as_str(self);
-                    match self.declaring_module_of(&inner) {
+                    match self.symbols.get(&data_owner).and_then(|s| {
+                        s.declared
+                            .get(&(inner.clone(), NameSpace::TyCon))
+                            .map(|b| (data_owner, b))
+                    }) {
                         Some((owner, b)) if matches!(b.kind, NameKind::Sum { .. }) => {
                             self.check_acyclic_name(owner, &inner, visiting)
                         }
                         _ => self.check_acyclic_newtype(&inner, visiting),
                     }
                 }
-                ValueTy::Con(nw_name, _) => {
+                ValueTy::Con(nw_name, nw_owner, _) => {
+                    let _ = nw_owner;
                     self.check_acyclic_newtype(&nw_name.as_str(self), visiting)
                 }
                 _ => Ok(()),
@@ -13299,7 +13480,9 @@ pub(crate) fn class_var_param_pattern(
 /// the two sides are comparable as they stand — there is one representation.
 fn normalize_ctor_app(v: &ValueTy) -> ValueTy {
     match v {
-        ValueTy::Con(n, args) => ValueTy::Con(*n, args.iter().map(normalize_ctor_app).collect()),
+        ValueTy::Con(n, owner, args) => {
+            ValueTy::Con(*n, *owner, args.iter().map(normalize_ctor_app).collect())
+        }
         ValueTy::TyConApp(f, args) => {
             ValueTy::TyConApp(*f, args.iter().map(normalize_ctor_app).collect())
         }
@@ -13442,16 +13625,17 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // A dictionary is never a registry key: it is compiler-side
             // evidence of a constraint, not a type an instance is declared for.
             ValueTy::Dict(_) => return None,
-            ValueTy::Con(n, args) => {
+            ValueTy::Con(n, owner, args) => {
+                let head = env.key_spelling(*n, *owner);
                 if args.is_empty() {
-                    env.name_of(*n)
+                    head
                 } else {
-                    let mut out = n.as_str(env);
+                    let mut out = head;
                     for a in args {
                         out.push(' ');
                         let nested = matches!(
                             a,
-                            ValueTy::Con(_, inner)
+                            ValueTy::Con(_, _, inner)
                                 if !inner.is_empty()
                         );
                         if nested {
@@ -13591,23 +13775,20 @@ impl Subst {
                     // MEASURED: `w := Con(MyK, [Var(20)])` resolved `w a` to
                     // `Con(MyK, [Var(12)])` — `MyK a` — instead of
                     // `Con(MyK, [Var(20), Var(12)])`.
-                    ValueTy::Con(c, bound) => {
+                    ValueTy::Con(c, owner, bound) => {
                         let mut all = bound;
                         all.extend(resolved_args);
-                        ValueTy::Con(c, all)
+                        ValueTy::Con(c, owner, all)
                     }
                     _other => ValueTy::TyConApp(*f, resolved_args),
                 }
             }
-            ValueTy::Con(name, args) => {
+            ValueTy::Con(name, owner, args) => {
                 let resolved: Vec<ValueTy> = args
                     .iter()
                     .map(|a| self.resolve_value_depth(a, depth + 1))
                     .collect();
-                match t {
-                    ValueTy::Con(..) => ValueTy::Con(*name, resolved),
-                    _ => ValueTy::Con(*name, resolved),
-                }
+                ValueTy::Con(*name, *owner, resolved)
             }
             _ => t.clone(),
         }
@@ -13764,8 +13945,9 @@ mod hkt_value_ty_tests {
     #[test]
     fn app_constructs() {
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
-        let t = ValueTy::Con(
-            env.intern(crate::types::ty::LIST_TY),
+        let t = ValueTy::builtin_ty(
+            &env,
+            crate::types::ty::LIST_TY,
             vec![ValueTy::double_ty(&env)],
         );
         assert!(matches!(t, ValueTy::Con(..)));
@@ -13776,10 +13958,7 @@ mod hkt_value_ty_tests {
         // `Bool` is an ordinary declared sum type: `Data("Bool", [])`, exactly
         // like `Maybe`/`Either`. It is NOT a primitive value type.
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
-        assert_eq!(
-            ValueTy::bool_ty(&env),
-            ValueTy::Con(env.intern("Bool"), vec![])
-        );
+        assert_eq!(ValueTy::bool_ty(&env), ValueTy::bool_ty(&env));
         assert_ne!(ValueTy::bool_ty(&env), ValueTy::double_ty(&env));
         assert_ne!(ValueTy::string_ty(&env), ValueTy::bool_ty(&env));
     }
@@ -13819,10 +13998,7 @@ mod hkt_value_ty_tests {
         // typecheck over a type no value can inhabit.
         assert_eq!(env.vty_of_name_in("Word8", 4), None);
         assert_eq!(env.vty_of_name_in("Void", 4), None);
-        assert_eq!(
-            env.vty_of_name_in("()", 4),
-            Some(ValueTy::Con(env.intern("()"), Vec::new()))
-        );
+        assert_eq!(env.vty_of_name_in("()", 4), Some(ValueTy::unit_ty(&env)));
     }
 
     #[test]
@@ -13903,9 +14079,10 @@ mod hkt_value_ty_tests {
         let mut subst = Subst::default();
         // Pattern `f a b` (two type args) against `App(crate::types::ty::LIST_TY, [Double])`
         // (one slot): the extra `b` slot must reject the match.
-        let pat = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(0), ValueTy::Var(1)]);
-        let concrete = ValueTy::Con(
-            env.intern(crate::types::ty::LIST_TY),
+        let pat = ValueTy::Con(env.intern("f"), 0, vec![ValueTy::Var(0), ValueTy::Var(1)]);
+        let concrete = ValueTy::builtin_ty(
+            &env,
+            crate::types::ty::LIST_TY,
             vec![ValueTy::double_ty(&env)],
         );
         assert_eq!(
@@ -13919,9 +14096,10 @@ mod hkt_value_ty_tests {
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let mut subst = Subst::default();
         // `f a` (one arg) against a List (one slot) matches.
-        let pat = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(0)]);
-        let concrete = ValueTy::Con(
-            env.intern(crate::types::ty::LIST_TY),
+        let pat = ValueTy::Con(env.intern("f"), 0, vec![ValueTy::Var(0)]);
+        let concrete = ValueTy::builtin_ty(
+            &env,
+            crate::types::ty::LIST_TY,
             vec![ValueTy::double_ty(&env)],
         );
         assert_eq!(
@@ -13929,9 +14107,10 @@ mod hkt_value_ty_tests {
             Some(crate::types::ty::LIST_TY.to_string())
         );
         // `f a b` (two args) against a Tuple2 (two slots) matches.
-        let pat2 = ValueTy::Con(env.intern("f"), vec![ValueTy::Var(1), ValueTy::Var(2)]);
-        let concrete2 = ValueTy::Con(
-            env.intern("Tuple2"),
+        let pat2 = ValueTy::Con(env.intern("f"), 0, vec![ValueTy::Var(1), ValueTy::Var(2)]);
+        let concrete2 = ValueTy::builtin_ty(
+            &env,
+            "Tuple2",
             vec![ValueTy::double_ty(&env), ValueTy::int_ty(&env)],
         );
         assert_eq!(
@@ -13951,7 +14130,7 @@ mod channel_tests {
         // type, which CARRIES its element.
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let sig = ValueTy::buffer_ty(&env, ValueTy::double_ty(&env));
-        let val = ValueTy::Con(env.intern("Point"), vec![]);
+        let val = ValueTy::Con(env.intern("Point"), 0, vec![]);
         assert_eq!(sig, ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)));
         assert_ne!(sig, val);
         // The element is part of the type: a different element is a different

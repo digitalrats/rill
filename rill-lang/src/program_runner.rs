@@ -88,7 +88,7 @@ impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
             // The IR carries the name table its own `Symbol`s were made in, so
             // this reads the entry's type with no type environment in scope —
             // and without a global.
-            matches!(&main.ty, crate::types::ty::ValueTy::Con(name, args)
+            matches!(&main.ty, crate::types::ty::ValueTy::Con(name, _, args)
                 if ir.names.sym_is(*name, "IO") && args.len() == 1)
         };
         if !ir.is_exported("main") {

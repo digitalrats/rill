@@ -24,7 +24,7 @@ use num_traits::ToPrimitive;
 fn contains_unresolved_vty(t: &ValueTy) -> bool {
     match t {
         ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => true,
-        ValueTy::Con(_, args) => args.iter().any(contains_unresolved_vty),
+        ValueTy::Con(_, _, args) => args.iter().any(contains_unresolved_vty),
         ValueTy::Thunk(a, r) => contains_unresolved_vty(a) || contains_unresolved_vty(r),
         ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => false,
     }
@@ -41,7 +41,7 @@ fn unresolved_count(t: &ValueTy) -> usize {
     match t {
         ValueTy::Var(_) | ValueTy::TyConVar(_) => 1,
         ValueTy::TyConApp(_, args) => 1 + args.iter().map(unresolved_count).sum::<usize>(),
-        ValueTy::Con(_, args) => args.iter().map(unresolved_count).sum(),
+        ValueTy::Con(_, _, args) => args.iter().map(unresolved_count).sum(),
         ValueTy::Thunk(a, r) => unresolved_count(a) + unresolved_count(r),
         ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => 0,
     }
@@ -72,16 +72,16 @@ fn match_field_expected(
             true
         }
         ValueTy::TyConApp(f, pat_args) => match concrete {
-            ValueTy::Con(c, c_args) => {
+            ValueTy::Con(c, c_owner, c_args) => {
                 if pat_args.len() != c_args.len() {
                     return false;
                 }
                 if let Some((_, existing)) = bindings.iter().find(|(b, _)| b == f) {
-                    if !matches!(existing, ValueTy::Con(h, _) if h == c) {
+                    if !matches!(existing, ValueTy::Con(h, _, _) if h == c) {
                         return false;
                     }
                 } else {
-                    bindings.push((*f, ValueTy::Con(c.clone(), vec![])));
+                    bindings.push((*f, ValueTy::Con(c.clone(), *c_owner, vec![])));
                 }
                 pat_args
                     .iter()
@@ -99,8 +99,8 @@ fn match_field_expected(
             }
             _ => false,
         },
-        ValueTy::Con(n, pat_args) => match concrete {
-            ValueTy::Con(c, c_args) => {
+        ValueTy::Con(n, _, pat_args) => match concrete {
+            ValueTy::Con(c, _, c_args) => {
                 n == c
                     && pat_args.len() == c_args.len()
                     && pat_args
@@ -121,7 +121,7 @@ fn param_placeholder_max(ty: &ValueTy) -> u32 {
     match ty {
         ValueTy::Var(k) | ValueTy::TyConVar(k) => *k,
         ValueTy::TyConApp(f, args) => args.iter().fold(*f, |m, a| m.max(param_placeholder_max(a))),
-        ValueTy::Con(_, args) => args.iter().fold(0, |m, a| m.max(param_placeholder_max(a))),
+        ValueTy::Con(_, _, args) => args.iter().fold(0, |m, a| m.max(param_placeholder_max(a))),
         ValueTy::Thunk(arg, ret) => param_placeholder_max(arg).max(param_placeholder_max(ret)),
         _ => 0,
     }
@@ -172,7 +172,7 @@ fn collect_var_solutions(pat: &ValueTy, actual: &ValueTy, out: &mut HashMap<u32,
                 out.insert(*v, ty.clone());
             }
         }
-        (ValueTy::Con(pn, pa), ValueTy::Con(an, aa)) if pn == an && pa.len() == aa.len() => {
+        (ValueTy::Con(pn, _, pa), ValueTy::Con(an, _, aa)) if pn == an && pa.len() == aa.len() => {
             for (p, a) in pa.iter().zip(aa.iter()) {
                 collect_var_solutions(p, a, out);
             }
@@ -195,8 +195,9 @@ fn apply_var_solution(t: &ValueTy, solved: &HashMap<u32, ValueTy>) -> ValueTy {
     match t {
         ValueTy::Var(v) => solved.get(v).cloned().unwrap_or_else(|| t.clone()),
         ValueTy::TyConVar(v) => solved.get(v).cloned().unwrap_or_else(|| t.clone()),
-        ValueTy::Con(n, args) => ValueTy::Con(
+        ValueTy::Con(n, owner, args) => ValueTy::Con(
             *n,
+            *owner,
             args.iter().map(|a| apply_var_solution(a, solved)).collect(),
         ),
         ValueTy::TyConApp(v, args) => ValueTy::TyConApp(
@@ -216,7 +217,7 @@ fn tyvar_weight(v: &ValueTy) -> usize {
     match v {
         ValueTy::Var(_) | ValueTy::TyConVar(_) => 1,
         ValueTy::TyConApp(_, args) => 1 + args.iter().map(tyvar_weight).sum::<usize>(),
-        ValueTy::Con(_, args) => args.iter().map(tyvar_weight).sum(),
+        ValueTy::Con(_, _, args) => args.iter().map(tyvar_weight).sum(),
         ValueTy::Thunk(a, r) => tyvar_weight(a) + tyvar_weight(r),
         ValueTy::Dict(_) => 1,
         _ => 0,
@@ -247,7 +248,7 @@ fn is_concrete_ty(v: &ValueTy) -> bool {
         // registry key. Excluding it keeps this predicate exactly in step with
         // `value_type_key`.
         ValueTy::Dict(_) => false,
-        ValueTy::Con(_, args) => args.iter().all(is_concrete_ty),
+        ValueTy::Con(_, _, args) => args.iter().all(is_concrete_ty),
         _ => true,
     }
 }
@@ -430,8 +431,9 @@ fn placeholders_resolved(shape: ValueTy, scrutinee_args: &[ValueTy]) -> ValueTy 
             .get(k.saturating_sub(1) as usize)
             .cloned()
             .unwrap_or(ValueTy::Var(k)),
-        ValueTy::Con(n, args) => ValueTy::Con(
+        ValueTy::Con(n, owner, args) => ValueTy::Con(
             n,
+            owner,
             args.into_iter()
                 .map(|a| placeholders_resolved(a, scrutinee_args))
                 .collect(),
@@ -453,7 +455,7 @@ fn bind_pattern_vars(
         (ValueTy::Var(v), actual) if !matches!(actual, ValueTy::Var(w) if w == v) => {
             out.entry(*v).or_insert_with(|| actual.clone());
         }
-        (ValueTy::Con(pn, pa), ValueTy::Con(an, aa)) if pn == an && pa.len() == aa.len() => {
+        (ValueTy::Con(pn, _, pa), ValueTy::Con(an, _, aa)) if pn == an && pa.len() == aa.len() => {
             for (p, a) in pa.iter().zip(aa.iter()) {
                 bind_pattern_vars(p, a, out);
             }
@@ -462,7 +464,7 @@ fn bind_pattern_vars(
             bind_pattern_vars(pa, aa, out);
             bind_pattern_vars(pr, ar, out);
         }
-        (ValueTy::Con(pn, pa), ValueTy::Con(an, aa)) if pn == an && pa.len() == aa.len() => {
+        (ValueTy::Con(pn, _, pa), ValueTy::Con(an, _, aa)) if pn == an && pa.len() == aa.len() => {
             for (p, a) in pa.iter().zip(aa.iter()) {
                 bind_pattern_vars(p, a, out);
             }
@@ -480,12 +482,9 @@ fn subst_value_vars(t: &ValueTy, vars: &HashMap<crate::types::TypeVarId, ValueTy
             Some(bound) => bound.clone(),
             None => t.clone(),
         },
-        ValueTy::Con(n, args) => ValueTy::Con(
+        ValueTy::Con(n, owner, args) => ValueTy::Con(
             n.clone(),
-            args.iter().map(|a| subst_value_vars(a, vars)).collect(),
-        ),
-        ValueTy::Con(n, args) => ValueTy::Con(
-            n.clone(),
+            *owner,
             args.iter().map(|a| subst_value_vars(a, vars)).collect(),
         ),
         ValueTy::TyConApp(f, args) => {
@@ -506,7 +505,9 @@ fn subst_value_vars(t: &ValueTy, vars: &HashMap<crate::types::TypeVarId, ValueTy
 /// a frozen `Array i e`.
 fn starray_handle_types(env: &TypeEnv, t: Option<&ValueTy>) -> (ValueTy, ValueTy) {
     let args = match t {
-        Some(ValueTy::Con(name, args)) if name.is(env, "STArray") && args.len() == 3 => Some(args),
+        Some(ValueTy::Con(name, _, args)) if name.is(env, "STArray") && args.len() == 3 => {
+            Some(args)
+        }
         _ => None,
     };
     let index = args
@@ -713,7 +714,7 @@ fn pin_ret_head_types(
         return (arg_tys.to_vec(), ret_tys.to_vec());
     };
     let repl = match exp {
-        ValueTy::Con(c, _) => ValueTy::Con(c.clone(), vec![]),
+        ValueTy::Con(c, c_owner, _) => ValueTy::Con(c.clone(), *c_owner, vec![]),
         _ => return (arg_tys.to_vec(), ret_tys.to_vec()),
     };
     let Some(ValueTy::TyConApp(hv, _)) = ret_tys.first() else {
@@ -742,7 +743,7 @@ fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
             let args: Vec<ValueTy> = args.iter().map(|a| subst_tycon_head(a, hv, repl)).collect();
             if *f == hv {
                 match repl {
-                    ValueTy::Con(c, _) => ValueTy::Con(c.clone(), args),
+                    ValueTy::Con(c, c_owner, _) => ValueTy::Con(c.clone(), *c_owner, args),
                     _ => ValueTy::TyConApp(*f, args),
                 }
             } else {
@@ -752,12 +753,9 @@ fn subst_tycon_head(t: &ValueTy, hv: u32, repl: &ValueTy) -> ValueTy {
         ValueTy::Thunk(a, r) => {
             ValueTy::thunk(subst_tycon_head(a, hv, repl), subst_tycon_head(r, hv, repl))
         }
-        ValueTy::Con(n, a) => ValueTy::Con(
+        ValueTy::Con(n, owner, a) => ValueTy::Con(
             n.clone(),
-            a.iter().map(|x| subst_tycon_head(x, hv, repl)).collect(),
-        ),
-        ValueTy::Con(n, a) => ValueTy::Con(
-            n.clone(),
+            *owner,
             a.iter().map(|x| subst_tycon_head(x, hv, repl)).collect(),
         ),
         other => other.clone(),
@@ -1227,7 +1225,13 @@ impl<'a> Lowerer<'a> {
         // a constructor application — and the target is whatever the position
         // names, or `Integer` when nothing pinned it (§4.3.4's first default).
         let exact = self.emit_integer_constructor(v);
-        let target = expected.unwrap_or_else(|| ValueTy::Con(self.env.intern("Integer"), vec![]));
+        let target = expected.unwrap_or_else(|| {
+            ValueTy::Con(
+                self.env.intern("Integer"),
+                self.env.builtin_owner("Integer"),
+                vec![],
+            )
+        });
         let dst = self.fresh_value_reg();
         self.emit_value(ValueInstr::ValueFromInteger {
             dst,
@@ -1342,10 +1346,11 @@ impl<'a> Lowerer<'a> {
             crate::ir::ValueTyTag::Integer
         } else if self.env.instance_key_is_buffer(ty_name) {
             crate::ir::ValueTyTag::Buffer
-        } else if self
-            .env
-            .is_int_ty(&ValueTy::Con(self.env.intern(ty_name), Vec::new()))
-        {
+        } else if self.env.is_int_ty(&ValueTy::Con(
+            self.env.intern(&ty_name),
+            self.env.tycon_owner_in(&ty_name, self.module),
+            Vec::new(),
+        )) {
             crate::ir::ValueTyTag::Int
         } else {
             crate::ir::ValueTyTag::Double
@@ -1411,7 +1416,7 @@ impl<'a> Lowerer<'a> {
         let target = match expected {
             Some(t) => match &t {
                 b if b.is_buffer(self.env) => t,
-                ValueTy::Con(n, _) if n.is(&self.env, "Ratio") => t,
+                ValueTy::Con(n, _, _) if n.is(&self.env, "Ratio") => t,
                 _ => ValueTy::double_ty(&self.env),
             },
             None => ValueTy::double_ty(&self.env),
@@ -1421,11 +1426,16 @@ impl<'a> Lowerer<'a> {
         // and a scalar target (Double, Buffer) uses `Integer` — those instance
         // fields are `Integer` in Haskell 2010 §9.5.
         let field = match &target {
-            ValueTy::Con(_, args) => args
-                .first()
-                .cloned()
-                .unwrap_or(ValueTy::Con(self.env.intern("Integer"), vec![])),
-            _ => ValueTy::Con(self.env.intern("Integer"), vec![]),
+            ValueTy::Con(_, _, args) => args.first().cloned().unwrap_or(ValueTy::Con(
+                self.env.intern("Integer"),
+                self.env.builtin_owner("Integer"),
+                vec![],
+            )),
+            _ => ValueTy::Con(
+                self.env.intern("Integer"),
+                self.env.builtin_owner("Integer"),
+                vec![],
+            ),
         };
         // A `Double` target needs NO ratio at all: the literal IS `D# 1.0##`
         // (GHC 9.10.3 measures `main = print (1.0 :: Double)` as exactly that,
@@ -1459,7 +1469,7 @@ impl<'a> Lowerer<'a> {
         // the payload is the result. Returning the record directly is what makes
         // `numerator (0.1 :: Ratio Integer)` see `1 % 10` rather than a rounded
         // `f64` (a `Double` here faulted at run time).
-        if matches!(&target, ValueTy::Con(n, _) if n.is(&self.env, "Ratio")) {
+        if matches!(&target, ValueTy::Con(n, _, _) if n.is(&self.env, "Ratio")) {
             return Ok((payload, target));
         }
         // Every other target is a genuine CONVERSION: `fromRational` is an
@@ -1976,23 +1986,34 @@ impl<'a> Lowerer<'a> {
     fn finish_st_effect(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
         (
             effect,
-            ValueTy::Con(
-                self.env.intern("ST"),
-                vec![ValueTy::unit_ty(&self.env), payload],
-            ),
+            ValueTy::builtin_ty(&self.env, "ST", vec![ValueTy::unit_ty(&self.env), payload]),
         )
     }
 
     /// Type an STM effect as `STM a`. `STM` is a newtype, so the effect
     /// register already IS the value. Mirrors [`Self::finish_st_effect`].
     fn finish_stm(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
-        (effect, ValueTy::Con(self.env.intern("STM"), vec![payload]))
+        (
+            effect,
+            ValueTy::Con(
+                self.env.intern("STM"),
+                self.env.builtin_owner("STM"),
+                vec![payload],
+            ),
+        )
     }
 
     /// Type an effect as `IO a`. `IO` is a newtype, so — exactly as with `ST`
     /// — no wrapper node is built and the effect register is the `IO` value.
     fn finish_io(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
-        (effect, ValueTy::Con(self.env.intern("IO"), vec![payload]))
+        (
+            effect,
+            ValueTy::Con(
+                self.env.intern("IO"),
+                self.env.builtin_owner("IO"),
+                vec![payload],
+            ),
+        )
     }
 
     /// Lower `runSTArray (fn s -> body)` — the freezing sibling of `runST`.
@@ -2040,10 +2061,10 @@ impl<'a> Lowerer<'a> {
         // (a `Double` element is the value track's scalar), but the ARRAY — and
         // so its index — must survive.
         let frozen = match payload {
-            ValueTy::Con(name, args) if name.is(self.env, "Array") && args.len() == 2 => {
+            ValueTy::Con(name, _, args) if name.is(self.env, "Array") && args.len() == 2 => {
                 let index = args[0].clone();
                 let elem = args[1].clone();
-                ValueTy::Con(self.env.intern("Array"), vec![index, elem])
+                ValueTy::builtin_ty(&self.env, "Array", vec![index, elem])
             }
             other => other,
         };
@@ -2126,8 +2147,9 @@ impl<'a> Lowerer<'a> {
                     .cloned()
                     .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
             };
-            let payload = ValueTy::Con(
-                self.env.intern("STBuffer"),
+            let payload = ValueTy::builtin_ty(
+                &self.env,
+                "STBuffer",
                 vec![ValueTy::unit_ty(&self.env), elem],
             );
             let effect = self.fresh_value_reg();
@@ -2139,16 +2161,25 @@ impl<'a> Lowerer<'a> {
             return Ok(self.finish_st_effect(effect, payload));
         }
         let payload = if allocates {
-            ValueTy::Con(
-                self.env.intern("STArray"),
+            ValueTy::builtin_ty(
+                &self.env,
+                "STArray",
                 vec![ValueTy::unit_ty(&self.env), index.clone(), elem],
             )
         } else if matches!(op, ValueEffectOp::ReadArrayFlat) {
             elem
         } else if matches!(op, ValueEffectOp::GetArrayBounds) {
-            ValueTy::Con(self.env.intern("Tuple2"), vec![index.clone(), index])
+            ValueTy::Con(
+                self.env.intern("Tuple2"),
+                self.env.builtin_owner("Tuple2"),
+                vec![index.clone(), index],
+            )
         } else if matches!(op, ValueEffectOp::GetArrayElems) {
-            ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem])
+            ValueTy::Con(
+                self.env.intern(crate::types::ty::LIST_TY),
+                self.env.builtin_owner(crate::types::ty::LIST_TY),
+                vec![elem],
+            )
         } else {
             // `writeArrayFlat` / `modifyArrayFlat`.
             ValueTy::unit_ty(&self.env)
@@ -2563,7 +2594,7 @@ impl<'a> Lowerer<'a> {
     fn note_container(&mut self, vty: &ValueTy) {
         if matches!(
             vty,
-            ValueTy::Con(name, _) if [crate::types::ty::LIST_TY, "Map", "Set", "Array"].contains(&&*name.as_str(&self.env))
+            ValueTy::Con(name, _, _) if [crate::types::ty::LIST_TY, "Map", "Set", "Array"].contains(&&*name.as_str(&self.env))
         ) {
             self.container_tys.push(vty.clone());
         }
@@ -2694,7 +2725,12 @@ impl<'a> Lowerer<'a> {
                             ValueTy::Var(v)
                         })
                         .collect::<Vec<_>>();
-                    Some(ValueTy::Con(self.env.intern(&rec_candidates[0]), args))
+                    let rec_name0 = rec_candidates[0].clone();
+                    Some(ValueTy::Con(
+                        self.env.intern(&rec_name0),
+                        self.env.tycon_owner_in(&rec_name0, self.module),
+                        args,
+                    ))
                 } else {
                     None
                 };
@@ -2708,7 +2744,7 @@ impl<'a> Lowerer<'a> {
                 // inlined instance bodies. Mismatch/unknown → keep the fresh
                 // args (the record's own lowering stays as before).
                 let rec_expected = match (&rec_expected, expected) {
-                    (Some(ValueTy::Con(rname, rargs)), Some(exp)) => {
+                    (Some(ValueTy::Con(rname, rname_owner, rargs)), Some(exp)) => {
                         let fty = self
                             .data_of(&rname.as_str(&self.env))
                             .and_then(|info| info.field_named(field))
@@ -2735,7 +2771,7 @@ impl<'a> Lowerer<'a> {
                             }
                         });
                         match bound {
-                            Some(args) => Some(ValueTy::Con(rname.clone(), args)),
+                            Some(args) => Some(ValueTy::Con(rname.clone(), *rname_owner, args)),
                             None => rec_expected,
                         }
                     }
@@ -2754,7 +2790,7 @@ impl<'a> Lowerer<'a> {
                 // sent every record through the unwrap path (`Tuple2` reported
                 // "unknown newtype `Tuple2`"). A name that is NOT a newtype falls
                 // through to the ordinary projection below.
-                if let ValueTy::Con(nw, args) = &rec_vty {
+                if let ValueTy::Con(nw, _, args) = &rec_vty {
                     if let Some(info) = self.env.newtype_info(&nw.as_str(&self.env)).cloned() {
                         if info.field.as_deref() != Some(field.as_str()) {
                             return Err(CompileError::Type {
@@ -2792,14 +2828,14 @@ impl<'a> Lowerer<'a> {
                     // Every constructor application is the one `Con` shape: a
                     // builtin record (`Tuple2 a b`) names its type the same way a
                     // declared one does.
-                    ValueTy::Con(n, _) => n.clone(),
+                    ValueTy::Con(n, _, _) => n.clone(),
                     // An unresolved record (a lambda parameter typed
                     // structurally, e.g. `p` of the swap lambda `fn p -> Tuple2 {
                     // first: p.second, … }`): the field name uniquely identifies
                     // the record type (`first`/`second` → `Tuple2`) — use the
                     // threaded candidate.
                     ValueTy::Var(_) => match &rec_expected {
-                        Some(ValueTy::Con(n, _)) => n.clone(),
+                        Some(ValueTy::Con(n, _, _)) => n.clone(),
                         _ => {
                             return Err(CompileError::Type {
                                 msg: "field projection requires a record value".into(),
@@ -2852,9 +2888,9 @@ impl<'a> Lowerer<'a> {
                 // concrete monad, not placeholder ids.
                 let field_ty = &ctors[0].fields[field_index].ty;
                 let rec_args: Option<Vec<ValueTy>> = match &rec_vty {
-                    ValueTy::Con(_, args) if !args.is_empty() => Some(args.clone()),
+                    ValueTy::Con(_, _, args) if !args.is_empty() => Some(args.clone()),
                     ValueTy::Var(_) => match &rec_expected {
-                        Some(ValueTy::Con(_, args)) => Some(args.clone()),
+                        Some(ValueTy::Con(_, _, args)) => Some(args.clone()),
                         _ => None,
                     },
                     _ => None,
@@ -2876,7 +2912,7 @@ impl<'a> Lowerer<'a> {
                     // Every constructor application is the one `Con` shape: a
                     // builtin record (`Tuple2 a b`) names its type the same way a
                     // declared one does.
-                    ValueTy::Con(n, _) => n.clone(),
+                    ValueTy::Con(n, _, _) => n.clone(),
                     _ => {
                         return Err(CompileError::Type {
                             msg: "field update requires a data record".into(),
@@ -2942,7 +2978,11 @@ impl<'a> Lowerer<'a> {
                             let v = self.next_tyvar;
                             self.next_tyvar += arity as u32;
                             let args = (0..arity).map(|k| ValueTy::Var(v + k as u32)).collect();
-                            Some(ValueTy::Con(self.env.intern(&wrapper), args))
+                            Some(ValueTy::Con(
+                                self.env.intern(&&wrapper),
+                                self.env.tycon_owner_in(&&wrapper, self.module),
+                                args,
+                            ))
                         }
                         _ => None,
                     });
@@ -2988,7 +3028,11 @@ impl<'a> Lowerer<'a> {
                         let v = self.next_tyvar;
                         self.next_tyvar += arity as u32;
                         let args = (0..arity).map(|k| ValueTy::Var(v + k as u32)).collect();
-                        Some(ValueTy::Con(self.env.intern(n), args))
+                        Some(ValueTy::Con(
+                            self.env.intern(&n),
+                            self.env.tycon_owner_in(&n, self.module),
+                            args,
+                        ))
                     }
                     None => None,
                 });
@@ -3013,7 +3057,7 @@ impl<'a> Lowerer<'a> {
                 // which is why `runST` reported a phantom-`s` escape instead.
                 if let Some((wrapper, inner_pat)) = self.irrefutable_newtype_arm(arms) {
                     let wrapper_args: Vec<ValueTy> = match &scrutinee_vty {
-                        ValueTy::Con(_, a) => a.clone(),
+                        ValueTy::Con(_, _, a) => a.clone(),
                         _ => Vec::new(),
                     };
                     let inner_ty = self
@@ -3081,7 +3125,7 @@ impl<'a> Lowerer<'a> {
                     // report `` `Array` is not a sum type ``. The constructor
                     // `(,)` declares `Tuple2`, and that is the shape the arm
                     // needs.
-                    ValueTy::Con(n, _) => {
+                    ValueTy::Con(n, _, _) => {
                         let name = n.as_str(&self.env);
                         let has_ctor_arms = arms
                             .iter()
@@ -3202,7 +3246,7 @@ impl<'a> Lowerer<'a> {
                     .map(|(n, o)| self.env.type_ctor_arity_in(n, *o).is_some())
                     .unwrap_or(false);
                 let scrutinee_args: Vec<ValueTy> = match &scrutinee_vty {
-                    ValueTy::Con(_, args) if !args.is_empty() => args.clone(),
+                    ValueTy::Con(_, _, args) if !args.is_empty() => args.clone(),
                     _ if is_builtin_sum => self.builtin_sum_scrutinee_args(scrutinee),
                     _ => vec![],
                 };
@@ -3498,10 +3542,10 @@ impl<'a> Lowerer<'a> {
                             });
                         }
                         let ret_ty = match &arg_vty {
-                            ValueTy::Con(_, args) if !args.is_empty() => {
+                            ValueTy::Con(_, _, args) if !args.is_empty() => {
                                 crate::types::infer::substitute_field_params(&fty, args)
                             }
-                            ValueTy::Con(_, args) if !args.is_empty() => {
+                            ValueTy::Con(_, _, args) if !args.is_empty() => {
                                 crate::types::infer::substitute_field_params(&fty, args)
                             }
                             _ => fty,
@@ -3717,7 +3761,11 @@ impl<'a> Lowerer<'a> {
                         arg_regs.push(r);
                     }
                     if name == "newTVar" {
-                        payload = ValueTy::Con(self.env.intern("TVar"), vec![payload]);
+                        payload = ValueTy::Con(
+                            self.env.intern("TVar"),
+                            self.env.builtin_owner("TVar"),
+                            vec![payload],
+                        );
                     }
                     if name == "writeTVar" {
                         payload = ValueTy::unit_ty(&self.env);
@@ -3741,7 +3789,7 @@ impl<'a> Lowerer<'a> {
                     let (ra, ta) = self.lower_value(&call_args[0])?;
                     let (rb, _) = self.lower_value(&call_args[1])?;
                     let payload = match &ta {
-                        ValueTy::Con(n, args) if n.is(&self.env, "STM") && args.len() == 1 => {
+                        ValueTy::Con(n, _, args) if n.is(&self.env, "STM") && args.len() == 1 => {
                             args[0].clone()
                         }
                         _ => ValueTy::unit_ty(&self.env),
@@ -3782,7 +3830,7 @@ impl<'a> Lowerer<'a> {
                     }
                     let (r, ty) = self.lower_value(&call_args[0])?;
                     let payload = match &ty {
-                        ValueTy::Con(n, args) if n.is(&self.env, "STM") && args.len() == 1 => {
+                        ValueTy::Con(n, _, args) if n.is(&self.env, "STM") && args.len() == 1 => {
                             args[0].clone()
                         }
                         _ => ValueTy::unit_ty(&self.env),
@@ -3839,8 +3887,9 @@ impl<'a> Lowerer<'a> {
                             });
                             return Ok(self.finish_st_effect(
                                 init,
-                                ValueTy::Con(
-                                    self.env.intern("STRef"),
+                                ValueTy::builtin_ty(
+                                    &self.env,
+                                    "STRef",
                                     vec![ValueTy::unit_ty(&self.env), ty],
                                 ),
                             ));
@@ -3848,7 +3897,7 @@ impl<'a> Lowerer<'a> {
                         ValueEffectOp::ReadStRef => {
                             let (r, ty) = self.lower_value(&call_args[0])?;
                             let elem = match &ty {
-                                ValueTy::Con(n, args)
+                                ValueTy::Con(n, _, args)
                                     if n.is(&self.env, "STRef") && args.len() == 2 =>
                                 {
                                     args[1].clone()
@@ -3954,18 +4003,22 @@ impl<'a> Lowerer<'a> {
                                 .and_then(|t| self.env.list_type_args(t))
                                 .and_then(|inner| inner.first().cloned())
                                 .unwrap_or(ValueTy::double_ty(&self.env));
-                            ValueTy::Con(self.env.intern("InputStream"), vec![elem])
+                            ValueTy::Con(
+                                self.env.intern("InputStream"),
+                                self.env.builtin_owner("InputStream"),
+                                vec![elem],
+                            )
                         }
                         ValueEffectOp::StreamToList => {
                             let elem = match arg_tys.first() {
-                                Some(ValueTy::Con(n, a))
+                                Some(ValueTy::Con(n, _, a))
                                     if n.is(&self.env, "InputStream") && !a.is_empty() =>
                                 {
                                     a[0].clone()
                                 }
                                 _ => ValueTy::double_ty(&self.env),
                             };
-                            ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem])
+                            ValueTy::builtin_ty(&self.env, crate::types::ty::LIST_TY, vec![elem])
                         }
                         _ => ValueTy::unit_ty(&self.env),
                     };
@@ -3976,7 +4029,14 @@ impl<'a> Lowerer<'a> {
                         args: arg_regs,
                     });
                     let rec = effect;
-                    return Ok((rec, ValueTy::Con(self.env.intern("IO"), vec![payload])));
+                    return Ok((
+                        rec,
+                        ValueTy::Con(
+                            self.env.intern("IO"),
+                            self.env.builtin_owner("IO"),
+                            vec![payload],
+                        ),
+                    ));
                 }
                 // The remaining io-streams operations (`read`, `atEnd`,
                 // `unread`, `connect`, `makeInputStream`, `makeOutputStream`).
@@ -4024,13 +4084,22 @@ impl<'a> Lowerer<'a> {
                         let v = self.next_tyvar;
                         self.next_tyvar += 1;
                         let elem = ValueTy::Var(v);
-                        let maybe_elem = ValueTy::Con(self.env.intern("Maybe"), vec![elem.clone()]);
-                        let io_void =
-                            ValueTy::Con(self.env.intern("IO"), vec![ValueTy::unit_ty(&self.env)]);
+                        let maybe_elem = ValueTy::Con(
+                            self.env.intern("Maybe"),
+                            self.env.builtin_owner("Maybe"),
+                            vec![elem.clone()],
+                        );
+                        let io_void = ValueTy::Con(
+                            self.env.intern("IO"),
+                            self.env.builtin_owner("IO"),
+                            vec![ValueTy::unit_ty(&self.env)],
+                        );
                         let expected = match op {
-                            ValueEffectOp::StreamMakeInput => {
-                                ValueTy::Con(self.env.intern("IO"), vec![maybe_elem])
-                            }
+                            ValueEffectOp::StreamMakeInput => ValueTy::Con(
+                                self.env.intern("IO"),
+                                self.env.builtin_owner("IO"),
+                                vec![maybe_elem],
+                            ),
                             _ => ValueTy::thunk(maybe_elem, io_void),
                         };
                         let (r, _) = self.lower_value_expected(&call_args[0], Some(&expected))?;
@@ -4045,8 +4114,19 @@ impl<'a> Lowerer<'a> {
                             ValueEffectOp::StreamMakeInput => "InputStream",
                             _ => "OutputStream",
                         };
-                        let payload = ValueTy::Con(self.env.intern(name), vec![elem]);
-                        return Ok((rec, ValueTy::Con(self.env.intern("IO"), vec![payload])));
+                        let payload = ValueTy::Con(
+                            self.env.intern(&name),
+                            self.env.tycon_owner_in(&name, self.module),
+                            vec![elem],
+                        );
+                        return Ok((
+                            rec,
+                            ValueTy::Con(
+                                self.env.intern("IO"),
+                                self.env.builtin_owner("IO"),
+                                vec![payload],
+                            ),
+                        ));
                     }
                     let mut arg_regs = Vec::with_capacity(arity);
                     let mut arg_tys = Vec::with_capacity(arity);
@@ -4058,7 +4138,7 @@ impl<'a> Lowerer<'a> {
                     // The stream element type when the lowered operand reveals
                     // it; the runtime's numeric value type otherwise.
                     let elem = arg_tys.first().and_then(|ty| match ty {
-                        ValueTy::Con(n, args)
+                        ValueTy::Con(n, _, args)
                             if n.is(&self.env, "InputStream")
                                 || n.is(&self.env, "OutputStream") =>
                         {
@@ -4067,8 +4147,9 @@ impl<'a> Lowerer<'a> {
                         _ => None,
                     });
                     let payload = match op {
-                        ValueEffectOp::StreamRead => ValueTy::Con(
-                            self.env.intern("Maybe"),
+                        ValueEffectOp::StreamRead => ValueTy::builtin_ty(
+                            &self.env,
+                            "Maybe",
                             vec![elem.unwrap_or(ValueTy::double_ty(&self.env))],
                         ),
                         ValueEffectOp::StreamAtEnd => ValueTy::bool_ty(&self.env),
@@ -4081,7 +4162,14 @@ impl<'a> Lowerer<'a> {
                         args: arg_regs,
                     });
                     let rec = effect;
-                    return Ok((rec, ValueTy::Con(self.env.intern("IO"), vec![payload])));
+                    return Ok((
+                        rec,
+                        ValueTy::Con(
+                            self.env.intern("IO"),
+                            self.env.builtin_owner("IO"),
+                            vec![payload],
+                        ),
+                    ));
                 }
                 // `smooth sig ms sr` — one-pole smoothing over a Buffer.
                 //
@@ -4430,9 +4518,11 @@ impl<'a> Lowerer<'a> {
                             }),
                         ) {
                             ("map", Some(elem)) => elem,
-                            ("concatMap", Some(elem)) => {
-                                ValueTy::Con(self.env.intern(crate::types::ty::LIST_TY), vec![elem])
-                            }
+                            ("concatMap", Some(elem)) => ValueTy::Con(
+                                self.env.intern(crate::types::ty::LIST_TY),
+                                self.env.builtin_owner(crate::types::ty::LIST_TY),
+                                vec![elem],
+                            ),
                             _ => self.fresh_sig_var(),
                         };
                         let fexp = ValueTy::thunk(elem.clone(), ret.clone());
@@ -4574,7 +4664,7 @@ impl<'a> Lowerer<'a> {
                     // Type arguments from the outer expectation, when it names
                     // this type — the same rule the positional path uses.
                     let rec_args: Option<Vec<ValueTy>> = match expected {
-                        Some(ValueTy::Con(n, a)) if n.is(self.env, &ty_name) => Some(a.clone()),
+                        Some(ValueTy::Con(n, _, a)) if n.is(self.env, &ty_name) => Some(a.clone()),
                         _ => None,
                     };
                     let mut field_regs = Vec::with_capacity(call_args.len());
@@ -4623,9 +4713,14 @@ impl<'a> Lowerer<'a> {
                         payload: field_regs,
                     });
                     let ret = match rec_args {
-                        Some(a) if !a.is_empty() => ValueTy::Con(self.env.intern(&ty_name), a),
+                        Some(a) if !a.is_empty() => ValueTy::Con(
+                            self.env.intern(&&ty_name),
+                            self.env.tycon_owner_in(&&ty_name, self.module),
+                            a,
+                        ),
                         _ => ValueTy::Con(
                             self.env.intern(&ty_name),
+                            self.env.tycon_owner_in(&ty_name, self.module),
                             record_args_from_fields(&fields, &field_tys),
                         ),
                     };
@@ -4715,7 +4810,14 @@ impl<'a> Lowerer<'a> {
                             .collect();
                         record_args_from_fields(&fields, &payload_tys)
                     };
-                    return Ok((dst, ValueTy::Con(self.env.intern(&sum_name), arg_tys)));
+                    return Ok((
+                        dst,
+                        ValueTy::Con(
+                            self.env.intern(&&sum_name),
+                            self.env.tycon_owner_in(&&sum_name, self.module),
+                            arg_tys,
+                        ),
+                    ));
                 }
                 // Newtype constructor: `Hz 440.0` wraps its single argument.
                 if self.env.newtype_of_ctor(name).is_some() {
@@ -4916,10 +5018,10 @@ impl<'a> Lowerer<'a> {
                                         // `m b` at `m := Maybe` is `Maybe b`:
                                         // every argument of the application
                                         // belongs to the constructor.
-                                        Some(ValueTy::Con(h, rem)) => {
+                                        Some(ValueTy::Con(h, h_owner, rem)) => {
                                             let mut all = rem;
                                             all.extend(args.iter().cloned());
-                                            Some(ValueTy::Con(h, all))
+                                            Some(ValueTy::Con(h, h_owner, all))
                                         }
                                         Some(other) => Some(other),
                                         // No dictionary in scope: keep the
@@ -5025,7 +5127,11 @@ impl<'a> Lowerer<'a> {
                                             span: *span,
                                         });
                                     }
-                                    ValueTy::Con(self.env.intern("Integer"), Vec::new())
+                                    ValueTy::Con(
+                                        self.env.intern("Integer"),
+                                        self.env.builtin_owner("Integer"),
+                                        Vec::new(),
+                                    )
                                 }
                             };
                             let cv_var = self.next_tyvar;
@@ -5786,7 +5892,7 @@ impl<'a> Lowerer<'a> {
                         // head's args (`m`) from the expected's leading args,
                         // the remaining class-var slots freshened.
                         let container_expected: Option<ValueTy> = match &expected {
-                            Some(ValueTy::Con(c, args)) => {
+                            Some(ValueTy::Con(c, _, args)) => {
                                 let inst = self.env.instance_of(
                                     &class_name,
                                     &c.as_str(&self.env),
@@ -5802,12 +5908,14 @@ impl<'a> Lowerer<'a> {
                                             self.next_tyvar += 1;
                                             cargs.push(ValueTy::Var(v));
                                         }
-                                        Some(match expected {
-                                            Some(ValueTy::Con(..)) => {
-                                                ValueTy::Con(c.clone(), cargs)
+                                        let c_owner = match &expected {
+                                            Some(ValueTy::Con(_, o, _)) if *o != 0 => *o,
+                                            _ => {
+                                                let cname = c.as_str(&self.env);
+                                                self.env.builtin_owner(&cname)
                                             }
-                                            _ => ValueTy::Con(c.clone(), cargs),
-                                        })
+                                        };
+                                        Some(ValueTy::Con(c.clone(), c_owner, cargs))
                                     }
                                     None => None,
                                 }
@@ -5823,7 +5931,7 @@ impl<'a> Lowerer<'a> {
                         // Constraint instance: bind head args from the
                         // container's LEADING args and discharge the
                         // constraints before resolving the constructor.
-                        if let ValueTy::Con(c, _) = &container_vty {
+                        if let ValueTy::Con(c, _, _) = &container_vty {
                             self.bind_head_args_and_discharge(
                                 &class_name,
                                 &c.as_str(&self.env),
@@ -5832,7 +5940,7 @@ impl<'a> Lowerer<'a> {
                             )?;
                         }
                         let ctor = match &container_vty {
-                            ValueTy::Con(c, _) => c.clone(),
+                            ValueTy::Con(c, _, _) => c.clone(),
                             _ => {
                                 return Err(CompileError::Type {
                                     msg: format!(
@@ -5986,9 +6094,13 @@ impl<'a> Lowerer<'a> {
                         // inlining is at `ctor`, and two call sites at different
                         // containers of the same class are different inlinings
                         // (same reason as `method_lifting_key`).
+                        let ctor_name = self.env.name_of(ctor);
                         let key = (
                             class_name.clone(),
-                            crate::dicts::type_id(self.env, &ValueTy::Con(ctor, Vec::new())),
+                            crate::dicts::type_id(
+                                self.env,
+                                &ValueTy::Con(ctor, self.env.builtin_owner(&ctor_name), Vec::new()),
+                            ),
                             name.to_string(),
                         );
                         if self.method_lifting.contains(&key) {
@@ -6038,16 +6150,24 @@ impl<'a> Lowerer<'a> {
                 // constant → `BuiltinSpec.params`, a `?name`/param ref →
                 // `param_bindings` (pushed via `set_param` before `process`).
                 // The `Algorithm` stays a pure function over its baked params.
-                let host_symbol = self.lookup(name, self.module).and_then(|d| match d {
-                    Decl::Foreign { body, .. } => body.host_symbol().map(str::to_string),
-                    _ => None,
-                });
-                if let (Some(symbol), Some(fsig)) = (
-                    host_symbol,
-                    self.env.foreign_sig(name, self.module).cloned(),
-                ) {
+                let foreign = self
+                    .lookup(name, self.module)
+                    .cloned()
+                    .and_then(|d| match d {
+                        Decl::Foreign { body, sig, .. } => {
+                            let o = self
+                                .env
+                                .value_decl(name, self.module)
+                                .map(|(o, _)| o)
+                                .unwrap_or(self.module);
+                            body.host_symbol()
+                                .map(|symbol| (o, symbol.to_string(), sig))
+                        }
+                        _ => None,
+                    });
+                if let Some((fowner, symbol, fsig)) = foreign {
                     if let Some(sig) =
-                        crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, self.module)
+                        crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, fowner)
                     {
                         let mut param_values = Vec::new();
                         let mut param_bindings = Vec::new();
@@ -6147,7 +6267,10 @@ impl<'a> Lowerer<'a> {
                                     param_values.push(v);
                                     pos += 1;
                                 }
-                                (crate::types::ffi::FfiSlot::Record, ValueTy::Con(rec_ty, _)) => {
+                                (
+                                    crate::types::ffi::FfiSlot::Record,
+                                    ValueTy::Con(rec_ty, _, _),
+                                ) => {
                                     if pos >= call_args.len() {
                                         break;
                                     }
@@ -6429,7 +6552,11 @@ impl<'a> Lowerer<'a> {
                     let target = expected
                         .cloned()
                         .or_else(|| self.literal_instance(inner.span()))
-                        .unwrap_or(ValueTy::Con(self.env.intern("Integer"), vec![]));
+                        .unwrap_or(ValueTy::Con(
+                            self.env.intern("Integer"),
+                            self.env.builtin_owner("Integer"),
+                            vec![],
+                        ));
                     // A FIXED `Int` target is `I# (-n)` — the same constructor a
                     // positive literal gets, with the sign folded into the
                     // payload (GHC: `-7 :: Int` is `I# -7#`, not an `Integer`
@@ -6726,7 +6853,14 @@ impl<'a> Lowerer<'a> {
                     ctor: 0,
                     payload: vec![payload],
                 });
-                Ok((dst, ValueTy::Con(self.env.intern("Char"), Vec::new())))
+                Ok((
+                    dst,
+                    ValueTy::Con(
+                        self.env.intern("Char"),
+                        self.env.builtin_owner("Char"),
+                        Vec::new(),
+                    ),
+                ))
             }
             Expr::Let { decls, body, span } => {
                 // A bang binding forces its right-hand side AT the binding
@@ -7241,14 +7375,16 @@ impl<'a> Lowerer<'a> {
                         },
                     },
                 };
-                Ok(ValueTy::Con(
-                    self.env.intern(crate::types::ty::LIST_TY),
+                Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    crate::types::ty::LIST_TY,
                     vec![elem],
                 ))
             }
             "filter" => match args.get(1).and_then(|t| self.env.list_type_args(t)) {
-                Some(inner) => Ok(ValueTy::Con(
-                    self.env.intern(crate::types::ty::LIST_TY),
+                Some(inner) => Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    crate::types::ty::LIST_TY,
                     inner.clone(),
                 )),
                 _ => Err(CompileError::Type {
@@ -7257,8 +7393,9 @@ impl<'a> Lowerer<'a> {
                 }),
             },
             "tail" => match args.first().and_then(|t| self.env.list_type_args(t)) {
-                Some(inner) => Ok(ValueTy::Con(
-                    self.env.intern(crate::types::ty::LIST_TY),
+                Some(inner) => Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    crate::types::ty::LIST_TY,
                     inner.clone(),
                 )),
                 _ => Err(CompileError::Type {
@@ -7274,7 +7411,11 @@ impl<'a> Lowerer<'a> {
                         .unwrap_or(ValueTy::double_ty(&self.env)),
                     _ => ValueTy::double_ty(&self.env),
                 };
-                Ok(ValueTy::Con(self.env.intern("Maybe"), vec![elem]))
+                Ok(ValueTy::Con(
+                    self.env.intern("Maybe"),
+                    self.env.builtin_owner("Maybe"),
+                    vec![elem],
+                ))
             }
             "length" => Ok(ValueTy::int_ty(&self.env)),
             "map" => {
@@ -7292,8 +7433,9 @@ impl<'a> Lowerer<'a> {
                         _ => ValueTy::double_ty(&self.env),
                     },
                 };
-                Ok(ValueTy::Con(
-                    self.env.intern(crate::types::ty::LIST_TY),
+                Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    crate::types::ty::LIST_TY,
                     vec![elem],
                 ))
             }
@@ -7311,14 +7453,16 @@ impl<'a> Lowerer<'a> {
                     .cloned()
                     .unwrap_or_else(|| ValueTy::double_ty(&self.env));
                 let elem = self.env.concat_map_result_elem(&closure_ty, source_elem);
-                Ok(ValueTy::Con(
-                    self.env.intern(crate::types::ty::LIST_TY),
+                Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    crate::types::ty::LIST_TY,
                     vec![elem],
                 ))
             }
             "__append_list" => match args.first().and_then(|t| self.env.list_type_args(t)) {
-                Some(inner) => Ok(ValueTy::Con(
-                    self.env.intern(crate::types::ty::LIST_TY),
+                Some(inner) => Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    crate::types::ty::LIST_TY,
                     inner.clone(),
                 )),
                 _ => Err(CompileError::Type {
@@ -7337,8 +7481,9 @@ impl<'a> Lowerer<'a> {
                     .get(1)
                     .and_then(|t| self.env.list_type_args(t))
                     .and_then(|i| i.first().cloned());
-                Ok(ValueTy::Con(
-                    self.env.intern("Array"),
+                Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    "Array",
                     vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
                 ))
             }
@@ -7359,8 +7504,9 @@ impl<'a> Lowerer<'a> {
                     .and_then(|t| self.env.list_type_args(t))
                     .and_then(|i| i.first())
                     .map(|first| self.env.pair_second_ty(Some(first)));
-                Ok(ValueTy::Con(
-                    self.env.intern("Array"),
+                Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    "Array",
                     vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
                 ))
             }
@@ -7368,20 +7514,23 @@ impl<'a> Lowerer<'a> {
                 // `(bounds, size, seed)` — the SEED is the third operand.
                 let index = self.env.pair_index_ty(args.first());
                 let elem = args.get(2).cloned();
-                Ok(ValueTy::Con(
-                    self.env.intern("Array"),
+                Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    "Array",
                     vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
                 ))
             }
             "arrayBounds" => {
                 let index = self.env.array_index_ty(args.first());
-                Ok(ValueTy::Con(
-                    self.env.intern("Tuple2"),
+                Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    "Tuple2",
                     vec![index.clone(), index],
                 ))
             }
-            "arrayElems" => Ok(ValueTy::Con(
-                self.env.intern(crate::types::ty::LIST_TY),
+            "arrayElems" => Ok(ValueTy::builtin_ty(
+                &self.env,
+                crate::types::ty::LIST_TY,
                 vec![self.env.array_elem_ty(args.first())],
             )),
             "arrayIndexFlat" | "arrayUpdate" | "arrayAccum" => {
@@ -7390,7 +7539,7 @@ impl<'a> Lowerer<'a> {
                 // it). `arrayIndexFlat` then reads its element type from the
                 // same checked array type.
                 let arr = match args.first() {
-                    Some(ty @ ValueTy::Con(name, _)) if name.is(self.env, "Array") => ty.clone(),
+                    Some(ty @ ValueTy::Con(name, _, _)) if name.is(self.env, "Array") => ty.clone(),
                     other => {
                         return Err(CompileError::Type {
                             msg: format!("{name} expects an Array, got {other:?}"),
@@ -7404,8 +7553,9 @@ impl<'a> Lowerer<'a> {
                     Ok(arr)
                 }
             }
-            "arrayFromBuffer" => Ok(ValueTy::Con(
-                self.env.intern("Array"),
+            "arrayFromBuffer" => Ok(ValueTy::builtin_ty(
+                &self.env,
+                "Array",
                 vec![ValueTy::int_ty(&self.env), ValueTy::double_ty(&self.env)],
             )),
             "bufferFromArray" => Ok(self.env.buffer_vty()),
@@ -7423,8 +7573,9 @@ impl<'a> Lowerer<'a> {
             // elements on the operand's own track), so a constrained definition
             // whose body is `range (arrayBounds a)` was rejected against its own
             // signature.
-            "listRange" => Ok(ValueTy::Con(
-                self.env.intern(crate::types::ty::LIST_TY),
+            "listRange" => Ok(ValueTy::builtin_ty(
+                &self.env,
+                crate::types::ty::LIST_TY,
                 vec![self.env.pair_index_ty(args.first())],
             )),
             // `arrayFromListChecked bounds rangeSize elems`: the element list is
@@ -7437,8 +7588,9 @@ impl<'a> Lowerer<'a> {
                     .get(2)
                     .and_then(|t| self.env.list_type_args(t))
                     .and_then(|i| i.first().cloned());
-                Ok(ValueTy::Con(
-                    self.env.intern("Array"),
+                Ok(ValueTy::builtin_ty(
+                    &self.env,
+                    "Array",
                     vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
                 ))
             }
@@ -7484,7 +7636,7 @@ impl<'a> Lowerer<'a> {
             None => (vec![], vec![]),
         };
         let concrete_args = match container_vty {
-            ValueTy::Con(_, a) => a.clone(),
+            ValueTy::Con(_, _, a) => a.clone(),
             _ => vec![],
         };
         if concrete_args.is_empty() && !head_args.is_empty() {
@@ -9135,8 +9287,9 @@ impl<'a> Lowerer<'a> {
                     args.iter().map(|a| self.instantiate_one(a, map)).collect(),
                 )
             }
-            ValueTy::Con(n, args) => ValueTy::Con(
+            ValueTy::Con(n, owner, args) => ValueTy::Con(
                 *n,
+                *owner,
                 args.iter().map(|a| self.instantiate_one(a, map)).collect(),
             ),
             ValueTy::Thunk(a, r) => {
@@ -11587,7 +11740,14 @@ impl<'a> Lowerer<'a> {
         // The result carries the wrapper APPLIED to the argument types its
         // field determined, so a signature's `Box Double` meets it.
         let args = self.env.newtype_args_from_field(&wrapper, &ft);
-        Ok((dst, ValueTy::Con(self.env.intern(&wrapper), args)))
+        Ok((
+            dst,
+            ValueTy::Con(
+                self.env.intern(&&wrapper),
+                self.env.tycon_owner_in(&&wrapper, self.module),
+                args,
+            ),
+        ))
     }
 
     /// Rebind a primitive method's INSTANCE from the caller's expectation.
@@ -11754,22 +11914,25 @@ impl<'a> Lowerer<'a> {
         let stdio = match name {
             "stdout" => Some((
                 crate::program::STDOUT_HANDLE,
-                ValueTy::Con(
-                    self.env.intern("OutputStream"),
+                ValueTy::builtin_ty(
+                    &self.env,
+                    "OutputStream",
                     vec![ValueTy::string_ty(&self.env)],
                 ),
             )),
             "stderr" => Some((
                 crate::program::STDERR_HANDLE,
-                ValueTy::Con(
-                    self.env.intern("OutputStream"),
+                ValueTy::builtin_ty(
+                    &self.env,
+                    "OutputStream",
                     vec![ValueTy::string_ty(&self.env)],
                 ),
             )),
             "stdin" => Some((
                 crate::program::STDIN_HANDLE,
-                ValueTy::Con(
-                    self.env.intern("InputStream"),
+                ValueTy::builtin_ty(
+                    &self.env,
+                    "InputStream",
                     vec![ValueTy::string_ty(&self.env)],
                 ),
             )),
@@ -11804,16 +11967,24 @@ impl<'a> Lowerer<'a> {
             self.emit_value(ValueInstr::ValueReadCell { dst, cell: idx });
             return Ok((dst, ty));
         }
-        let host_symbol = self.lookup(name, self.module).and_then(|d| match d {
-            Decl::Foreign { body, .. } => body.host_symbol().map(str::to_string),
-            _ => None,
-        });
-        if let (Some(symbol), Some(fsig)) = (
-            host_symbol,
-            self.env.foreign_sig(name, self.module).cloned(),
-        ) {
+        let foreign = self
+            .lookup(name, self.module)
+            .cloned()
+            .and_then(|d| match d {
+                Decl::Foreign { body, sig, .. } => {
+                    let o = self
+                        .env
+                        .value_decl(name, self.module)
+                        .map(|(o, _)| o)
+                        .unwrap_or(self.module);
+                    body.host_symbol()
+                        .map(|symbol| (o, symbol.to_string(), sig))
+                }
+                _ => None,
+            });
+        if let Some((fowner, symbol, fsig)) = foreign {
             if let Some(sig) =
-                crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, self.module)
+                crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, fowner)
             {
                 // NO "are all parameters buffers" test. A scalar parameter is
                 // ORDINARY partial application (`onepole 200.0 0.7` of
@@ -11902,6 +12073,7 @@ impl<'a> Lowerer<'a> {
                         dst,
                         ValueTy::Con(
                             self.env.intern(&sum_name),
+                            self.env.tycon_owner_in(&sum_name, self.module),
                             vec![{
                                 let v = self.next_tyvar;
                                 self.next_tyvar += 1;
@@ -11915,7 +12087,14 @@ impl<'a> Lowerer<'a> {
                     ctor: ctor_idx as u32,
                     payload: vec![],
                 });
-                return Ok((dst, ValueTy::Con(self.env.intern(&sum_name), vec![])));
+                return Ok((
+                    dst,
+                    ValueTy::Con(
+                        self.env.intern(&&sum_name),
+                        self.env.tycon_owner_in(&&sum_name, self.module),
+                        vec![],
+                    ),
+                ));
             }
             // A non-nullary constructor in value position is an ordinary CURRIED
             // function (Haskell 2010 §4.2.1): `Just :: a -> Maybe a`, so `g =
@@ -11982,9 +12161,17 @@ impl<'a> Lowerer<'a> {
                 let arity = self.m().type_ctor_arity(&rec_name).unwrap_or(0);
                 let arg: ValueTy = if arity == 0 {
                     if self.env.is_newtype(&rec_name) {
-                        ValueTy::Con(self.env.intern(&rec_name), vec![])
+                        ValueTy::Con(
+                            self.env.intern(&&rec_name),
+                            self.env.tycon_owner_in(&&rec_name, self.module),
+                            vec![],
+                        )
                     } else {
-                        ValueTy::Con(self.env.intern(&rec_name), vec![])
+                        ValueTy::Con(
+                            self.env.intern(&&rec_name),
+                            self.env.tycon_owner_in(&&rec_name, self.module),
+                            vec![],
+                        )
                     }
                 } else {
                     // The record's parameters are not fixed by the selector
@@ -11998,9 +12185,17 @@ impl<'a> Lowerer<'a> {
                         })
                         .collect();
                     if self.env.is_newtype(&rec_name) {
-                        ValueTy::Con(self.env.intern(&rec_name), args)
+                        ValueTy::Con(
+                            self.env.intern(&&rec_name),
+                            self.env.tycon_owner_in(&&rec_name, self.module),
+                            args,
+                        )
                     } else {
-                        ValueTy::Con(self.env.intern(&rec_name), args)
+                        ValueTy::Con(
+                            self.env.intern(&&rec_name),
+                            self.env.tycon_owner_in(&&rec_name, self.module),
+                            args,
+                        )
                     }
                 };
                 let param = format!("$selector_{name}_arg");
@@ -14124,9 +14319,20 @@ impl<'a> Lowerer<'a> {
         let frag = FragmentIr::blocks(
             std::mem::take(&mut self.value_blocks),
             {
-                let mut t = ValueTy::Con(self.env.intern("Buffer"), Vec::new());
+                let mut t = ValueTy::Con(
+                    self.env.intern("Buffer"),
+                    self.env.builtin_owner("Buffer"),
+                    Vec::new(),
+                );
                 for _ in 0..operands {
-                    t = ValueTy::thunk(ValueTy::Con(self.env.intern("Buffer"), Vec::new()), t);
+                    t = ValueTy::thunk(
+                        ValueTy::Con(
+                            self.env.intern("Buffer"),
+                            self.env.builtin_owner("Buffer"),
+                            Vec::new(),
+                        ),
+                        t,
+                    );
                 }
                 t
             },
@@ -14945,7 +15151,7 @@ impl<'a> Lowerer<'a> {
                     // unsubstituted variable and the projection reported
                     // "unknown identifier".
                     let wrapper_args: Vec<ValueTy> = match vty {
-                        ValueTy::Con(_, a) => a.clone(),
+                        ValueTy::Con(_, _, a) => a.clone(),
                         _ => Vec::new(),
                     };
                     let inner_ty = self
@@ -14953,7 +15159,7 @@ impl<'a> Lowerer<'a> {
                         .newtype_field_vty(name, &wrapper_args)
                         .unwrap_or(ValueTy::double_ty(&self.env));
                     let sub_args: Vec<ValueTy> = match &inner_ty {
-                        ValueTy::Con(_, a) => a.clone(),
+                        ValueTy::Con(_, _, a) => a.clone(),
                         _ => Vec::new(),
                     };
                     return self.lower_pattern_test(
@@ -14977,7 +15183,7 @@ impl<'a> Lowerer<'a> {
                 // (`Data(name, [])`) or an unbound wire falls back to the
                 // top-level recovered args.
                 let scrutinee_args: Vec<ValueTy> = match vty {
-                    ValueTy::Con(_, args) if !args.is_empty() => args.clone(),
+                    ValueTy::Con(_, _, args) if !args.is_empty() => args.clone(),
                     _ => top_args.to_vec(),
                 };
                 // A pattern variable is an ALIAS (`scrutinee.field`), so no
@@ -15073,7 +15279,7 @@ impl<'a> Lowerer<'a> {
                     // outer `[Maybe a]` typed `x` as a whole `Maybe`, and a
                     // method call on it then dispatched on the wrong type.
                     let sub_args: Vec<ValueTy> = match &pty {
-                        ValueTy::Con(_, a) => a.clone(),
+                        ValueTy::Con(_, _, a) => a.clone(),
                         _ => Vec::new(),
                     };
                     // A VARIABLE sub-pattern BINDS, it does not test: it is an
@@ -15403,7 +15609,7 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Bottom
             | ValueTy::Dict(_)
             | ValueTy::TyConApp(_, _) => 1,
-            ValueTy::Con(name, args) => match &*name.as_str(&self.env) {
+            ValueTy::Con(name, _, args) => match &*name.as_str(&self.env) {
                 "Tuple2" => {
                     1 + args
                         .iter()
@@ -15496,7 +15702,7 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Bottom
             | ValueTy::Dict(_)
             | ValueTy::TyConApp(_, _) => 1,
-            ValueTy::Con(name, args) => match &*name.as_str(&self.env) {
+            ValueTy::Con(name, _, args) => match &*name.as_str(&self.env) {
                 "Tuple2" => {
                     1 + args
                         .iter()
@@ -15582,7 +15788,7 @@ impl<'a> Lowerer<'a> {
                     .map(|t| self.subtree_size_impl(t, visiting))
                     .sum::<usize>()
             }
-            ValueTy::Con(name, args) => match name.with_str(self.env, |s| s.to_string()).as_str() {
+            ValueTy::Con(name, _, args) => match name.with_str(self.env, |s| s.to_string()).as_str() {
                 // `Integer` is one arena slot: the sum carries a machine word or
                 // a byte container, never a nested VALUE subtree.
                 "Integer" => 1,
@@ -15684,7 +15890,7 @@ impl<'a> Lowerer<'a> {
                     s
                 }
             },
-            ValueTy::Con(name, _) => {
+            ValueTy::Con(name, _, _) => {
                 if !visiting.insert(name.as_str(&self.env)) {
                     return 1;
                 }
@@ -15877,9 +16083,9 @@ impl<'a> Lowerer<'a> {
         // bottom out at `[]`: a COMPUTED list (a variable, a call) has no
         // build-time elements, and this path exists only to flatten STATIC
         // records into host arguments.
-        if let ValueTy::Con(head, args) = ty {
+        if let ValueTy::Con(head, _, args) = ty {
             if head.is(&self.env, crate::types::ty::LIST_TY) && args.len() == 1 {
-                if let ValueTy::Con(elem_ty, _) = &args[0] {
+                if let ValueTy::Con(elem_ty, _, _) = &args[0] {
                     let elem_name = elem_ty.as_str(&self.env);
                     let mut cur = expr;
                     loop {
@@ -18493,6 +18699,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(
                 env.intern(crate::types::ty::LIST_TY),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::double_ty(&env)]
             )),
             1 + Lowerer::ELEM_EST
@@ -18504,6 +18711,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(
                 env.intern("Map"),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::string_ty(&env), ValueTy::double_ty(&env)]
             )),
             1 + Lowerer::ELEM_EST * (string_size + 1)
@@ -18511,6 +18719,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(
                 env.intern("Set"),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::int_ty(&env)]
             )),
             1 + Lowerer::ELEM_EST
@@ -18518,6 +18727,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(
                 env.intern("Maybe"),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::double_ty(&env)]
             )),
             2
@@ -18525,6 +18735,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(
                 env.intern("Tuple2"),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::double_ty(&env), ValueTy::int_ty(&env)]
             )),
             3
@@ -18532,6 +18743,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert_eq!(
             lw.subtree_size(&ValueTy::Con(
                 env.intern("Either"),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::double_ty(&env), ValueTy::int_ty(&env)]
             )),
             2

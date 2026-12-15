@@ -28,8 +28,8 @@ impl Unit {
 
     /// Mint `Pair Double Double` in THIS unit's numbering.
     fn pair_of_double(&self) -> ValueTy {
-        let d = || ValueTy::Con(self.names.intern("Double"), vec![]);
-        ValueTy::Con(self.names.intern("Pair"), vec![d(), d()])
+        let d = || ValueTy::Con(self.names.intern("Double"), 0, vec![]);
+        ValueTy::Con(self.names.intern("Pair"), 0, vec![d(), d()])
     }
 }
 
@@ -135,7 +135,7 @@ fn arrows_and_variables_cross() {
     let a = Unit::new();
     let ty = ValueTy::Thunk(
         Box::new(ValueTy::Var(3)),
-        Box::new(ValueTy::Con(a.names.intern("Pair"), vec![])),
+        Box::new(ValueTy::Con(a.names.intern("Pair"), 0, vec![])),
     );
     let exported = export_ty(&ty, &a.names);
     assert_eq!(

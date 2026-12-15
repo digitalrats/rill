@@ -173,7 +173,7 @@ fn render_type_in(
         // Every variable is ONE placeholder: `Var(1)` and `TyConVar(9)` are the
         // same unknown, and their ids are an artifact of inference order.
         ValueTy::Var(_) | ValueTy::TyConVar(_) => "_".to_string(),
-        ValueTy::Con(head, args) => {
+        ValueTy::Con(head, _, args) => {
             if args.is_empty() {
                 head_of(head)
             } else {
@@ -317,7 +317,7 @@ pub(crate) fn plan(
 /// `Int`) yields nothing.
 pub(crate) fn type_arguments(ty: &ValueTy) -> Vec<ValueTy> {
     match ty {
-        ValueTy::Con(_, args) | ValueTy::TyConApp(_, args) => args.clone(),
+        ValueTy::Con(_, _, args) | ValueTy::TyConApp(_, args) => args.clone(),
         _ => Vec::new(),
     }
 }

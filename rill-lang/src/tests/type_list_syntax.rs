@@ -399,14 +399,14 @@ fn an_ffi_record_schema_reads_a_bracketed_list_field() {
     let field = &bracket.fields[0];
     assert_eq!(field.name, "bands");
     match &field.ty {
-        ValueTy::Con(head, args) => {
+        ValueTy::Con(head, _, args) => {
             // The symbols belong to the schema's OWN environment, so the names
             // are read through it — a fresh `TypeEnv` issues different ids for
             // the same strings.
             assert!(head.is(&bracket_env, LIST_TY), "`bands` is a list type");
             assert_eq!(args.len(), 1, "one element type");
             assert!(
-                matches!(&args[0], ValueTy::Con(n, a) if a.is_empty() && n.as_str(&bracket_env) == "MyBand"),
+                matches!(&args[0], ValueTy::Con(n, _, a) if a.is_empty() && n.as_str(&bracket_env) == "MyBand"),
                 "the element type is `MyBand`, got {:?}",
                 args[0]
             );

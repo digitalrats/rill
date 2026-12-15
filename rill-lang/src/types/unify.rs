@@ -45,7 +45,7 @@ fn value_contains_var_impl(
             value_contains_var_impl(subst, arg, v, occurs_is_ctor, seen)
                 || value_contains_var_impl(subst, ret, v, occurs_is_ctor, seen)
         }
-        ValueTy::Con(_, args) => args
+        ValueTy::Con(_, _, args) => args
             .iter()
             .any(|a| value_contains_var_impl(subst, a, v, occurs_is_ctor, seen)),
         // `m b` (a type-constructor variable applied to args): recurse into the
@@ -296,7 +296,17 @@ pub fn unify_value(
         // the longer one. Nothing about a constructor's DECLARED arity is
         // contradicted — a `Con` never carries more arguments than the
         // declaration allows, which is checked where the declaration is read.
-        (ValueTy::Con(x, ax), ValueTy::Con(y, ay)) if x == y => {
+        (ValueTy::Con(x, xo, ax), ValueTy::Con(y, yo, ay)) if x == y && xo != yo => {
+            Err(CompileError::Type {
+                msg: format!(
+                    "cannot unify value type {} with {} (owner mismatch)",
+                    env.type_spelling(&a),
+                    env.type_spelling(&b)
+                ),
+                span,
+            })
+        }
+        (ValueTy::Con(x, xo, ax), ValueTy::Con(y, yo, ay)) if x == y && xo == yo => {
             // PARTIAL vs FULL is legal only WITHIN THE DECLARED ARITY.
             //
             // `MyK m` (1 of 2) against `MyK m a` (2 of 2) is the same type at
@@ -377,7 +387,7 @@ pub fn unify_value(
         // constructor, unify the args.
         (ValueTy::TyConApp(f, ax), other @ ValueTy::Con(..))
         | (other @ ValueTy::Con(..), ValueTy::TyConApp(f, ax)) => {
-            let ValueTy::Con(c, ay) = other else {
+            let ValueTy::Con(c, co, ay) = other else {
                 unreachable!()
             };
             // A PARTIAL APPLICATION IS NOT AN ERROR.
@@ -411,7 +421,9 @@ pub fn unify_value(
                     span,
                 });
             };
-            subst.value_map.insert(*f, ValueTy::Con(c.clone(), extra));
+            subst
+                .value_map
+                .insert(*f, ValueTy::Con(c.clone(), *co, extra));
             for (x, y) in ax.iter().zip(matched.iter()) {
                 unify_value(env, x, y, subst, span)?;
             }
@@ -481,7 +493,11 @@ mod tests {
     #[test]
     fn value_matching_con_unifies() {
         let mut s = Subst::default();
-        let p = ValueTy::Con(env().intern("Point"), vec![]);
+        let p = ValueTy::Con(
+            env().intern("Point"),
+            crate::types::ty::ModuleId::default(),
+            vec![],
+        );
         unify_value(&env(), &p, &p, &mut s, sp()).unwrap();
     }
 
@@ -537,10 +553,12 @@ mod tests {
         let mut s = Subst::default();
         let a = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
+            crate::types::ty::ModuleId::default(),
             vec![ValueTy::double_ty(&env())],
         );
         let b = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
+            crate::types::ty::ModuleId::default(),
             vec![ValueTy::double_ty(&env())],
         );
         unify_value(&env(), &a, &b, &mut s, sp()).unwrap();
@@ -551,10 +569,12 @@ mod tests {
         let mut s = Subst::default();
         let a = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
+            crate::types::ty::ModuleId::default(),
             vec![ValueTy::Var(1)],
         );
         let b = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
+            crate::types::ty::ModuleId::default(),
             vec![ValueTy::double_ty(&env())],
         );
         unify_value(&env(), &a, &b, &mut s, sp()).unwrap();
@@ -570,6 +590,7 @@ mod tests {
         let pat = ValueTy::TyConVar(10);
         let ctor = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
+            crate::types::ty::ModuleId::default(),
             vec![ValueTy::double_ty(&env())],
         );
         unify_value(&env(), &pat, &ctor, &mut s, sp()).unwrap();
@@ -577,6 +598,7 @@ mod tests {
             s.resolve_value(&ValueTy::TyConVar(10)),
             ValueTy::Con(
                 env().intern(crate::types::ty::LIST_TY),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::double_ty(&env())]
             )
         );
@@ -593,6 +615,7 @@ mod tests {
             &ValueTy::TyConVar(5),
             &ValueTy::Con(
                 env().intern(crate::types::ty::LIST_TY),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::TyConVar(5)]
             ),
             &mut s,
@@ -617,14 +640,22 @@ mod tests {
         unify_value(
             &env(),
             &ValueTy::TyConVar(3),
-            &ValueTy::Con(env().intern("Maybe"), vec![ValueTy::double_ty(&env())]),
+            &ValueTy::Con(
+                env().intern("Maybe"),
+                crate::types::ty::ModuleId::default(),
+                vec![ValueTy::double_ty(&env())],
+            ),
             &mut s,
             sp(),
         )
         .unwrap();
         assert_eq!(
             s.resolve_value(&ValueTy::TyConVar(7)),
-            ValueTy::Con(env().intern("Maybe"), vec![ValueTy::double_ty(&env())])
+            ValueTy::Con(
+                env().intern("Maybe"),
+                crate::types::ty::ModuleId::default(),
+                vec![ValueTy::double_ty(&env())]
+            )
         );
     }
 
@@ -646,6 +677,7 @@ mod tests {
             &ValueTy::TyConVar(6),
             &ValueTy::Con(
                 env().intern(crate::types::ty::LIST_TY),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::int_ty(&env())],
             ),
             &mut s,
@@ -656,6 +688,7 @@ mod tests {
             s.resolve_value(&ValueTy::Var(4)),
             ValueTy::Con(
                 env().intern(crate::types::ty::LIST_TY),
+                crate::types::ty::ModuleId::default(),
                 vec![ValueTy::int_ty(&env())]
             )
         );
@@ -683,9 +716,14 @@ mod tests {
         let mut s = Subst::default();
         let a = ValueTy::Con(
             env().intern(crate::types::ty::LIST_TY),
+            crate::types::ty::ModuleId::default(),
             vec![ValueTy::double_ty(&env())],
         );
-        let b = ValueTy::Con(env().intern("Map"), vec![ValueTy::double_ty(&env())]);
+        let b = ValueTy::Con(
+            env().intern("Map"),
+            crate::types::ty::ModuleId::default(),
+            vec![ValueTy::double_ty(&env())],
+        );
         assert!(unify_value(&env(), &a, &b, &mut s, sp()).is_err());
     }
 }

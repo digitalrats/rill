@@ -17,7 +17,7 @@ use common::*;
 /// The symbol comes from `env`: a `Symbol` is only meaningful to the table that
 /// issued it, so a test builds one through the environment it asserts against.
 fn integer_ty(env: &crate::types::ty::TypeEnv) -> ValueTy {
-    ValueTy::Con(env.intern("Integer"), vec![])
+    ValueTy::builtin_ty(&env, "Integer", vec![])
 }
 
 /// Compile and run `src`, returning the concatenated stdout.

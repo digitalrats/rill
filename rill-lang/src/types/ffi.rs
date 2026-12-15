@@ -46,7 +46,7 @@ pub(crate) fn is_ffi_buffer_element(
     match elem {
         // ONE spelling: `Double` IS `Con("Double", [])`. The leaf arm that stood
         // here existed only while there were two spellings to accept.
-        ValueTy::Con(n, args) => args.is_empty() && n.is(env, "Double"),
+        ValueTy::Con(n, _, args) => args.is_empty() && n.is(env, "Double"),
         _ => false,
     }
 }
@@ -149,11 +149,13 @@ pub fn role_of_vty(
         //
         // A numeric `data` type is a host SCALAR: its constructor carries one
         // unlifted word, which is exactly what crosses the FFI boundary.
-        ValueTy::Con(name, args) if args.is_empty() && name.is(env, "Int") => Some(FfiSlot::Scalar),
-        ValueTy::Con(name, args) if args.is_empty() && name.is(env, "Double") => {
+        ValueTy::Con(name, _, args) if args.is_empty() && name.is(env, "Int") => {
             Some(FfiSlot::Scalar)
         }
-        ValueTy::Con(name, args)
+        ValueTy::Con(name, _, args) if args.is_empty() && name.is(env, "Double") => {
+            Some(FfiSlot::Scalar)
+        }
+        ValueTy::Con(name, _, args)
             if args.is_empty() && env.is_declared_data(&name.as_str(&env), from) =>
         {
             Some(FfiSlot::Record)

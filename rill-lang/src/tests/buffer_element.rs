@@ -126,9 +126,10 @@ fn a_buffer_never_unifies_with_a_non_buffer() {
         ValueTy::int_ty(&env),
         ValueTy::double_ty(&env),
         ValueTy::bool_ty(&env),
-        ValueTy::Con(env.intern("FixedBuffer"), vec![]),
-        ValueTy::Con(
-            env.intern(crate::types::ty::LIST_TY),
+        ValueTy::builtin_ty(&env, "FixedBuffer", vec![]),
+        ValueTy::builtin_ty(
+            &env,
+            crate::types::ty::LIST_TY,
             vec![ValueTy::double_ty(&env)],
         ),
     ] {
@@ -148,7 +149,7 @@ fn a_buffer_never_unifies_with_a_non_buffer() {
     // element-free application is NOT the buffer type.
     assert_ne!(
         ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
-        ValueTy::Con(env.intern("FixedBuffer"), vec![])
+        ValueTy::builtin_ty(&env, "FixedBuffer", vec![])
     );
 }
 

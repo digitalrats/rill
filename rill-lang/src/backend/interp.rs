@@ -111,7 +111,7 @@ pub(crate) fn apply_builtin_params<T: Transcendental, const BUF: usize>(
 /// compilation always puts the inferred type here.
 #[allow(dead_code)]
 fn unnamed_ty() -> crate::types::ty::ValueTy {
-    crate::types::ty::ValueTy::Con(crate::types::symbol::Symbol::from_id(0), Vec::new())
+    crate::types::ty::ValueTy::Con(crate::types::symbol::Symbol::from_id(0), 0, Vec::new())
 }
 
 #[allow(dead_code)]

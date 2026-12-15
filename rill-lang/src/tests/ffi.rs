@@ -750,7 +750,7 @@ fn builtin_catalog_registers_record_data_types() {
             assert_eq!(ctor.fields.len(), 1);
             assert!(matches!(
                 &ctor.fields[0].ty,
-                crate::types::ty::ValueTy::Con(head, args)
+                crate::types::ty::ValueTy::Con(head, _, args)
                     if head.is(&env, crate::types::ty::LIST_TY) && args.len() == 1
             ));
         }
@@ -849,7 +849,7 @@ fn ffi_record_schema_bandlist_field() {
     let field = &eq.fields[0];
     assert_eq!(field.name, "bands");
     assert!(
-        matches!(&field.ty, ValueTy::Con(_, args) if args.len() == 1),
+        matches!(&field.ty, ValueTy::Con(_, _, args) if args.len() == 1),
         "`bands` must be a list type, got {:?}",
         field.ty
     );

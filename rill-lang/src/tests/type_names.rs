@@ -156,7 +156,7 @@ fn an_undeclared_type_name_is_rejected() {
     // `Integer` is a DECLARED SUM now, not a scalar leaf.
     assert_eq!(
         env.vty_of_name_in("Integer", 4),
-        Some(ValueTy::Con(env.intern("Integer"), vec![]))
+        Some(ValueTy::builtin_ty(&env, "Integer", vec![]))
     );
     compile("f :: Integer -> Integer; f x = x; main = 1.0;")
         .expect("a registered type name must be accepted");
@@ -175,7 +175,7 @@ fn char_is_a_registered_declared_type() {
     assert!(env.is_type_name("Char"), "`Char` is a declared type");
     assert_eq!(
         env.vty_of_name_in("Char", 4),
-        Some(ValueTy::Con(env.intern("Char"), Vec::new())),
+        Some(ValueTy::builtin_ty(&env, "Char", Vec::new())),
         "`Char` denotes the zero-argument application, like `Int`/`Double`"
     );
     // Its constructor is `C#`, and it is NOT a record (no field labels) —
@@ -281,7 +281,7 @@ fn a_declared_data_type_is_accepted() {
     assert!(env.is_type_name("P"));
     assert_eq!(
         env.vty_of_name_in("P", tm),
-        Some(ValueTy::Con(env.intern("P"), vec![]))
+        Some(ValueTy::builtin_ty(&env, "P", vec![]))
     );
 
     let out = compile("data P = P { x :: Int }; f :: P -> Int; f p = p.x; main = f (P { x = 7 });")
@@ -344,7 +344,7 @@ fn the_unit_type_is_the_parentheses() {
     assert!(env.is_type_name("()"));
     assert_eq!(
         env.vty_of_name_in("()", 4),
-        Some(ValueTy::Con(env.intern("()"), Vec::new()))
+        Some(ValueTy::builtin_ty(&env, "()", Vec::new()))
     );
     // ... and `Unit` is NOT a name in this language: GHC 9.10.3 answers
     // `f :: Unit -> Int` with `Not in scope: type constructor or class
@@ -379,7 +379,11 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     let (env, tm) = env_of_mod("data Box a = Box { v :: a }; type IntBox = Box Int;");
     assert_eq!(
         env.vty_of_name_in("IntBox", tm),
-        Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::int_ty(&env)]))
+        Some(ValueTy::Con(
+            env.intern("Box"),
+            env.tycon_owner_in("Box", tm),
+            vec![ValueTy::int_ty(&env)]
+        ))
     );
     assert_eq!(env.kind_of("IntBox"), Some(crate::types::ty::Kind::TYPE));
 
@@ -391,13 +395,22 @@ fn a_type_synonym_may_name_a_parameterized_type() {
     );
     assert_eq!(
         env.vty_of_name_in("IntBox2", tm),
-        Some(ValueTy::Con(env.intern("Box"), vec![ValueTy::int_ty(&env)]))
+        Some(ValueTy::Con(
+            env.intern("Box"),
+            env.tycon_owner_in("Box", tm),
+            vec![ValueTy::int_ty(&env)]
+        ))
     );
     assert_eq!(
         env.vty_of_name_in("PairBox", tm),
-        Some(ValueTy::Con(
-            env.intern("Box"),
-            vec![ValueTy::Con(env.intern("Box"), vec![ValueTy::int_ty(&env)])]
+        Some(ValueTy::builtin_ty(
+            &env,
+            "Box",
+            vec![ValueTy::Con(
+                env.intern("Box"),
+                env.tycon_owner_in("Box", tm),
+                vec![ValueTy::int_ty(&env)]
+            )],
         ))
     );
 
@@ -433,9 +446,10 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
             &TypeExpr::TApp("L".into(), vec![TypeExpr::TName("Int".into())]),
             tm
         ),
-        Some(ValueTy::Con(
-            env.intern(crate::types::ty::LIST_TY),
-            vec![ValueTy::int_ty(&env)]
+        Some(ValueTy::builtin_ty(
+            &env,
+            crate::types::ty::LIST_TY,
+            vec![ValueTy::int_ty(&env)],
         ))
     );
 
@@ -448,9 +462,10 @@ fn a_synonym_may_name_a_higher_kinded_constructor() {
             &TypeExpr::TApp("F".into(), vec![TypeExpr::TName("Bool".into())]),
             tm
         ),
-        Some(ValueTy::Con(
-            env.intern("Tuple2"),
-            vec![ValueTy::int_ty(&env), ValueTy::bool_ty(&env)]
+        Some(ValueTy::builtin_ty(
+            &env,
+            "Tuple2",
+            vec![ValueTy::int_ty(&env), ValueTy::bool_ty(&env)],
         ))
     );
     let out = compile(
@@ -902,7 +917,7 @@ fn the_registry_is_the_single_source() {
     // The unit type is spelled `()` and nothing else — that IS its name
     // (Haskell 2010 §4.1.2 `gtycon → ()`).
     assert_eq!(
-        env.type_spelling(&ValueTy::Con(env.intern("()"), Vec::new())),
+        env.type_spelling(&ValueTy::builtin_ty(&env, "()", Vec::new())),
         "()"
     );
 }
@@ -939,9 +954,10 @@ fn a_synonym_chain_through_an_alias_resolves() {
     let (env, tm) = env_of_mod("type IntList = [Int]; type L = IntList;");
     assert_eq!(
         env.vty_of_name_in("L", tm),
-        Some(ValueTy::Con(
-            env.intern(crate::types::ty::LIST_TY),
-            vec![ValueTy::int_ty(&env)]
+        Some(ValueTy::builtin_ty(
+            &env,
+            crate::types::ty::LIST_TY,
+            vec![ValueTy::int_ty(&env)],
         ))
     );
     let out = compile(

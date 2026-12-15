@@ -30,7 +30,7 @@ fn write_output_types_as_io_void() {
     let (env, t) = typed(r#"main = write (Just "x") stdout"#);
     assert_eq!(
         t.vty,
-        ValueTy::Con(env.intern("IO"), vec![ValueTy::unit_ty(&env)])
+        ValueTy::builtin_ty(&env, "IO", vec![ValueTy::unit_ty(&env)])
     );
 }
 
@@ -40,12 +40,14 @@ fn from_list_types_as_io_input_stream() {
     let (env, t) = typed("main = fromList [1.0, 2.0]");
     assert_eq!(
         t.vty,
-        ValueTy::Con(
-            env.intern("IO"),
-            vec![ValueTy::Con(
-                env.intern("InputStream"),
-                vec![ValueTy::double_ty(&env)]
-            )]
+        ValueTy::builtin_ty(
+            &env,
+            "IO",
+            vec![ValueTy::builtin_ty(
+                &env,
+                "InputStream",
+                vec![ValueTy::double_ty(&env)],
+            )],
         )
     );
 }
@@ -60,8 +62,8 @@ fn to_list_types_as_io_list() {
     // `readAll`'s signature is about.
     let (env, t) = typed("main = do { xs <- fromList [1.0]; readAll xs }");
     match &t.vty {
-        ValueTy::Con(name, args) if name.is(&env, "IO") && args.len() == 1 => match &args[0] {
-            ValueTy::Con(list, elems) => {
+        ValueTy::Con(name, _, args) if name.is(&env, "IO") && args.len() == 1 => match &args[0] {
+            ValueTy::Con(list, _, elems) => {
                 assert_eq!(
                     *list,
                     env.intern(crate::types::ty::LIST_TY),
@@ -83,6 +85,6 @@ fn do_notation_over_io_uses_monad_instance() {
     let (env, t) = typed("main = do { write (Just \"x\") stdout; return () }");
     assert_eq!(
         t.vty,
-        ValueTy::Con(env.intern("IO"), vec![ValueTy::unit_ty(&env)])
+        ValueTy::builtin_ty(&env, "IO", vec![ValueTy::unit_ty(&env)])
     );
 }

@@ -388,7 +388,7 @@ pub fn declared_ty_name(decls: &str, expr: &str) -> Option<String> {
     let typed = crate::types::infer::infer_module(&prog, Mode::default()).ok()?;
     let scheme = typed.decl_schemes.get(name)?;
     match &scheme.ty.vty {
-        crate::types::ty::ValueTy::Con(n, args) if args.is_empty() => {
+        crate::types::ty::ValueTy::Con(n, _, args) if args.is_empty() => {
             Some(n.as_str(&typed.type_env))
         }
         _ => None,

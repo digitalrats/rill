@@ -2327,7 +2327,7 @@ impl FragmentIr {
     /// produce. Type-constructor id 5 is `Double` in the compiler's registry.
     #[cfg(test)]
     pub fn test_ty() -> crate::types::ty::ValueTy {
-        crate::types::ty::ValueTy::Con(crate::types::symbol::Symbol::from_id(5), Vec::new())
+        crate::types::ty::ValueTy::Con(crate::types::symbol::Symbol::from_id(5), 1, Vec::new())
     }
 
     /// The type of a ONE-ARGUMENT test body: `Double -> Double`.

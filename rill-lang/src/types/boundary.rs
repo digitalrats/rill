@@ -116,7 +116,7 @@ pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
         // EVERY type is a constructor application now (`data Int = I# Int#`,
         // `type String = [Char]`), so all of them take the `Named` path and a
         // boundary type never needs a table-free leaf spelling.
-        ValueTy::Con(sym, args) => BoundTy::Named {
+        ValueTy::Con(sym, _, args) => BoundTy::Named {
             name: names.name_of(*sym),
             args: args.iter().map(|a| export_ty(a, names)).collect(),
         },
@@ -147,6 +147,7 @@ pub fn import_ty(ty: &BoundTy, names: &Interner) -> ValueTy {
     match ty {
         BoundTy::Named { name, args } => ValueTy::Con(
             names.intern(name),
+            crate::types::ty::ModuleId::default(),
             args.iter().map(|a| import_ty(a, names)).collect(),
         ),
         // A primitive is minted as a CONSTRUCTOR, matching how `ValueTy::Prim`

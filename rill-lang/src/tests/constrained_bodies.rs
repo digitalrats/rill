@@ -25,7 +25,7 @@ use crate::types::Subst;
 /// Minted through `env`: a `Symbol` is only meaningful to the table that issued
 /// it, so a test reads one through the environment it asserts against.
 fn integer_con(env: &TypeEnv) -> ValueTy {
-    ValueTy::Con(env.intern("Integer"), vec![])
+    ValueTy::builtin_ty(env, "Integer", vec![])
 }
 
 /// Whether `t` mentions the type-variable id `id` anywhere (a free `Var`, a
@@ -35,7 +35,7 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::Var(v) | ValueTy::TyConVar(v) => *v == id,
         ValueTy::TyConApp(f, args) => *f == id || args.iter().any(|a| mentions_var(a, id)),
         ValueTy::Thunk(a, r) => mentions_var(a, id) || mentions_var(r, id),
-        ValueTy::Con(_, args) => args.iter().any(|a| mentions_var(a, id)),
+        ValueTy::Con(_, _, args) => args.iter().any(|a| mentions_var(a, id)),
         // An unboxed primitive is a leaf and mentions no type variable, and
         // neither does BOTTOM: a never-returning expression may stand at any
         // type, which is exactly why it mentions none.
@@ -174,9 +174,9 @@ fn dict_unifies_only_with_the_same_class() {
     // the class name.
     for data in [
         ValueTy::int_ty(&env),
-        ValueTy::Con(env.intern("Num"), vec![]),
-        ValueTy::Con(env.intern("Num"), vec![ValueTy::int_ty(&env)]),
-        ValueTy::Con(env.intern("Num"), vec![]),
+        ValueTy::builtin_ty(&env, "Num", vec![]),
+        ValueTy::builtin_ty(&env, "Num", vec![ValueTy::int_ty(&env)]),
+        ValueTy::builtin_ty(&env, "Num", vec![]),
     ] {
         let mut s = Subst::default();
         assert!(
@@ -211,7 +211,7 @@ fn dict_has_no_data_interpretation() {
     );
     // ... while a real data type of that spelling does.
     assert_eq!(
-        env.type_name_of_vty(&ValueTy::Con(env.intern("Num"), vec![])),
+        env.type_name_of_vty(&ValueTy::builtin_ty(&env, "Num", vec![])),
         Some("Num".to_string()),
         "control: a nominal data type still names itself"
     );
@@ -239,9 +239,13 @@ fn dict_has_no_data_interpretation() {
         ValueTy::string_ty(&env),
         ValueTy::buffer_ty(&env, ValueTy::double_ty(&env)),
         ValueTy::unit_ty(&env),
-        ValueTy::Con(env.intern("Tuple2"), vec![]),
-        ValueTy::Con(env.intern("Wrap"), vec![]),
-        ValueTy::Con(env.intern(crate::types::ty::LIST_TY), vec![]),
+        ValueTy::builtin_ty(&env, "Tuple2", vec![]),
+        ValueTy::Con(env.intern("Wrap"), 0, vec![]),
+        ValueTy::Con(
+            env.intern(crate::types::ty::LIST_TY),
+            crate::types::ty::ModuleId::default(),
+            vec![],
+        ),
         ValueTy::thunk(ValueTy::double_ty(&env), ValueTy::int_ty(&env)),
         ValueTy::Var(0),
         ValueTy::TyConVar(0),
