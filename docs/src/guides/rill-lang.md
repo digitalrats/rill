@@ -962,10 +962,11 @@ out per tick. Every step is a whole-buffer operation:
   `Algorithm::process` invocations. A built-in's internal per-sample recurrence
   (e.g. a filter's state) is invisible to the engine.
 
-The whole-buffer register store is a `Vec<FixedBuffer<T, BUF>>` — fixed buffers
-of the program's `BUF_SIZE`, pre-allocated at construction and mutated in place,
-reused across calls. The hot tick path performs no heap allocation, no locks, and
-no syscalls, honoring rill's real-time rules.
+The whole-buffer sample storage is `rill-core`'s `PagePool<T>`: each page is
+exactly one `FixedBuffer<T, BUF>`-sized, `PAGE_ALIGN`-aligned buffer carved from
+the world's shared `PageSource`; a buffer value owns its page through a
+`RegionHandle<T>` and mutation is in place. The hot tick path performs no heap
+allocation, no locks, and no syscalls, honoring rill's real-time rules.
 
 Feedback (`~`) and delay (`@`) are block-level: feedback uses a double-buffered
 block state with a one-tick shadow copy (swapped at tick end), and delay uses a
