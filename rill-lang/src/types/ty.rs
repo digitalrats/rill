@@ -6931,12 +6931,25 @@ impl TypeEnv {
                     // Prelude's) — different classes, not a duplicate. For
                     // `instance Monad IO` both are module 2 — the same class, a
                     // real duplicate, exactly as GHC reports it.
+                    // The CLASS IDENTITY is the declaration binding each side
+                    // resolves to (§5.5.2), compared as seen from ITS OWN
+                    // module: the user's `Monad` resolves to the class layer's
+                    // `Monad`, and the dependency instance's `Monad` resolves
+                    // there too — the same class, so a duplicate. A user who
+                    // declares his OWN `class Arrow` resolves to his module
+                    // while the Prelude's instance resolves to the Prelude's
+                    // `Arrow`, so the two are different classes and the
+                    // declaration is legal.
                     let class_owner = match self.resolve(&class, NameSpace::TyCon, module) {
                         Resolution::Declared(b) => Some(b.module),
                         _ => None,
                     };
                     if let Some(owner) = self.instance_owner_in_deps(&class, &ty, module) {
-                        if class_owner == Some(owner) {
+                        let dep_class_owner = match self.resolve(&class, NameSpace::TyCon, owner) {
+                            Resolution::Declared(b) => Some(b.module),
+                            _ => None,
+                        };
+                        if class_owner.is_some() && class_owner == dep_class_owner {
                             return Err(CompileError::Type {
                                 msg: format!(
                                     "Duplicate instance declarations: instance {class} {ty} \
