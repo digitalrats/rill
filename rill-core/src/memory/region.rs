@@ -112,6 +112,28 @@ impl<T> RegionHandle<T> {
         }
     }
 
+    /// Borrow the handle's samples.
+    ///
+    /// # Safety
+    /// Same single-threaded, non-overlapping-range invariant as [`Self::with_data`].
+    #[allow(unsafe_code)]
+    pub fn as_slice(&self) -> &[T] {
+        let region = unsafe { &*self.region.get() };
+        let end = self.offset + self.len;
+        region.slab.slab_slice(self.offset, end)
+    }
+
+    /// Mutably borrow the handle's samples.
+    ///
+    /// # Safety
+    /// Same single-writer invariant as [`Self::with_data_mut`].
+    #[allow(unsafe_code)]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        let region = unsafe { &mut *self.region.get() };
+        let end = self.offset + self.len;
+        region.slab.slab_slice_mut(self.offset, end)
+    }
+
     /// Whether `other` is a handle over the SAME page (same region and range).
     pub fn same_page(&self, other: &Self) -> bool {
         std::rc::Rc::ptr_eq(&self.region, &other.region) && self.offset == other.offset
@@ -261,6 +283,14 @@ mod tests {
 
     fn allocator(initial: usize, chunk_cap: usize) -> BufferAllocator<f32> {
         BufferAllocator::new(initial, chunk_cap, 0.0)
+    }
+
+    #[test]
+    fn region_handle_exposes_slices() {
+        let mut alloc = allocator(16, 16);
+        let mut h = alloc.allocate(4).unwrap();
+        h.as_mut_slice().copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(h.as_slice(), &[1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]
