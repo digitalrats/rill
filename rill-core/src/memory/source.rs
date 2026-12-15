@@ -1,8 +1,9 @@
 //! # Page source — one byte allocator for every paged consumer
 //!
-//! A [`PageSource`] hands out fixed-size, 8-aligned PAGES by size class. It is
-//! the single path to the system allocator for the paged consumers of a world:
-//! the value arena's slot store, sample buffers, payload buffers, and tapes.
+//! A [`PageSource`] hands out fixed-size, [`PAGE_ALIGN`]-aligned PAGES by size
+//! class. It is the single path to the system allocator for the paged
+//! consumers of a world: the value arena's slot store, sample buffers, payload
+//! buffers, and tapes.
 //!
 //! # Why pages never move
 //!
@@ -71,6 +72,10 @@ impl PageId {
 /// The smallest page the source hands out: one `u64`.
 pub const MIN_PAGE_BYTES: usize = 8;
 
+/// Alignment of every page in bytes. This is the single alignment control
+/// point for pages (arm/x86/wasm targets alike).
+pub const PAGE_ALIGN: usize = 64;
+
 /// The largest page the source can express (2 GiB); a page is `1 << class`.
 const MAX_CLASS: u16 = 31;
 
@@ -83,10 +88,60 @@ struct Class {
     free: Vec<u32>,
 }
 
+/// A page's backing allocation, aligned to [`PAGE_ALIGN`] and immutable while
+/// it lives.
+struct PageBuf {
+    ptr: *mut u64,
+    words: usize,
+}
+
+impl PageBuf {
+    fn zeroed(words: usize) -> Self {
+        let bytes = words * core::mem::size_of::<u64>();
+        let layout =
+            core::alloc::Layout::from_size_align(bytes, PAGE_ALIGN).expect("page layout must fit");
+        // SAFETY: bytes > 0; alloc_zeroed may return null on OOM.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut u64 };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Self { ptr, words }
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        // SAFETY: ptr points to `words` initialized u64 values; the buffer
+        // outlives the borrow.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.words) }
+    }
+
+    fn as_slice_mut(&mut self) -> &mut [u64] {
+        // SAFETY: as_slice; &mut self gives exclusive access.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.words) }
+    }
+}
+
+impl Drop for PageBuf {
+    fn drop(&mut self) {
+        let bytes = self.words * core::mem::size_of::<u64>();
+        let layout =
+            core::alloc::Layout::from_size_align(bytes, PAGE_ALIGN).expect("page layout must fit");
+        // SAFETY: ptr came from alloc_zeroed with this exact layout.
+        unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
+    }
+}
+
+impl std::fmt::Debug for PageBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageBuf")
+            .field("words", &self.words)
+            .finish()
+    }
+}
+
 /// A page slot: its backing bytes and whether a consumer currently holds it.
 #[derive(Debug)]
 struct Slot {
-    data: Box<[u64]>,
+    data: PageBuf,
     live: bool,
 }
 
@@ -197,7 +252,7 @@ impl PageSource {
             Some(reused) => {
                 let s = &mut entry.slots[reused as usize];
                 debug_assert!(!s.live, "a free slot must not be live");
-                s.data.fill(0);
+                s.data.as_slice_mut().fill(0);
                 s.live = true;
                 reused
             }
@@ -211,7 +266,7 @@ impl PageSource {
                 }
                 let words = (1usize << class) / core::mem::size_of::<u64>();
                 entry.slots.push(Slot {
-                    data: vec![0u64; words].into_boxed_slice(),
+                    data: PageBuf::zeroed(words),
                     live: true,
                 });
                 self.slots += 1;
@@ -251,7 +306,7 @@ impl PageSource {
     /// Panics when `id` does not name a live page.
     #[inline]
     pub fn bytes(&self, id: PageId) -> &[u64] {
-        self.slot(id).data.as_ref()
+        self.slot(id).data.as_slice()
     }
 
     /// The page's bytes, mutably.
@@ -265,7 +320,7 @@ impl PageSource {
         };
         let slot = &mut entry.slots[id.slot as usize];
         assert!(slot.live, "page is not live");
-        slot.data.as_mut()
+        slot.data.as_slice_mut()
     }
 
     #[inline]
@@ -296,7 +351,7 @@ impl PageSource {
             .iter()
             .flatten()
             .flat_map(|c| c.slots.iter())
-            .map(|s| s.data.len() * core::mem::size_of::<u64>())
+            .map(|s| s.data.words * core::mem::size_of::<u64>())
             .sum()
     }
 }
@@ -316,13 +371,22 @@ mod tests {
     }
 
     #[test]
-    fn pages_are_eight_aligned() {
+    fn pages_are_page_align_aligned() {
         let mut s = PageSource::new();
-        for req in [8, 256, 1024, 4096, 14_336] {
+        for req in [8, 16, 32, 64, 256, 1024, 4096, 14_336] {
             let id = s.page(req).unwrap();
             let ptr = s.bytes(id).as_ptr() as usize;
-            assert_eq!(ptr % 8, 0, "a page of {req} bytes must be 8-aligned");
+            assert_eq!(
+                ptr % PAGE_ALIGN,
+                0,
+                "page of {req} bytes must be aligned to PAGE_ALIGN"
+            );
         }
+    }
+
+    #[test]
+    fn page_align_is_sixty_four() {
+        assert_eq!(PAGE_ALIGN, 64);
     }
 
     #[test]
