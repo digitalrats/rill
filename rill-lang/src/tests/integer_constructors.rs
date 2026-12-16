@@ -241,25 +241,22 @@ fn an_integer_literal_reaches_the_ir_as_a_constructor_application() {
     // exact-`BigInt` literal instruction.
     let small = ir_text("", "show (42 :: Integer)");
     assert!(
-        small.contains("ValueConstructSum"),
+        small.contains("Con {"),
         "`42` must be a constructor application"
     );
     assert!(
-        !small.contains("ValueConstInteger"),
+        !small.contains("IntegerLit"),
         "the literal instruction must be gone"
     );
     // A value that does not fit `IS` uses `IP`'s byte payload instead.
     let big = ir_text("", "show (9223372036854775808 :: Integer)");
-    assert!(big.contains("ValueConstructSum"), "`2^63` must be `IP`");
-    assert!(
-        big.contains("ValueConstBytes"),
-        "`IP` carries byte magnitude"
-    );
-    assert!(!big.contains("ValueConstInteger"));
+    assert!(big.contains("Con {"), "`2^63` must be `IP`");
+    assert!(big.contains("Lit(Bytes("), "`IP` carries byte magnitude");
+    assert!(!big.contains("IntegerLit"));
     // And the negative side uses `IN`.
     let neg = ir_text("", "show ((-9223372036854775809) :: Integer)");
-    assert!(neg.contains("ValueConstructSum") && neg.contains("ValueConstBytes"));
-    assert!(!neg.contains("ValueConstInteger"));
+    assert!(neg.contains("Con {") && neg.contains("Lit(Bytes("));
+    assert!(!neg.contains("IntegerLit"));
 }
 
 #[test]
@@ -267,8 +264,8 @@ fn the_ratio_fields_are_constructor_applications_too() {
     // `0.1 :: Ratio Integer` builds `num`/`den` as `Integer` values, so its
     // fields are constructors and no literal instruction survives.
     let text = ir_text("r :: Ratio Integer;\nr = 0.1;", "numerator r");
-    assert!(text.contains("ValueConstructSum"));
-    assert!(!text.contains("ValueConstInteger"));
+    assert!(text.contains("Con {"));
+    assert!(!text.contains("IntegerLit"));
 }
 
 #[test]
@@ -357,13 +354,13 @@ fn no_literal_instruction_survives_in_the_ir() {
         // constructor as if it were the contract.
         if what == "a double" {
             assert!(
-                text.contains("ValueConstDouble"),
-                "`{what}` must be the fused `ValueConstDouble` (GHC: `D# 3.14##`), got: {text}"
+                text.contains("Lit(Double("),
+                "`{what}` must be the fused double literal (GHC: `D# 3.14##`), got: {text}"
             );
         } else {
             assert!(
-                !text.contains("ValueConstDouble"),
-                "`{what}` must not produce `ValueConstDouble`"
+                !text.contains("Lit(Double("),
+                "`{what}` must not produce a fused Double literal"
             );
         }
     }

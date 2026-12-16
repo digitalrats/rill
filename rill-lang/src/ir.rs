@@ -577,7 +577,7 @@ impl ValueBuiltinOp {
 /// [`Value::BuiltinCallable`](crate::arena::Value::BuiltinCallable), captured
 /// with their arguments and applied to the region's STState token by the
 /// enclosing `ST` record's `unST` closure. `RunST`/`RunSTArray` are emitted
-/// directly as a [`ValueInstr::ValueEffectOp`] — they consume an `ST` value and
+/// as an `Op::Effect` — they consume an `ST` value and
 /// run its region, the latter freezing the region's `STArray` result.
 ///
 /// The IO-stream operations use the same shape: lowered to a `BuiltinCallable`
@@ -763,8 +763,8 @@ pub enum CmpOp {
     Ge,
 }
 
-/// The numeric TRACK a [`ValueInstr::ValueFromInteger`] /
-/// [`ValueInstr::ValueFromRational`] conversion builds its result on.
+/// The numeric TRACK an `Op::Builtin(FromInteger*)` /
+/// `FromRationalDouble` conversion builds its result on.
 ///
 /// `fromInteger`'s instance decides the type, and an unbound `dst` register
 /// cannot, so the target travels with the instruction.
@@ -835,53 +835,75 @@ pub enum FragmentBody {
     },
 }
 
-/// A straight-line run of value instructions ending in a terminator.
+impl Stmt {
+    /// Whether this statement SUSPENDS its computation instead of running it.
+    pub fn is_suspended(&self) -> bool {
+        let Stmt::Let { rhs, .. } = self;
+        match rhs {
+            Rhs::Closure { lazy, .. } => *lazy,
+            Rhs::Prim {
+                op: Op::Apply { lazy },
+                ..
+            } => *lazy,
+            _ => false,
+        }
+    }
+
+    /// Visit the registers this statement READS.
+    pub fn for_each_operand(&self, mut f: impl FnMut(usize)) {
+        let Stmt::Let { rhs, .. } = self;
+        match rhs {
+            Rhs::Atom(Atom::Reg(r)) => f(*r),
+            Rhs::Atom(Atom::Lit(_)) => {}
+            Rhs::Con { fields, .. } => {
+                for a in fields {
+                    atom_operand(a, &mut f);
+                }
+            }
+            Rhs::Closure { captures, .. } => {
+                for a in captures {
+                    atom_operand(a, &mut f);
+                }
+            }
+            Rhs::Prim { args, .. } => {
+                for a in args {
+                    atom_operand(a, &mut f);
+                }
+            }
+        }
+    }
+
+    /// Visit the register this statement WRITES, if any.
+    pub fn for_each_result(&self, mut f: impl FnMut(usize)) {
+        let Stmt::Let { dst, .. } = self;
+        if let Some(d) = dst {
+            f(*d);
+        }
+    }
+}
+
+fn atom_operand(a: &Atom, f: &mut impl FnMut(usize)) {
+    if let Atom::Reg(r) = a {
+        f(*r);
+    }
+}
+
+/// A straight-line run of STG statements ending in a terminator.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValueBlock {
-    /// Instructions executed in order.
-    pub instrs: Vec<ValueInstr>,
+    /// Statements executed in order.
+    pub instrs: Vec<Stmt>,
     /// How the block ends.
-    pub term: ValueTerm,
+    pub term: Term,
 }
 
 impl Default for ValueBlock {
     fn default() -> Self {
         ValueBlock {
             instrs: Vec::new(),
-            term: ValueTerm::Halt,
+            term: Term::Halt,
         }
     }
-}
-
-/// The data-driven successor(s) of a value block. Control flow lives in these
-/// ids (data), not in the Rust call stack.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ValueTerm {
-    /// Run the block with the given id.
-    Fallthrough(usize),
-    /// Branch on a sum value's constructor tag.
-    ///
-    /// This is the ONLY conditional terminator: a boolean condition is an
-    /// ordinary `Bool` sum value (`data Bool = False | True`), so `if`, a guard,
-    /// and a `case` arm all test a constructor tag on the same term.
-    BranchCtor {
-        /// Value register holding the scrutinee sum.
-        slot: usize,
-        /// Constructor tag that selects the `then` block.
-        ctor: u32,
-        /// Block to run when the scrutinee's ctor matches.
-        then: usize,
-        /// Block to run otherwise.
-        els: usize,
-    },
-    /// End of the value track (or fragment). The body FINISHED — nothing more.
-    ///
-    /// It carries no result and no error: a body's answer is what its walk
-    /// RETURNS. When a result rode on this terminator while an error rode on a
-    /// side latch, a divergent body kept recomputing itself because the latch
-    /// was invisible to control flow. MEASURED: that overflowed the native stack
-    /// instead of reporting exhaustion.
-    Halt,
 }
 
 /// Why a body produced no value.
@@ -931,7 +953,7 @@ impl std::fmt::Display for Fault {
 }
 
 /// The Prelude-internal spelling of the value-track fault instruction
-/// ([`ValueInstr::ValueFault`]).
+/// (`Op::Fault`).
 ///
 /// `error` (Haskell 2010 Prelude §9.1) is an ordinary, SHADOWABLE binding: a
 /// user program may define its own `error`, and a λ-parameter named `error` is
@@ -1219,866 +1241,6 @@ pub enum Term {
 
 // ---- end STG core IR types ----
 
-/// A value instruction. Runs in the value-track phase of the program's single
-/// execution (the entry fragment body), operating on value registers and the
-/// fixed arena.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ValueInstr {
-    /// Bind a cell (fresh slot) for a local variable.
-    ValueBindCell {
-        /// Destination value register (holds the cell ref).
-        dst: usize,
-    },
-    /// Read a variable: copy the value out of the cell into a fresh slot
-    /// (the result is a new owner, it does not share the cell's value).
-    ///
-    /// Inside a function fragment, `cell` is a CAPTURE index: a free variable
-    /// of the lambda, read from the call's temporary env frame (see
-    /// [`run_call`](crate::backend::interp::run_call)) when
-    /// `cell < active_fragment_cells.len()`. Outside a fragment, `cell` is a
-    /// value register holding a cell ref.
-    ValueReadCell {
-        /// Destination value register.
-        dst: usize,
-        /// Value register holding the cell ref, or the fragment capture index.
-        cell: usize,
-    },
-    /// Write a variable: value ref into a cell.
-    ValueWriteCell {
-        /// Cell register to write into.
-        cell: usize,
-        /// Value register to write.
-        src: usize,
-    },
-    /// Create an Int value.
-    ValueConstInt {
-        /// Destination value register.
-        dst: usize,
-        /// The value.
-        value: i64,
-    },
-    /// Create an `Integer` value (Haskell 2010 arbitrary-precision integer).
-    ValueConstInteger {
-        /// Destination value register.
-        dst: usize,
-        /// The value. Boxed: an `Integer` payload is wider than a register.
-        value: Box<BigInt>,
-    },
-    /// Which literal constructor an `Integer`'s magnitude maps to: 0 = fits
-    /// `Int#` (would be `IS`), 1 = positive beyond it (`IP`), 2 = negative
-    /// beyond it (`IN`).
-    ///
-    /// A kernel result, not a constructor: the choice is a function of the
-    /// VALUE, so it has no type variable and consults no instance. It is how
-    /// step 1 pins the boundary before any constructor exists.
-    ValueIntegerTag {
-        /// Destination value register.
-        dst: usize,
-        /// The `Integer` register whose magnitude is classified.
-        src: usize,
-    },
-    /// The `ByteArray#` length an `Integer`'s magnitude occupies: whole 8-byte
-    /// limbs (`ceil(bits / 64) * 8`).
-    ValueIntegerMagnitudeBytes {
-        /// Destination value register.
-        dst: usize,
-        /// The `Integer` register whose magnitude is measured.
-        src: usize,
-    },
-    /// A primitive box/unbox conversion: the value is unchanged, only its
-    /// STATIC type moves between the boxed leaf and the opaque primitive.
-    ///
-    /// The runtime representation is shared deliberately — `Int#` and `Int` hold
-    /// the same machine word, exactly as GHC's `Int` is `I# Int#` — so no second
-    /// representation exists for the two forms to drift apart.
-    ValuePrimitiveConvert {
-        /// Destination value register.
-        dst: usize,
-        /// The operand register.
-        src: usize,
-    },
-    /// Compare two `Integer` sums NUMERICALLY.
-    ///
-    /// The structural `ValueCompare` cannot do this: its `Sum` arm orders by
-    /// constructor TAG first (`IS`=0, `IP`=1, `IN`=2), which says
-    /// `-2^63-1 > 2^63`. GHC hand-writes `instance Ord Integer` for the same
-    /// reason. Both operands are decoded through `integer_of`, the ONE bridge
-    /// from the representation to a `BigInt`.
-    ValueCompareBigInt {
-        /// Destination value register (a `Bool` sum).
-        dst: usize,
-        /// The comparison.
-        op: CmpOp,
-        /// Left operand: an `Integer` sum.
-        a: usize,
-        /// Right operand: an `Integer` sum.
-        b: usize,
-    },
-    /// A `ByteArray#` constant — the magnitude bytes of `IP`/`IN`.
-    ValueConstBytes {
-        /// Destination value register.
-        dst: usize,
-        /// The magnitude, big-endian over whole 8-byte words.
-        value: Vec<u8>,
-    },
-    /// Create a `Double` value.
-    ValueConstDouble {
-        /// Destination value register.
-        dst: usize,
-        /// The value.
-        value: f64,
-    },
-    /// Element-wise arithmetic on two value channels: reads the numeric
-    /// payloads of the value registers `a` and `b` and allocates the result into
-    /// `dst`. The kernel preserves the operands' numeric TRACK: an `Int` pair
-    /// computes in `i64` (wrapping) and yields an `Int`, an `Integer` pair
-    /// computes exactly and yields an `Integer`, and a `Double` operand computes
-    /// in `f64` and yields a `Double`. Lowering makes both operands the same
-    /// kind (the solved instance fixes the `Num a` variable), so a mixed pair is
-    /// a lowering bug. Unbound operands are a fault, not `0.0`.
-    ValueAdd {
-        /// Destination value register (the result, on the operands' track).
-        dst: usize,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-        /// The numeric TRACK to compute on — the instance's own type, carried
-        /// EXPLICITLY rather than re-derived from the operands' runtime shape.
-        ///
-        /// The kernel is the OPERATION (`(+)` is one operation for every numeric
-        /// type), so it cannot answer "add WHAT". The type answers that, and
-        /// lowering already knows it: it just solved `Num a` at the call site.
-        /// Deriving it again at run time is what made a declared `data`
-        /// (`Sum(tag, fields)`) indistinguishable from `Integer` — both are
-        /// `Sum`, and they are told apart by TYPE, never by shape.
-        target: ValueTyTag,
-    },
-    /// See [`ValueInstr::ValueAdd`].
-    ValueSub {
-        /// Destination value register (the result, on the operands' track).
-        dst: usize,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-        /// The numeric TRACK to compute on — the instance's own type, carried
-        /// EXPLICITLY rather than re-derived from the operands' runtime shape.
-        ///
-        /// The kernel is the OPERATION (`(+)` is one operation for every numeric
-        /// type), so it cannot answer "add WHAT". The type answers that, and
-        /// lowering already knows it: it just solved `Num a` at the call site.
-        /// Deriving it again at run time is what made a declared `data`
-        /// (`Sum(tag, fields)`) indistinguishable from `Integer` — both are
-        /// `Sum`, and they are told apart by TYPE, never by shape.
-        target: ValueTyTag,
-    },
-    /// See [`ValueInstr::ValueAdd`].
-    ValueMul {
-        /// Destination value register (the result, on the operands' track).
-        dst: usize,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-        /// The numeric TRACK to compute on — the instance's own type, carried
-        /// EXPLICITLY rather than re-derived from the operands' runtime shape.
-        ///
-        /// The kernel is the OPERATION (`(+)` is one operation for every numeric
-        /// type), so it cannot answer "add WHAT". The type answers that, and
-        /// lowering already knows it: it just solved `Num a` at the call site.
-        /// Deriving it again at run time is what made a declared `data`
-        /// (`Sum(tag, fields)`) indistinguishable from `Integer` — both are
-        /// `Sum`, and they are told apart by TYPE, never by shape.
-        target: ValueTyTag,
-    },
-    /// `quot a b`: integer division truncated TOWARD ZERO (Report §6.4.2).
-    ///
-    /// A separate instruction from `ValueDiv` because they are different
-    /// operations on different class methods: `(/)` is `Fractional` and float
-    /// division, `quot` is `Integral` and integer division. Measured GHC:
-    /// `(-7) quot 2 = -3`, `(-7) div 2 = -4`.
-    ValueQuot {
-        /// Destination value register.
-        dst: usize,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-        /// The `Integral` TRACK (`Int` or `Integer`): carried, not re-derived,
-        /// so the read of each operand follows the instance's own type.
-        target: ValueTyTag,
-    },
-    /// `rem a b`: the remainder of `quot`, carrying the DIVIDEND's sign.
-    ValueRem {
-        /// Destination value register.
-        dst: usize,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-        /// The `Integral` TRACK (`Int` or `Integer`): carried, not re-derived,
-        /// so the read of each operand follows the instance's own type.
-        target: ValueTyTag,
-    },
-    /// `div a b`: integer division truncated toward NEGATIVE INFINITY.
-    ValueIntDiv {
-        /// Destination value register.
-        dst: usize,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-        /// The `Integral` TRACK (`Int` or `Integer`): carried, not re-derived,
-        /// so the read of each operand follows the instance's own type.
-        target: ValueTyTag,
-    },
-    /// `mod a b`: the remainder of `div`, carrying the DIVISOR's sign.
-    ValueMod {
-        /// Destination value register.
-        dst: usize,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-        /// The `Integral` TRACK (`Int` or `Integer`): carried, not re-derived,
-        /// so the read of each operand follows the instance's own type.
-        target: ValueTyTag,
-    },
-    /// See [`ValueInstr::ValueAdd`].
-    ValueDiv {
-        /// Destination value register (on the operands' track).
-        dst: usize,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-        /// The numeric TRACK to compute on — the instance's own type, carried
-        /// EXPLICITLY rather than re-derived from the operands' runtime shape.
-        ///
-        /// The kernel is the OPERATION (`(+)` is one operation for every numeric
-        /// type), so it cannot answer "add WHAT". The type answers that, and
-        /// lowering already knows it: it just solved `Num a` at the call site.
-        /// Deriving it again at run time is what made a declared `data`
-        /// (`Sum(tag, fields)`) indistinguishable from `Integer` — both are
-        /// `Sum`, and they are told apart by TYPE, never by shape.
-        target: ValueTyTag,
-    },
-    /// `compare a b`: the three-way order as an `Int` (`-1`/`0`/`1`).
-    ///
-    /// The order is [`value_cmp_ref`](crate::backend::interp::value_cmp_ref) —
-    /// the SAME structural total order `==`/`<` and the `Map`/`Set` binary
-    /// search use, so `compare a b < 0` can never disagree with `a < b`. A
-    /// `Double` therefore sorts NaN greatest and treats NaN as equal to NaN
-    /// (a genuine total order), and two values of different kinds compare by
-    /// `kind_rank`.
-    ///
-    /// **Recorded divergence (A8):** Haskell 2010 returns `Ordering`; rill has
-    /// no `Ordering` type yet, so `Ord.compare :: a -> a -> Int`.
-    ValueCompare3 {
-        /// Destination value register (an `Int`).
-        dst: usize,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-    },
-    /// `fromInteger n`: widen `n` to the instance's type — Haskell 2010
-    /// §6.4.1's `fromInteger :: Integer -> a`.
-    ///
-    /// `target` is REQUIRED: the instance decides the type and an unbound `dst`
-    /// register cannot (see [`ValueTyTag`]). The instruction accepts an `Int`
-    /// OR an `Integer` payload for the source, because the Prelude currently
-    /// declares `fromInteger : Int -> a`; Task 7 re-pins the signature at
-    /// `Integer` and the `Int` arm becomes unreachable rather than removed, so
-    /// both declaration generations are served by one instruction.
-    ValueFromInteger {
-        /// Destination value register.
-        dst: usize,
-        /// The source value register (an `Int` or an `Integer`).
-        src: usize,
-        /// The numeric track to build.
-        target: ValueTyTag,
-    },
-    /// `fromRational r`: convert an exact `Rational` to the instance's type —
-    /// Haskell 2010 §6.4.1's `fromRational :: Rational -> a`, the companion of
-    /// [`ValueInstr::ValueFromInteger`] and the operator every FRACTIONAL
-    /// literal denotes.
-    ///
-    /// `target` is required for the same reason: the instance decides the type
-    /// and an unbound `dst` register cannot (see [`ValueTyTag`]). The source is
-    /// an exact [`BigRational`] leaf, so a `Double` target performs the ONE
-    /// correctly-rounded conversion the lexer's exact payload deserves.
-    ValueFromRational {
-        /// Destination value register.
-        dst: usize,
-        /// The source value register (an exact `Rational`).
-        src: usize,
-        /// The numeric track to build.
-        target: ValueTyTag,
-    },
-    /// Construct a sum: alloc + write constructor + payload.
-    ValueConstructSum {
-        /// Destination value register.
-        dst: usize,
-        /// Constructor index.
-        ctor: u32,
-        /// Payload value registers.
-        payload: Vec<usize>,
-    },
-    /// Build one lazy cons cell: `Value::Cons(head, tail)`, with the tail NOT
-    /// forced.
-    ///
-    /// A CONSTRUCTOR, so it is n-ary by right (Haskell 2010 §4.1.3:
-    /// `data [a] = [] | a : [a]`, and a constructor's payload is a fixed field
-    /// list). It is its own instruction rather than `ValueConstructSum` because
-    /// a list is a DEDICATED arena variant, not a `Sum`: every list consumer
-    /// reads `Cons`/`Nil`, and routing `(:)` through `Sum` made `length ((:) 9.0
-    /// xs)` fault with "operand is not a list".
-    ValueConstructCons {
-        /// Destination value register.
-        dst: usize,
-        /// The head element.
-        head: usize,
-        /// The tail — NOT forced, which is what makes an infinite list
-        /// representable.
-        tail: usize,
-    },
-    /// Build the empty lazy list: `Value::Nil`.
-    ///
-    /// The niladic constructor of the same declaration (`[]`).
-    ValueConstructNil {
-        /// Destination value register.
-        dst: usize,
-    },
-    /// Apply a LIFTING constructor over an unboxed payload: `I#` for `Int`,
-    /// `D#` for `Double` (GHC's `data Int = I# Int#`, `data Double = D# Double#`).
-    ///
-    /// This is the ONE instruction whose whole purpose is the levity change.
-    /// Measured on GHC 9.10.3:
-    ///
-    /// * `instance Num Int#` → `Expected a lifted type, but 'Int#' is an IntRep
-    ///   type`, and `g :: Int#; g = 42#` → `Top-level bindings for unlifted
-    ///   types aren't allowed` — an unlifted type can hold no class instance and
-    ///   no binding;
-    /// * `b :: Int; b = 7` → `I# 7#`, so a literal reaches `Num`/`Show`/`Ord`
-    ///   only AFTER the constructor has produced a lifted value;
-    /// * `I#` has NO runtime cost: `h :: Int -> Int; h n = I# (unbox n)`
-    ///   compiles to a register move with no heap allocation, while a real
-    ///   `data Tuple2 = Tuple2 Int Int` allocates (`addq $24` + heap check).
-    ///
-    /// So the payload IS the representation and this instruction COPIES it into
-    /// `dst`: `Value::IntHash(7)` is simultaneously `7#` and `I# 7#`, exactly as in
-    /// GHC. The instruction exists so the IR shows the constructor that the type
-    /// system requires, and so a reader cannot mistake "a machine word" for "a
-    /// value of a lifted type".
-    /// Project a field: read `field` of the record in `slot`.
-    ValueProject {
-        /// Destination value register.
-        dst: usize,
-        /// Record value register.
-        slot: usize,
-        /// Field index.
-        field: usize,
-    },
-    /// COW-mutate a field of a record.
-    ValueUpdateField {
-        /// Record value register (in/out: may be COW-copied).
-        slot: usize,
-        /// Field index.
-        field: usize,
-        /// New field value register.
-        src: usize,
-    },
-    /// Unwrap a newtype to its inner value.
-    ValueUnwrap {
-        /// Destination value register.
-        dst: usize,
-        /// Newtype value register.
-        src: usize,
-    },
-    /// Apply a first-class callable.
-    ///
-    /// ONE argument, because every function in this language is UNARY
-    /// (Haskell 2010 §4.3.3 makes application curried: `f a b` IS `(f a) b`).
-    /// A multi-argument source form has already been split into a chain of
-    /// one-argument calls by [`Lowerer::emit_call`].
-    ///
-    /// The argument field used to be `args: Vec<usize>`. That allowed an n-ary
-    /// call to be BUILT, and the interpreter answered `args.first()` — every
-    /// argument after the first was silently dropped at run time, with the
-    /// `debug_assert!` that should have caught it compiled out in release. A
-    /// single register makes
-    /// the n-ary form unrepresentable, so the mistake cannot be written.
-    /// Apply a first-class callable.
-    ///
-    /// ONE instruction for four combinations, because they are the product of
-    /// TWO independent axes and nothing else:
-    ///
-    /// * `arg` — `Some` applies one argument, `None` is a NILADIC call (a CAF,
-    ///   or a body already fully applied when it was suspended). The list is not
-    ///   a slice: every function here is unary (Haskell 2010 §4.3.3 makes
-    ///   application curried), so an n-ary call is unrepresentable and the
-    ///   mistake cannot be written at all.
-    /// * `lazy` — `true` SUSPENDS the application as a thunk (complete mode),
-    ///   `false` runs it now. Leaving the mode out of the node made four
-    ///   instructions out of two flags, and a lazy-mode niladic call that fell
-    ///   through to the eager shape RAN an effect that was supposed to suspend
-    ///   (measured when a separate lazy-niladic variant was added for it; that
-    ///   variant is gone now — the flag covers the same case).
-    ///
-    /// The mode is stated here rather than read from [`EvalPolicy`] so the
-    /// instruction means what it says where it is emitted; it is redundant with
-    /// the policy at every emission site.
-    ValueApply {
-        /// Destination value register.
-        dst: usize,
-        /// Value register holding the [`Value::Callable`] to apply.
-        closure_slot: usize,
-        /// The argument's value register, or `None` for a niladic call.
-        arg: Option<usize>,
-        /// Whether the application is SUSPENDED (a thunk) rather than run now.
-        lazy: bool,
-    },
-    /// Construct a first-class function value: a [`Value::Callable`] over an
-    /// [`Ir::fragments`] body and the env record in `env`.
-    ///
-    /// ONE instruction for both shapes, because they differ by a SINGLE flag:
-    /// an EAGER closure (a function value awaiting application) has no memo
-    /// cell, and a LAZY binding (a thunk) has one. Measured: the interpreter's
-    /// two arms built the same `Value::Callable` and differed only in whether
-    /// they allocated a `Value::ThunkCell(Unforced)` first.
-    ///
-    /// `lazy` names the MODE, not the implementation: a thunk is built exactly
-    /// when calls are suspended ([`EvalPolicy::lazy_calls`]). It stays a field
-    /// rather than being read from the policy so the instruction means what it
-    /// says where it is emitted.
-    ValueMakeClosure {
-        /// Destination value register.
-        dst: usize,
-        /// The CAPTURED values, in fragment-capture order — the env is this
-        /// instruction's PAYLOAD, so it allocates the record. An empty list
-        /// means the body captures nothing.
-        env_fields: Vec<usize>,
-        /// Index into [`Ir::fragments`].
-        fragment: usize,
-        /// Whether this binding is SUSPENDED (a thunk) rather than an eager
-        /// closure awaiting application.
-        lazy: bool,
-    },
-    /// Drop a value (RC--, free at 0).
-    ValueDrop {
-        /// Value register to drop.
-        src: usize,
-    },
-    /// Read a named parameter slot as a Double value.
-    ///
-    /// The IR index selects a NAME in [`Ir::params`]; the run-time store is the
-    /// world's name-addressed [`rill_core::Params`] map. `?sample_rate` is an
-    /// ordinary entry there, like every other parameter.
-    ValueReadParam {
-        /// Destination value register.
-        dst: usize,
-        /// Index into [`Ir::params`].
-        idx: usize,
-    },
-    /// The unit value `()` (`Value::Void`).
-    ValueConstVoid {
-        /// Destination value register.
-        dst: usize,
-    },
-    /// An opaque runtime handle constant (the stdio stream handles). Programs
-    /// cannot construct opaque values themselves; only runtime-provided
-    /// constants such as `stdout`/`stderr` lower to this instruction.
-    ValueConstOpaque {
-        /// Destination value register.
-        dst: usize,
-        /// The handle payload.
-        handle: u32,
-    },
-    /// String literal.
-    ValueConstString {
-        /// Destination value register.
-        dst: usize,
-        /// The value.
-        value: String,
-    },
-    /// Value-track comparison.
-    ValueCompare {
-        /// Destination value register.
-        dst: usize,
-        /// Comparison operator.
-        op: CmpOp,
-        /// Left operand value register.
-        a: usize,
-        /// Right operand value register.
-        b: usize,
-    },
-    /// Value-track boolean negation: `not b`.
-    ValueNot {
-        /// Destination value register.
-        dst: usize,
-        /// Boolean operand value register.
-        src: usize,
-    },
-    /// Latch a `ProcessError::Processing` for this run (runtime match
-    /// non-exhaustive). The run fails when the latch is consumed by the
-    /// entry-fragment runner.
-    ValueSetError,
-    /// `error msg` — Haskell 2010 Prelude §9.1's `error :: String -> a`, the
-    /// value track's only source-level BOTTOM. The register `src` holds the
-    /// message as a `Value::String`; the instruction latches the run's fault
-    /// with that text (the same clean channel the array holes use) and leaves
-    /// `dst` unset, because a faulting expression has no value. It allocates
-    /// nothing on the successful path — there is no successful path.
-    ValueFault {
-        /// Destination value register (left unset — never read).
-        dst: usize,
-        /// Value register holding the message.
-        src: usize,
-    },
-    /// Latches the clean "array: undefined array element" fault. The only
-    /// ever-instantiated copy lives in the program's synthetic hole fragment
-    /// (see [`Ir::array_hole_frag`]) — forcing an unlisted position of an
-    /// M8 `array`/`arrayFromAssocs` array runs it and faults.
-    ValueArrayHoleFault,
-    /// Move an arena ref between registers (`dst = src; src = None`) — an
-    /// ownership transfer used at control-flow join points.
-    ValueMove {
-        /// Destination value register.
-        dst: usize,
-        /// Source value register (cleared by the move).
-        src: usize,
-    },
-    /// Dispatch an effect operation.
-    ///
-    /// For [`ValueEffectOp::RunST`] / [`ValueEffectOp::RunSTArray`] the single
-    /// argument register holds the `ST` value; the interpreter runs the whole
-    /// region and writes the region's result (`runST`) or its frozen
-    /// `Array` (`runSTArray`) to `dst`. For the STRef/STArray operations the
-    /// arguments are the operation's operands; the interpreter builds a
-    /// [`Value::BuiltinCallable`](crate::arena::Value::BuiltinCallable) capturing
-    /// them and writes that to `dst` (the `unST` field of the `ST` record the
-    /// lowering wraps around it).
-    ValueEffectOp {
-        /// Destination value register.
-        dst: usize,
-        /// Effect operation.
-        op: ValueEffectOp,
-        /// Operand value registers.
-        args: Vec<usize>,
-    },
-    /// Force a value to WHNF, result into `dst`.
-    ValueForce {
-        /// Destination value register.
-        dst: usize,
-        /// Source value register.
-        src: usize,
-    },
-    // ---- Whole-buffer value ops ----
-    // Each op operates on a `Value::Buffer(usize)` value register. The physical
-    // memory is the world's page pool; mutation is in-place via `with_data_mut`.
-    /// Fill the destination buffer with a constant.
-    ValueBufferConst {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// Constant value to fill the whole buffer with.
-        value: f64,
-    },
-    /// Unary op in place on the destination buffer.
-    ValueBufferUn {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// Unary operation.
-        op: UnOp,
-        /// Source value register (holds `Value::Buffer(src)`).
-        src: usize,
-    },
-    /// Binary op combining two source buffers into the destination buffer.
-    ValueBufferBin {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// Binary operation.
-        op: BinArith,
-        /// First operand value register (holds `Value::Buffer(a)`).
-        a: usize,
-        /// Second operand value register (holds `Value::Buffer(b)`).
-        b: usize,
-    },
-    /// Fill a buffer with a scalar value register's Double payload.
-    ValueBufferFill {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// Source scalar value register (Double).
-        src: usize,
-    },
-    /// Call a whole-buffer built-in: `srcs` operand registers → ONE result in
-    /// `dst`. The boundary unboxes the operands into samples, runs
-    /// `Algorithm::process`, and boxes the result as one arena value; a foreign
-    /// call therefore has no output COUNT.
-    ///
-    /// The algorithm is named by a VALUE (a register holding
-    /// [`Value::Builtin`]), not by an index into a compile-time table: an
-    /// instance is created by execution, where the program creates it. Its
-    /// named parameters are written before `process`.
-    ///
-    /// The operand is ONE `Option<usize>`, not a `Vec`: every `foreign`
-    /// declaration in the catalog is
-    /// `a1 -> … -> aN -> FixedBuffer elem -> FixedBuffer elem`, so the arrow has
-    /// exactly one buffer parameter once the scalars are bound by currying.
-    /// That is the same unary shape every other application has (Haskell 2010
-    /// §4.3.3), and stating it here is what lets the interpreter FORCE the
-    /// operand like `apply_callable` does — the `Vec` form read the registers
-    /// directly and so missed a suspended operand in `Mode::Complete`.
-    ValueCallForeign {
-        /// Destination value register (first output; holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// The operand's value register, or `None` when the arrow has NO buffer
-        /// parameter.
-        ///
-        /// `None` is a real state, not a formality: a GENERATOR is
-        /// `Double -> … -> FixedBuffer elem` — its buffers are the RESULT, so
-        /// `square 0.0 1.0 0.0` has no operand at all — while a FILTER is
-        /// `… -> FixedBuffer elem -> FixedBuffer elem` and has exactly one
-        /// (measured: the catalog's only two shapes). The scalars are bound by
-        /// currying, so there is never more than one, which is what keeps the
-        /// instruction unary and n-ary application reserved for constructors.
-        arg: Option<usize>,
-        /// Value register holding the `Value::Builtin` handle to run.
-        callee: usize,
-    },
-    /// Create a CURRIED built-in VALUE and store it in `dst`.
-    ///
-    /// This is the instruction that makes a built-in an ordinary function:
-    /// `fold` in value position is not a call, it is a `BuiltinCallable` with an
-    /// EMPTY argument record, and each `ValueApply` on it appends one argument
-    /// to that record. The last one runs the operation.
-    ///
-    /// MEASURED why this shape is the right one: `ValueCallBuiltin` took up to
-    /// THREE argument registers in one instruction (784 sites, 1560 argument
-    /// slots), which made an n-ary application expressible and put every
-    /// operation's argument reading inside a single 1593-line `match` with 33
-    /// arms and 88 repeated "missing argument" latches. A curried value has no
-    /// arity to declare: `fold f z xs` is three one-argument applications, the
-    /// same shape as a user function.
-    ValueCreateBuiltinCallable {
-        /// Destination value register (holds `Value::BuiltinCallable`).
-        dst: usize,
-        /// The primitive this callable will run once it has its arguments.
-        ///
-        /// ONE instruction covers BOTH families, because `PrimOp` already does:
-        /// a value operation and an effect are both curried primitives applied
-        /// one argument at a time. A separate instruction per family is what let
-        /// `ValueEffectOp` keep an `args: Vec<usize>` — an n-ary application the
-        /// language does not have.
-        op: crate::arena::PrimOp,
-    },
-    /// Create a built-in instance and store a handle in `dst`.
-    ///
-    /// This is where an algorithm comes into existence: the program executes
-    /// this instruction where it needs the built-in, so nothing is constructed
-    /// at seat and an unreached site constructs nothing.
-    ValueCreateBuiltin {
-        /// Destination value register (holds `Value::Builtin { instance }`).
-        dst: usize,
-        /// Index into [`Ir::builtins`] — the RECIPE to build.
-        recipe: usize,
-    },
-    /// One-pole scan across a block: `y[0] = a·x[0]`,
-    /// `y[i] = y[i-1] + a·(x[i] - y[i-1])`.
-    ///
-    /// The accumulator is THIS instruction's loop variable. It starts at zero,
-    /// folds sample by sample, and is forgotten on return — so a run depends
-    /// only on its input. The previous shape kept the accumulator in
-    /// `WorldState` and swapped it between runs, which made `smooth` depend on
-    /// how many times the program had been run.
-    ValueBufferScan {
-        /// Destination value register (holds `Value::Buffer(dst)`).
-        dst: usize,
-        /// Source buffer register (holds `Value::Buffer(src)`).
-        src: usize,
-        /// Buffer register holding the coefficient `a` (0..=1).
-        coef: usize,
-    },
-}
-
-impl ValueInstr {
-    /// Whether this instruction SUSPENDS its computation instead of running it.
-    ///
-    /// The evaluation model is a FLAG on two instructions, not a variant of its
-    /// own: `ValueApply` and `ValueMakeClosure` each decide between running now
-    /// and building a thunk. A test — or a report — that asks "does this
-    /// program use the lazy model" must ask THIS, not match on `Debug` text:
-    /// measured, a string search for a former variant name silently stopped
-    /// matching when the four call instructions became one.
-    ///
-    /// No other instruction suspends. A dependency that also needs this
-    /// question answered must extend this match, which is the point of keeping
-    /// it in one place.
-    pub fn is_suspended(&self) -> bool {
-        match self {
-            ValueInstr::ValueApply { lazy, .. } => *lazy,
-            ValueInstr::ValueMakeClosure { lazy, .. } => *lazy,
-            _ => false,
-        }
-    }
-
-    /// Visit the registers this instruction READS, in consumption order.
-    ///
-    /// Used by the IR's own analyses (a body's incoming argument, its live-out
-    /// result) — not by execution, which reads its operands directly.
-    pub fn for_each_operand(&self, mut f: impl FnMut(usize)) {
-        use ValueInstr::*;
-        match self {
-            // No register operand. `cell`/`slot`-as-frame references live in the
-            // frame, not in a numbered register.
-            ValueBindCell { .. }
-            | ValueConstInt { .. }
-            | ValueConstInteger { .. }
-            | ValueConstDouble { .. }
-            | ValueConstBytes { .. }
-            | ValueConstVoid { .. }
-            | ValueConstOpaque { .. }
-            | ValueConstString { .. }
-            | ValueConstructNil { .. }
-            | ValueBufferConst { .. }
-            | ValueReadParam { .. }
-            | ValueReadCell { .. }
-            | ValueCreateBuiltin { .. }
-            | ValueCreateBuiltinCallable { .. }
-            | ValueProject { .. }
-            | ValueUpdateField { .. }
-            | ValueSetError
-            | ValueArrayHoleFault => {}
-
-            ValueWriteCell { src, .. } | ValueDrop { src } => f(*src),
-
-            ValueIntegerTag { src, .. }
-            | ValueIntegerMagnitudeBytes { src, .. }
-            | ValuePrimitiveConvert { src, .. }
-            | ValueFromInteger { src, .. }
-            | ValueFromRational { src, .. }
-            | ValueUnwrap { src, .. }
-            | ValueNot { src, .. }
-            | ValueFault { src, .. }
-            | ValueMove { src, .. }
-            | ValueForce { src, .. }
-            | ValueBufferUn { src, .. }
-            | ValueBufferFill { src, .. } => f(*src),
-
-            ValueApply {
-                closure_slot, arg, ..
-            } => {
-                f(*closure_slot);
-                if let Some(a) = arg {
-                    f(*a);
-                }
-            }
-            ValueCallForeign { arg, callee, .. } => {
-                f(*callee);
-                if let Some(a) = arg {
-                    f(*a);
-                }
-            }
-            ValueEffectOp { args, .. } => {
-                for r in args.iter() {
-                    f(*r);
-                }
-            }
-            ValueConstructSum { payload, .. } => {
-                for r in payload.iter() {
-                    f(*r);
-                }
-            }
-            ValueMakeClosure { env_fields, .. } => {
-                for r in env_fields.iter() {
-                    f(*r);
-                }
-            }
-            ValueCompareBigInt { a, b, .. }
-            | ValueAdd { a, b, .. }
-            | ValueSub { a, b, .. }
-            | ValueMul { a, b, .. }
-            | ValueQuot { a, b, .. }
-            | ValueRem { a, b, .. }
-            | ValueIntDiv { a, b, .. }
-            | ValueMod { a, b, .. }
-            | ValueDiv { a, b, .. }
-            | ValueCompare { a, b, .. }
-            | ValueCompare3 { a, b, .. }
-            | ValueConstructCons {
-                head: a, tail: b, ..
-            }
-            | ValueBufferBin { a, b, .. } => {
-                f(*a);
-                f(*b);
-            }
-            ValueBufferScan { src, coef, .. } => {
-                f(*src);
-                f(*coef);
-            }
-        }
-    }
-
-    /// Visit the registers this instruction WRITES.
-    pub fn for_each_result(&self, mut f: impl FnMut(usize)) {
-        use ValueInstr::*;
-        match self {
-            ValueWriteCell { .. }
-            | ValueUpdateField { .. }
-            | ValueDrop { .. }
-            | ValueSetError
-            | ValueArrayHoleFault => {}
-            ValueBindCell { dst }
-            | ValueCreateBuiltinCallable { dst, .. }
-            | ValueReadCell { dst, .. }
-            | ValueConstInt { dst, .. }
-            | ValueConstInteger { dst, .. }
-            | ValueConstDouble { dst, .. }
-            | ValueConstBytes { dst, .. }
-            | ValueConstVoid { dst }
-            | ValueConstOpaque { dst, .. }
-            | ValueConstString { dst, .. }
-            | ValueConstructNil { dst }
-            | ValueReadParam { dst, .. }
-            | ValueCreateBuiltin { dst, .. }
-            | ValueIntegerTag { dst, .. }
-            | ValueIntegerMagnitudeBytes { dst, .. }
-            | ValuePrimitiveConvert { dst, .. }
-            | ValueCompareBigInt { dst, .. }
-            | ValueAdd { dst, .. }
-            | ValueSub { dst, .. }
-            | ValueMul { dst, .. }
-            | ValueQuot { dst, .. }
-            | ValueRem { dst, .. }
-            | ValueIntDiv { dst, .. }
-            | ValueMod { dst, .. }
-            | ValueDiv { dst, .. }
-            | ValueFromInteger { dst, .. }
-            | ValueFromRational { dst, .. }
-            | ValueConstructSum { dst, .. }
-            | ValueConstructCons { dst, .. }
-            | ValueProject { dst, .. }
-            | ValueUnwrap { dst, .. }
-            | ValueApply { dst, .. }
-            | ValueMakeClosure { dst, .. }
-            | ValueCompare { dst, .. }
-            | ValueCompare3 { dst, .. }
-            | ValueNot { dst, .. }
-            | ValueFault { dst, .. }
-            | ValueMove { dst, .. }
-            | ValueEffectOp { dst, .. }
-            | ValueForce { dst, .. }
-            | ValueBufferConst { dst, .. }
-            | ValueBufferUn { dst, .. }
-            | ValueBufferBin { dst, .. }
-            | ValueBufferFill { dst, .. }
-            | ValueCallForeign { dst, .. }
-            | ValueBufferScan { dst, .. } => f(*dst),
-        }
-    }
-}
-
 /// Layout for value-track persistent storage.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ValueLayout {
@@ -2123,7 +1285,7 @@ pub struct FragmentIr {
     pub ty: crate::types::ty::ValueTy,
     /// Number of value registers (args + temps).
     pub num_value_regs: usize,
-    // NO `result_reg`. A body's result is carried by its `ValueTerm::Halt`,
+    // NO `result_reg`. A body's result is held by the machine walk,
     // because the walk that produces it RETURNS it. The field existed only
     // because the walker returned `()`, and every caller then read a register
     // number it had never been given.
@@ -2145,7 +1307,7 @@ pub struct StateLayout {
 /// A built-in CONSTRUCTION RECIPE, not a live instance.
 ///
 /// The IR records WHAT to build where the program builds it; the instance
-/// itself is created by execution ([`ValueInstr::ValueCreateBuiltin`]), so a
+/// itself is created by execution ([`Op::CreateBuiltin`]), so a
 /// call site the program never reaches creates nothing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuiltinSpec {
@@ -2336,7 +1498,7 @@ pub struct Ir {
     pub names: crate::types::symbol::Interner,
     /// Persistent state layout.
     pub state: StateLayout,
-    /// Built-in construction RECIPES, indexed by [`ValueInstr::ValueCreateBuiltin`].
+    /// Built-in construction RECIPES, indexed by [`Op::CreateBuiltin`].
     pub builtins: Vec<BuiltinSpec>,
     /// Named parameter definitions, indexed by [`Instr::ReadParam::idx`].
     pub params: Vec<ParamDef>,
@@ -2370,10 +1532,10 @@ pub struct Ir {
     /// store for the wrong body, so `main` declared after a five-slot `sum`
     /// received five slots of its own and wrote the rest into the call scratch.
     pub num_value_regs: usize,
-    /// Compiled function bodies, indexed by [`ValueInstr::ValueMakeClosure`]'s
-    /// `fragment` field and dispatched by [`ValueInstr::ValueApply`].
+    /// Compiled function bodies, indexed by [`Rhs::Closure`]'s
+    /// `fragment` field and dispatched by [`Op::Apply`].
     /// Function bodies: fragments of the value track, dispatched by
-    /// [`ValueInstr::ValueApply`]. Shared via `Arc` so a dispatch shares the
+    /// [`Op::Apply`]. Shared via `Arc` so a dispatch shares the
     /// fragment without cloning it (no heap allocation on the RT path).
     pub fragments: Vec<std::sync::Arc<FragmentIr>>,
     /// The index of the program's synthetic hole fragment, `Some` iff lowering
@@ -2602,7 +1764,7 @@ impl Ir {
             f.blocks_ref()
                 .iter()
                 .flat_map(|b| &b.instrs)
-                .any(ValueInstr::is_suspended)
+                .any(|s| s.is_suspended())
         };
         self.fragments.iter().any(|f| in_fragment(f))
             || self
@@ -2685,14 +1847,23 @@ mod value_ir_tests {
     }
 
     #[test]
-    fn lazy_and_force_instructions_exist() {
-        let _ = ValueInstr::ValueMakeClosure {
-            dst: 0,
-            env_fields: Vec::new(),
-            fragment: 2,
-            lazy: false,
+    fn lazy_closure_and_force_atoms_exist() {
+        let closure = Stmt::Let {
+            dst: Some(0),
+            rhs: Rhs::Closure {
+                fragment: 2,
+                captures: Vec::new(),
+                lazy: false,
+            },
         };
-        let _ = ValueInstr::ValueForce { dst: 0, src: 1 };
+        let force = Stmt::Let {
+            dst: Some(1),
+            rhs: Rhs::Prim {
+                op: Op::Demand,
+                args: vec![Atom::Reg(0)],
+            },
+        };
+        let _ = (closure, force);
     }
 }
 

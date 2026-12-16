@@ -128,7 +128,18 @@ fn projections(f: &crate::ir::FragmentIr) -> usize {
     f.blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
-        .filter(|i| matches!(i, crate::ir::ValueInstr::ValueProject { .. }))
+        .filter(|i| {
+            matches!(
+                i,
+                crate::ir::Stmt::Let {
+                    rhs: crate::ir::Rhs::Prim {
+                        op: crate::ir::Op::Project(_),
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
         .count()
 }
 

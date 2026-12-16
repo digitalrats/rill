@@ -67,7 +67,7 @@ pub mod program_serde;
 
 pub use arena::{Arena, ArenaError, ArenaRef, DictSlot, ThunkState, Value, ValueKind};
 pub use error::{CompileError, Span};
-pub use ir::{Ir, ValueInstr, ValueLayout, ValueTyTag};
+pub use ir::{Atom, Ir, Lit, Op, Rhs, Stmt, Term, ValueLayout, ValueTyTag};
 pub use program::{WorldConfig, WorldState};
 pub use program_runner::{run_on_stack, ProgramRunner};
 pub use serde_def::{compile_def, RillLangDef};
@@ -617,7 +617,16 @@ entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
                 .iter()
                 .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref()))
                 .flat_map(|b| &b.instrs)
-                .any(|i| matches!(i, ir::ValueInstr::ValueCallForeign { .. })),
+                .any(|i| matches!(
+                    i,
+                    ir::Stmt::Let {
+                        rhs: ir::Rhs::Prim {
+                            op: ir::Op::CallForeign,
+                            ..
+                        },
+                        ..
+                    }
+                )),
             "the block calls must instantiate their foreign builtins"
         );
         assert_eq!(

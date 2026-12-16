@@ -111,32 +111,34 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
     // A `Double` target: the fused unlifted constant, exactly as GHC emits.
     let ir = crate::compile_eval::<f32, 256>("", "(1.5 :: Double)", crate::mode::Mode::Realtime)
         .expect("must compile");
-    let names: Vec<String> = ir
+    let stmts: Vec<&crate::ir::Stmt> = ir
         .entry_body()
         .expect("entry track")
         .blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
-        .map(|i| {
-            format!("{i:?}")
-                .split(" {")
-                .next()
-                .unwrap_or("")
-                .to_string()
-        })
         .collect();
     assert_eq!(
-        names,
-        vec![
-            "ValueConstDouble".to_string(),
-            "ValueConstructSum".to_string()
-        ],
+        stmts.len(),
+        2,
         "a `Double`-targeted literal is the payload PLUS its constructor — GHC \
          9.10.3 measures `a :: Double; a = 1.5` as `D# 1.5##`, TWO things: the \
-         unlifted constant `1.5##` and the constructor `D#` that lifts it. This \
-         assertion used to demand ONE fused constant, which contradicted the \
-         GHC spelling its own doc comment quoted. got {names:?}"
+         unlifted constant `1.5##` and the constructor `D#` that lifts it"
     );
+    assert!(matches!(
+        stmts[0],
+        crate::ir::Stmt::Let {
+            rhs: crate::ir::Rhs::Atom(crate::ir::Atom::Lit(crate::ir::Lit::Double(_))),
+            ..
+        }
+    ));
+    assert!(matches!(
+        stmts[1],
+        crate::ir::Stmt::Let {
+            rhs: crate::ir::Rhs::Con { tag: 0, .. },
+            ..
+        }
+    ));
 
     // A `Ratio` target: the constructed record IS the value — GHC builds
     // `:% (IS 1#) (IS 1#)` there too, and needs no transformer because
@@ -144,31 +146,38 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
     let ir =
         crate::compile_eval::<f32, 256>("", "(1.5 :: Ratio Integer)", crate::mode::Mode::Realtime)
             .expect("must compile");
-    let names: Vec<String> = ir
+    let has_con = ir
         .entry_body()
         .expect("entry track")
         .blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
-        .map(|i| {
-            format!("{i:?}")
-                .split(" {")
-                .next()
-                .unwrap_or("")
-                .to_string()
-        })
-        .collect();
-    assert!(
-        names.iter().any(|n| n == "ValueConstructSum"),
-        "a `Ratio` literal is a CONSTRUCTED value — `data Ratio a = a :% a` has \
-         one constructor, so it builds the same `Sum(tag, payload)` shape every \
-         declared `data` builds and there is no record-specific instruction, \
-         got {names:?}"
-    );
-    assert!(
-        !names.iter().any(|n| n == "ValueConstDouble"),
-        "a `Ratio` literal is not a fused Double, got {names:?}"
-    );
+        .any(|i| {
+            matches!(
+                i,
+                crate::ir::Stmt::Let {
+                    rhs: crate::ir::Rhs::Con { .. },
+                    ..
+                }
+            )
+        });
+    assert!(has_con, "a `Ratio` literal is a CONSTRUCTED value");
+    let has_double_lit = ir
+        .entry_body()
+        .expect("entry track")
+        .blocks_ref()
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .any(|i| {
+            matches!(
+                i,
+                crate::ir::Stmt::Let {
+                    rhs: crate::ir::Rhs::Atom(crate::ir::Atom::Lit(crate::ir::Lit::Double(_))),
+                    ..
+                }
+            )
+        });
+    assert!(!has_double_lit, "a `Ratio` literal is not a fused Double");
 }
 
 /// The integer path is the reference: same two pieces, same order. Pinning it
@@ -177,25 +186,30 @@ fn a_fractional_literal_has_the_constructor_then_the_transformer() {
 fn an_integer_literal_has_the_same_two_piece_shape() {
     let ir = crate::compile_eval::<f32, 256>("", "(42 :: Int)", crate::mode::Mode::Realtime)
         .expect("must compile");
-    let names: Vec<String> = ir
+    let stmts: Vec<&crate::ir::Stmt> = ir
         .entry_body()
         .expect("entry track")
         .blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
-        .map(|i| {
-            format!("{i:?}")
-                .split(" {")
-                .next()
-                .unwrap_or("")
-                .to_string()
-        })
         .collect();
     assert_eq!(
-        names,
-        vec!["ValueConstInt".to_string(), "ValueConstructSum".to_string()],
-        "a fixed `Int` literal is `I# 42#` (GHC 9.10.3, measured): the payload \
-         plus its constructor, NOT an `Integer` followed by `fromInteger`. A \
-         fixed target never reaches the class transformer; got {names:?}"
+        stmts.len(),
+        2,
+        "a fixed `Int` literal is `I# 42#`: payload plus constructor"
     );
+    assert!(matches!(
+        stmts[0],
+        crate::ir::Stmt::Let {
+            rhs: crate::ir::Rhs::Atom(crate::ir::Atom::Lit(crate::ir::Lit::Int(42))),
+            ..
+        }
+    ));
+    assert!(matches!(
+        stmts[1],
+        crate::ir::Stmt::Let {
+            rhs: crate::ir::Rhs::Con { tag: 0, .. },
+            ..
+        }
+    ));
 }

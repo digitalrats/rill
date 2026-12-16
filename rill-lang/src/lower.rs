@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{Decl, Expr, MatchArm, Module, Param, Pattern};
 use crate::error::{CompileError, Span};
 use crate::ir::{
-    BinArith, BuiltinSpec, CmpOp, FragmentIr, Ir, ParamDef, StateLayout, UnOp, ValueBlock,
-    ValueBuiltinOp, ValueEffectOp, ValueInstr, ValueLayout, ValueTerm,
+    Alt, Atom, BinArith, BuiltinSpec, CmpOp, FragmentIr, Ir, Lit, Op, ParamDef, Rhs, StateLayout,
+    Stmt, Term, UnOp, ValueBlock, ValueBuiltinOp, ValueEffectOp, ValueLayout,
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedModule;
@@ -329,65 +329,35 @@ enum Local {
 /// original), so counting it is a conservative over-approximation that also
 /// covers the transient extra slot mid-COW. `ValueCallFunc` counts too: its
 /// `dst` result is a fresh `copy` of the fragment's output.
-fn is_alloc_producing(i: &ValueInstr) -> bool {
-    matches!(
-        i,
-        ValueInstr::ValueConstInt { .. }
-            | ValueInstr::ValueConstInteger { .. }
-            | ValueInstr::ValueCompareBigInt { .. }
-            // The two classification kernels each allocate their `Int` result, so
-            // the arena is provisioned for them: omitting them left the capacity
-            // 8 raw slots short per call (32 after the safety multiplier), which
-            // the arena-exhaustion path turns into a hard error.
-            | ValueInstr::ValueIntegerTag { .. }
-            | ValueInstr::ValueIntegerMagnitudeBytes { .. }
-            | ValueInstr::ValueConstDouble { .. }
-            | ValueInstr::ValueConstBytes { .. }
-            | ValueInstr::ValueAdd { .. }
-            | ValueInstr::ValueSub { .. }
-            | ValueInstr::ValueMul { .. }
-            | ValueInstr::ValueDiv { .. }
-            | ValueInstr::ValueConstructSum { .. }
-            | ValueInstr::ValueBindCell { .. }
-            | ValueInstr::ValueReadCell { .. }
-            | ValueInstr::ValueUpdateField { .. }
-            | ValueInstr::ValueMakeClosure { .. }
-            | ValueInstr::ValueConstVoid { .. }
-            | ValueInstr::ValueConstOpaque { .. }
-            | ValueInstr::ValueReadParam { .. }
-            | ValueInstr::ValueConstString { .. }
-            | ValueInstr::ValueCompare { .. }
-            | ValueInstr::ValueCompare3 { .. }
-            | ValueInstr::ValueFromInteger { .. }
-            // `fromRational` allocates its result slot exactly like
-            // `fromInteger`. Its absence was invisible while a fractional
-            // literal emitted ONE fused constant (`ValueConstDouble`, which IS
-            // counted); once the literal became `Ratio construction +
-            // fromRational` (OD-75), the uncounted instruction left the arena
-            // 24 slots short per literal and programs began dying with
-            // "value buffer pool exhausted".
-            | ValueInstr::ValueFromRational { .. }
-            | ValueInstr::ValueNot { .. }
-            // A created callable allocates TWO slots: the empty argument record
-            // and the `BuiltinCallable` value itself. Omitting it left the arena
-            // short by exactly that much per primitive application, which turned
-            // `length []` into "value arena capacity" — measured after primitive
-            // applications became curried values.
-            | ValueInstr::ValueCreateBuiltinCallable { .. }
-            | ValueInstr::ValueForce { .. }
-            // Primitive effects allocate the effect closure and (for `RunST`)
-            // the region's token, pair, and result.
-            | ValueInstr::ValueEffectOp { .. }
-            // Whole-buffer value ops allocate the `Value::Buffer` marker slot.
-            | ValueInstr::ValueBufferConst { .. }
-            | ValueInstr::ValueBufferUn { .. }
-            | ValueInstr::ValueBufferBin { .. }
-            | ValueInstr::ValueBufferFill { .. }
-            | ValueInstr::ValueCallForeign { .. }
-            // The scan allocates the `Value::Buffer` marker slot like every
-            // other buffer op.
-            | ValueInstr::ValueBufferScan { .. }
-    )
+fn is_alloc_producing(i: &Stmt) -> bool {
+    let Stmt::Let { rhs, .. } = i;
+    match rhs {
+        Rhs::Atom(_) => false,
+        Rhs::Con { .. } => true,
+        Rhs::Closure { .. } => true,
+        Rhs::Prim { op, .. } => !matches!(
+            op,
+            Op::Apply { .. }
+                | Op::Project(_)
+                | Op::Move
+                | Op::Drop
+                | Op::WriteCell { .. }
+                | Op::ReadCell(_)
+                | Op::SetError
+                | Op::ArrayHoleFault
+                | Op::Compare(_)
+                | Op::Builtin(ValueBuiltinOp::EqInt)
+                | Op::Builtin(ValueBuiltinOp::EqInteger)
+                | Op::Builtin(ValueBuiltinOp::EqDouble)
+                | Op::Builtin(ValueBuiltinOp::EqChar)
+                | Op::Builtin(ValueBuiltinOp::LtInt)
+                | Op::Builtin(ValueBuiltinOp::LtInteger)
+                | Op::Builtin(ValueBuiltinOp::LtDouble)
+                | Op::Builtin(ValueBuiltinOp::LtChar)
+                | Op::Builtin(ValueBuiltinOp::IntegerTag)
+                | Op::Builtin(ValueBuiltinOp::IntegerMagnitudeBytes)
+        ),
+    }
 }
 
 /// The extra arena slots a fragment's `ValueCallLazy` instructions need for
@@ -400,7 +370,18 @@ fn lazy_call_arg_slots(f: &crate::ir::FragmentIr) -> usize {
     f.blocks_ref()
         .iter()
         .flat_map(|b| &b.instrs)
-        .filter(|i| matches!(i, ValueInstr::ValueApply { lazy: true, .. }))
+        .filter(|i| {
+            matches!(
+                i,
+                Stmt::Let {
+                    rhs: Rhs::Prim {
+                        op: Op::Apply { lazy: true },
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
         .count()
 }
 
@@ -898,7 +879,7 @@ struct Lowerer<'a> {
     /// element slots). With `value_builtin_ty` propagating source caps, these
     /// types carry the exact capacities the runtime allocates.
     container_tys: Vec<ValueTy>,
-    /// First-class function values referenced by [`ValueInstr::ValueMakeClosure`].
+    /// First-class function values referenced by [`Rhs::Closure`].
     /// A bare reference to a user definition in value position allocates an
     /// eager [`Value::Callable`] referencing the entry's index.
     /// Scope stack of value locals: name → (where it lives, value type).
@@ -963,7 +944,7 @@ struct Lowerer<'a> {
     /// expected-type threading.
     head_arg_bindings: Vec<HashMap<String, ValueTy>>,
     /// Compiled function bodies (lambda literals), indexed by
-    /// [`ValueInstr::ValueMakeClosure`]'s `fragment` field.
+    /// [`Rhs::Closure`]'s `fragment` field.
     fragments: Vec<std::sync::Arc<FragmentIr>>,
 
     /// Free-variable names of the lambda currently being lowered into a
@@ -1188,15 +1169,17 @@ impl<'a> Lowerer<'a> {
             // constructor exists for the TYPE, and `Value::IntHash(7)` is at once
             // `7#` and `I# 7#`.
             let payload = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstInt {
-                dst: payload,
-                value: literal_to_i64(v),
+            self.emit_value(Stmt::Let {
+                dst: Some(payload),
+                rhs: Rhs::Atom(Atom::Lit(Lit::Int(literal_to_i64(v)))),
             });
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstructSum {
-                dst,
-                ctor: 0,
-                payload: vec![payload],
+            self.emit_value(Stmt::Let {
+                dst: Some(dst),
+                rhs: Rhs::Con {
+                    tag: 0,
+                    fields: vec![Atom::Reg(payload)],
+                },
             });
             return Ok((dst, expected.expect("the branch tested it")));
         }
@@ -1209,15 +1192,17 @@ impl<'a> Lowerer<'a> {
             // signal program. `literal_to_f64` parses the DECIMAL text, so an
             // out-of-range magnitude saturates exactly as GHC's does.
             let payload = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstDouble {
-                dst: payload,
-                value: literal_to_f64(v),
+            self.emit_value(Stmt::Let {
+                dst: Some(payload),
+                rhs: Rhs::Atom(Atom::Lit(Lit::Double(literal_to_f64(v)))),
             });
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstructSum {
-                dst,
-                ctor: 0,
-                payload: vec![payload],
+            self.emit_value(Stmt::Let {
+                dst: Some(dst),
+                rhs: Rhs::Con {
+                    tag: 0,
+                    fields: vec![Atom::Reg(payload)],
+                },
             });
             return Ok((dst, expected.expect("the branch tested it")));
         }
@@ -1233,11 +1218,13 @@ impl<'a> Lowerer<'a> {
             )
         });
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueFromInteger {
-            dst,
-            src: exact,
-            target: self.conversion_tag(&target),
-        });
+        let op = match self.conversion_tag(&target) {
+            crate::ir::ValueTyTag::Int => ValueBuiltinOp::FromIntegerInt,
+            crate::ir::ValueTyTag::Integer => ValueBuiltinOp::FromIntegerInteger,
+            crate::ir::ValueTyTag::Double => ValueBuiltinOp::FromIntegerDouble,
+            crate::ir::ValueTyTag::Buffer => ValueBuiltinOp::FromIntegerBuffer,
+        };
+        self.emit_prim(dst, Op::Builtin(op), vec![Atom::Reg(exact)]);
         Ok((dst, target))
     }
 
@@ -1261,7 +1248,10 @@ impl<'a> Lowerer<'a> {
         let payload = match small {
             Some(i) => {
                 let r = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstInt { dst: r, value: i });
+                self.emit_value(Stmt::Let {
+                    dst: Some(r),
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Int(i))),
+                });
                 r
             }
             None => {
@@ -1270,18 +1260,20 @@ impl<'a> Lowerer<'a> {
                     bytes.insert(0, 0);
                 }
                 let r = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstBytes {
-                    dst: r,
-                    value: bytes,
+                self.emit_value(Stmt::Let {
+                    dst: Some(r),
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Bytes(bytes))),
                 });
                 r
             }
         };
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstructSum {
-            dst,
-            ctor: tag,
-            payload: vec![payload],
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Con {
+                tag,
+                fields: vec![Atom::Reg(payload)],
+            },
         });
         dst
     }
@@ -1366,9 +1358,9 @@ impl<'a> Lowerer<'a> {
         for part in [v.numer().clone(), v.denom().clone()] {
             let part_reg = if self.env.is_int_ty(&field) {
                 let r = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstInt {
-                    dst: r,
-                    value: literal_to_i64(&part),
+                self.emit_value(Stmt::Let {
+                    dst: Some(r),
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Int(literal_to_i64(&part)))),
                 });
                 r
             } else {
@@ -1383,10 +1375,12 @@ impl<'a> Lowerer<'a> {
         // There is no record-specific construction: `Ratio` is an ordinary
         // declared type and takes the ordinary path (a separate
         // `ValueConstructRecord` instruction existed only to bypass it).
-        self.emit_value(ValueInstr::ValueConstructSum {
-            dst,
-            ctor: 0,
-            payload: fields,
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Con {
+                tag: 0,
+                fields: fields.iter().map(|r| Atom::Reg(*r)).collect(),
+            },
         });
         dst
     }
@@ -1452,15 +1446,17 @@ impl<'a> Lowerer<'a> {
             // is at once `1.5##` and `D# 1.5##`; the instruction exists for the
             // levity change the type system needs, not for the representation.
             let payload = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstDouble {
-                dst: payload,
-                value: rational_to_f64(v),
+            self.emit_value(Stmt::Let {
+                dst: Some(payload),
+                rhs: Rhs::Atom(Atom::Lit(Lit::Double(rational_to_f64(v)))),
             });
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstructSum {
-                dst,
-                ctor: 0,
-                payload: vec![payload],
+            self.emit_value(Stmt::Let {
+                dst: Some(dst),
+                rhs: Rhs::Con {
+                    tag: 0,
+                    fields: vec![Atom::Reg(payload)],
+                },
             });
             return Ok((dst, target));
         }
@@ -1476,11 +1472,11 @@ impl<'a> Lowerer<'a> {
         // ordinary method whose body the instance supplies (for `Double` it is
         // the correctly-rounded widening of the exact ratio).
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueFromRational {
-            dst,
-            src: payload,
-            target: self.conversion_tag(&target),
-        });
+        let op = match self.conversion_tag(&target) {
+            crate::ir::ValueTyTag::Buffer => ValueBuiltinOp::FromRationalBuffer,
+            _ => ValueBuiltinOp::FromRationalDouble,
+        };
+        self.emit_prim(dst, Op::Builtin(op), vec![Atom::Reg(payload)]);
         Ok((dst, target))
     }
 
@@ -1535,21 +1531,30 @@ impl<'a> Lowerer<'a> {
         let call_dst = remaining_arity + 1 + applied;
         self.next_value_reg = call_dst + 1;
 
-        self.emit_value(ValueInstr::ValueCreateBuiltinCallable { dst: callee, op });
+        self.emit_value(Stmt::Let {
+            dst: Some(callee),
+            rhs: Rhs::Prim {
+                op: Op::CreateBuiltinCallable(op),
+                args: vec![],
+            },
+        });
         // The already-applied arguments come from the closure context. Capture 0
         // is the MESSAGE slot the env record starts with, so the applied
         // arguments are at 1..
         for i in 0..applied {
-            self.emit_value(ValueInstr::ValueReadCell {
-                dst: arg0 + i,
-                cell: 1 + i,
+            self.emit_value(Stmt::Let {
+                dst: Some(arg0 + i),
+                rhs: Rhs::Prim {
+                    op: Op::ReadCell(1 + i),
+                    args: vec![],
+                },
             });
         }
         let mut call_args: Vec<usize> = (arg0..arg0 + applied).collect();
         call_args.extend(0..remaining_arity);
         self.emit_call(call_dst, callee, call_args);
         // The body's result terminates it (see `build_ffi_arrow`).
-        self.set_value_term(self.cur_value_block, ValueTerm::Halt);
+        self.set_value_term(self.cur_value_block, Term::Halt);
 
         // The body is an ARROW NEST: `remaining_arity` arguments, then the
         // primitive's own result. This function is unreachable today (its only
@@ -1631,12 +1636,17 @@ impl<'a> Lowerer<'a> {
         // the lazy one existed, a niladic call in complete mode was emitted as
         // the eager instruction with an empty argument list, so it ran instead of
         // suspending.
-        self.emit_value(ValueInstr::ValueApply {
+        let mut args = vec![Atom::Reg(callee_reg)];
+        if let Some(a) = arg {
+            args.push(Atom::Reg(a));
+        }
+        self.emit_prim(
             dst,
-            closure_slot: callee_reg,
-            arg,
-            lazy: self.policy.lazy_calls,
-        });
+            Op::Apply {
+                lazy: self.policy.lazy_calls,
+            },
+            args,
+        );
     }
 
     /// The declaration `name` denotes, from the innermost lexical scope out.
@@ -1860,8 +1870,49 @@ impl<'a> Lowerer<'a> {
         self.env.value_decl(name, from).map(|(_, d)| d)
     }
 
-    fn emit_value(&mut self, i: ValueInstr) {
+    fn emit_value(&mut self, i: Stmt) {
         self.value_blocks[self.cur_value_block].instrs.push(i);
+    }
+
+    /// Emit `let dst = rhs`.
+    fn emit_let(&mut self, dst: Option<usize>, rhs: Rhs) {
+        self.emit_value(Stmt::Let { dst, rhs });
+    }
+
+    /// Emit `let dst = Prim { op, args }`.
+    fn emit_prim(&mut self, dst: usize, op: Op, args: Vec<Atom>) {
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Prim { op, args },
+        });
+    }
+
+    /// Emit an effect-only primitive statement (`dst = None`).
+    fn emit_prim_void(&mut self, op: Op, args: Vec<Atom>) {
+        self.emit_value(Stmt::Let {
+            dst: None,
+            rhs: Rhs::Prim { op, args },
+        });
+    }
+
+    /// Emit a constructor application.
+    fn emit_con(&mut self, dst: usize, tag: u32, fields: Vec<Atom>) {
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Con { tag, fields },
+        });
+    }
+
+    /// Emit a closure (or thunk) construction.
+    fn emit_closure(&mut self, dst: usize, fragment: u32, captures: Vec<Atom>, lazy: bool) {
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Closure {
+                fragment,
+                captures,
+                lazy,
+            },
+        });
     }
 
     /// Emit the runtime one-pole smoother over the Buffer register `x` and
@@ -1876,10 +1927,12 @@ impl<'a> Lowerer<'a> {
     fn emit_smooth(&mut self, x: usize, ms: usize, sr: usize) -> usize {
         let acoef = self.emit_smooth_coef(ms, sr);
         let y = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferScan {
-            dst: y,
-            src: x,
-            coef: acoef,
+        self.emit_value(Stmt::Let {
+            dst: Some(y),
+            rhs: Rhs::Prim {
+                op: Op::BufferScan,
+                args: vec![Atom::Reg(x), Atom::Reg(acoef)],
+            },
         });
         y
     }
@@ -1897,76 +1950,101 @@ impl<'a> Lowerer<'a> {
     fn emit_smooth_coef(&mut self, ms: usize, sr: usize) -> usize {
         let dst = self.fresh_value_reg();
         let ms_buf = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferFill {
-            dst: ms_buf,
-            src: ms,
+        self.emit_value(Stmt::Let {
+            dst: Some(ms_buf),
+            rhs: Rhs::Prim {
+                op: Op::BufferFill,
+                args: vec![Atom::Reg(ms)],
+            },
         });
         let sr_buf = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferFill {
-            dst: sr_buf,
-            src: sr,
+        self.emit_value(Stmt::Let {
+            dst: Some(sr_buf),
+            rhs: Rhs::Prim {
+                op: Op::BufferFill,
+                args: vec![Atom::Reg(sr)],
+            },
         });
         // τ in seconds: `ms / 1000`. A division (not a `* 0.001`) so the
         // operation order matches the formula the coefficient is defined by.
         let thousand = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferConst {
-            dst: thousand,
-            value: 1000.0,
+        self.emit_value(Stmt::Let {
+            dst: Some(thousand),
+            rhs: Rhs::Prim {
+                op: Op::BufferConst(1000.0),
+                args: vec![],
+            },
         });
         let tau = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferBin {
-            dst: tau,
-            op: BinArith::Div,
-            a: ms_buf,
-            b: thousand,
+        self.emit_value(Stmt::Let {
+            dst: Some(tau),
+            rhs: Rhs::Prim {
+                op: Op::BufferBin(BinArith::Div),
+                args: vec![Atom::Reg(ms_buf), Atom::Reg(thousand)],
+            },
         });
         let tau_sr = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferBin {
-            dst: tau_sr,
-            op: BinArith::Mul,
-            a: tau,
-            b: sr_buf,
+        self.emit_value(Stmt::Let {
+            dst: Some(tau_sr),
+            rhs: Rhs::Prim {
+                op: Op::BufferBin(BinArith::Mul),
+                args: vec![Atom::Reg(tau), Atom::Reg(sr_buf)],
+            },
         });
         let zero = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferConst {
-            dst: zero,
-            value: 0.0,
+        self.emit_value(Stmt::Let {
+            dst: Some(zero),
+            rhs: Rhs::Prim {
+                op: Op::BufferConst(0.0),
+                args: vec![],
+            },
         });
         let den = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferBin {
-            dst: den,
-            op: BinArith::Max,
-            a: tau_sr,
-            b: zero,
+        self.emit_value(Stmt::Let {
+            dst: Some(den),
+            rhs: Rhs::Prim {
+                op: Op::BufferBin(BinArith::Max),
+                args: vec![Atom::Reg(tau_sr), Atom::Reg(zero)],
+            },
         });
         let neg_one = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferConst {
-            dst: neg_one,
-            value: -1.0,
+        self.emit_value(Stmt::Let {
+            dst: Some(neg_one),
+            rhs: Rhs::Prim {
+                op: Op::BufferConst(-1.0),
+                args: vec![],
+            },
         });
         let inv = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferBin {
-            dst: inv,
-            op: BinArith::Div,
-            a: neg_one,
-            b: den,
+        self.emit_value(Stmt::Let {
+            dst: Some(inv),
+            rhs: Rhs::Prim {
+                op: Op::BufferBin(BinArith::Div),
+                args: vec![Atom::Reg(neg_one), Atom::Reg(den)],
+            },
         });
         let decay = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferUn {
-            dst: decay,
-            op: UnOp::Exp,
-            src: inv,
+        self.emit_value(Stmt::Let {
+            dst: Some(decay),
+            rhs: Rhs::Prim {
+                op: Op::BufferUn(UnOp::Exp),
+                args: vec![Atom::Reg(inv)],
+            },
         });
         let one = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferConst {
-            dst: one,
-            value: 1.0,
+        self.emit_value(Stmt::Let {
+            dst: Some(one),
+            rhs: Rhs::Prim {
+                op: Op::BufferConst(1.0),
+                args: vec![],
+            },
         });
-        self.emit_value(ValueInstr::ValueBufferBin {
-            dst,
-            op: BinArith::Sub,
-            a: one,
-            b: decay,
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Prim {
+                op: Op::BufferBin(BinArith::Sub),
+                args: vec![Atom::Reg(one), Atom::Reg(decay)],
+            },
         });
         dst
     }
@@ -2046,10 +2124,12 @@ impl<'a> Lowerer<'a> {
         };
         let (body_reg, _) = self.lower_value_expected(lam, None)?;
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueEffectOp {
-            dst,
-            op: ValueEffectOp::RunSTArray,
-            args: vec![body_reg],
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Prim {
+                op: Op::Effect(ValueEffectOp::RunSTArray),
+                args: vec![Atom::Reg(body_reg)],
+            },
         });
         // The frozen `Array i e` is returned with its STRUCTURE intact.
         // The old `Double` fallback collapsed the whole type to `Double` whenever
@@ -2153,10 +2233,12 @@ impl<'a> Lowerer<'a> {
                 vec![ValueTy::unit_ty(&self.env), elem],
             );
             let effect = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueEffectOp {
-                dst: effect,
-                op,
-                args: regs,
+            self.emit_value(Stmt::Let {
+                dst: Some(effect),
+                rhs: Rhs::Prim {
+                    op: Op::Effect(op),
+                    args: regs.iter().map(|r| Atom::Reg(*r)).collect(),
+                },
             });
             return Ok(self.finish_st_effect(effect, payload));
         }
@@ -2185,10 +2267,12 @@ impl<'a> Lowerer<'a> {
             ValueTy::unit_ty(&self.env)
         };
         let effect = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueEffectOp {
-            dst: effect,
-            op,
-            args: regs,
+        self.emit_value(Stmt::Let {
+            dst: Some(effect),
+            rhs: Rhs::Prim {
+                op: Op::Effect(op),
+                args: regs.iter().map(|r| Atom::Reg(*r)).collect(),
+            },
         });
         Ok(self.finish_st_effect(effect, payload))
     }
@@ -2230,7 +2314,13 @@ impl<'a> Lowerer<'a> {
             });
         }
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueFault { dst, src });
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Prim {
+                op: Op::Fault,
+                args: vec![Atom::Reg(src)],
+            },
+        });
         let ret = match expected {
             Some(t) if is_concrete_ty(t) => t.clone(),
             _ => ValueTy::double_ty(&self.env),
@@ -2239,7 +2329,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower `e` as a LAZY argument: in complete mode, wrap it in a
-    /// [`ValueInstr::ValueMakeClosure`] thunk (built with `lazy: true`) (a fragment computing `e` capturing its
+    /// [`Rhs::Closure`] thunk (built with `lazy: true`) (a fragment computing `e` capturing its
     /// free variables), so the value is NOT forced at the call site — it is
     /// forced on demand by the callee's strict ops. This is the plan's
     /// "application arguments are wrapped in thunks" rule; without it,
@@ -2417,9 +2507,12 @@ impl<'a> Lowerer<'a> {
                 cur_call
             } else {
                 let forced = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueForce {
-                    dst: forced,
-                    src: cur_call,
+                self.emit_value(Stmt::Let {
+                    dst: Some(forced),
+                    rhs: Rhs::Prim {
+                        op: Op::Demand,
+                        args: vec![Atom::Reg(cur_call)],
+                    },
                 });
                 forced
             };
@@ -2570,11 +2663,13 @@ impl<'a> Lowerer<'a> {
         )?;
         let (env_fields, _) = self.emit_env_snapshot(&free, e.span(), None)?;
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueMakeClosure {
-            dst,
-            env_fields,
-            fragment: fragment_id,
-            lazy: true,
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Closure {
+                fragment: fragment_id as u32,
+                captures: env_fields.iter().map(|r| Atom::Reg(*r)).collect(),
+                lazy: true,
+            },
         });
         Ok(dst)
     }
@@ -2584,7 +2679,7 @@ impl<'a> Lowerer<'a> {
         self.value_blocks.len() - 1
     }
 
-    fn set_value_term(&mut self, block: usize, term: ValueTerm) {
+    fn set_value_term(&mut self, block: usize, term: Term) {
         self.value_blocks[block].term = term;
     }
 
@@ -2799,7 +2894,13 @@ impl<'a> Lowerer<'a> {
                             });
                         }
                         let dst = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueUnwrap { dst, src: rec_reg });
+                        self.emit_value(Stmt::Let {
+                            dst: Some(dst),
+                            rhs: Rhs::Prim {
+                                op: Op::Unwrap,
+                                args: vec![Atom::Reg(rec_reg)],
+                            },
+                        });
                         let ret_ty = self
                             .env
                             .newtype_field_vty(&nw.as_str(&self.env), args)
@@ -2816,10 +2917,12 @@ impl<'a> Lowerer<'a> {
                 if matches!(&rec_vty, ValueTy::Var(_)) {
                     if let Some((_rec, idx, fty)) = self.env.record_of_field(field, self.module) {
                         let dst = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueProject {
-                            dst,
-                            slot: rec_reg,
-                            field: idx,
+                        self.emit_value(Stmt::Let {
+                            dst: Some(dst),
+                            rhs: Rhs::Prim {
+                                op: Op::Project(idx),
+                                args: vec![Atom::Reg(rec_reg)],
+                            },
                         });
                         return Ok((dst, fty));
                     }
@@ -2877,10 +2980,12 @@ impl<'a> Lowerer<'a> {
                         span: *span,
                     })?;
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueProject {
-                    dst,
-                    slot: rec_reg,
-                    field: field_index,
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Prim {
+                        op: Op::Project(field_index),
+                        args: vec![Atom::Reg(rec_reg)],
+                    },
                 });
                 // The projected field's static type: the env field type with the
                 // record's type args substituted (a parameterized record), so a
@@ -2947,10 +3052,12 @@ impl<'a> Lowerer<'a> {
                         span: *span,
                     })?;
                 let (src, _) = self.lower_value(value)?;
-                self.emit_value(ValueInstr::ValueUpdateField {
-                    slot: rec_reg,
-                    field: field_index,
-                    src,
+                self.emit_value(Stmt::Let {
+                    dst: None,
+                    rhs: Rhs::Prim {
+                        op: Op::UpdateField { field: field_index },
+                        args: vec![Atom::Reg(rec_reg), Atom::Reg(src)],
+                    },
                 });
                 Ok((rec_reg, rec_vty))
             }
@@ -3065,9 +3172,12 @@ impl<'a> Lowerer<'a> {
                         .newtype_field_vty(&wrapper, &wrapper_args)
                         .unwrap_or(ValueTy::double_ty(&self.env));
                     let inner_reg = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueUnwrap {
-                        dst: inner_reg,
-                        src: scrutinee_reg,
+                    self.emit_value(Stmt::Let {
+                        dst: Some(inner_reg),
+                        rhs: Rhs::Prim {
+                            op: Op::Unwrap,
+                            args: vec![Atom::Reg(scrutinee_reg)],
+                        },
                     });
                     // One scope for the arm's bindings, exactly as the runtime
                     // path pushes one per arm.
@@ -3307,9 +3417,12 @@ impl<'a> Lowerer<'a> {
                 // term must see in WHNF (OD-1 made `let` bind through a register).
                 let scrutinee_reg = {
                     let forced = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueForce {
-                        dst: forced,
-                        src: scrutinee_reg,
+                    self.emit_value(Stmt::Let {
+                        dst: Some(forced),
+                        rhs: Rhs::Prim {
+                            op: Op::Demand,
+                            args: vec![Atom::Reg(scrutinee_reg)],
+                        },
                     });
                     forced
                 };
@@ -3319,15 +3432,21 @@ impl<'a> Lowerer<'a> {
                 let fail = self.new_value_block();
                 // fail block: latch the error, then halt the value track.
                 self.cur_value_block = fail;
-                self.emit_value(ValueInstr::ValueSetError);
-                self.set_value_term(fail, ValueTerm::Halt);
+                self.emit_value(Stmt::Let {
+                    dst: None,
+                    rhs: Rhs::Prim {
+                        op: Op::SetError,
+                        args: vec![],
+                    },
+                });
+                self.set_value_term(fail, Term::Halt);
                 let n = arms.len();
                 // All arm-entry blocks are created up front so the `else`
                 // target of every arm is known before any body is lowered.
                 let entries: Vec<usize> = (0..n).map(|_| self.new_value_block()).collect();
                 // The scrutinee's block falls through into the first arm's
                 // entry; the last arm's else is the fail block.
-                self.set_value_term(scrutinee_block, ValueTerm::Fallthrough(entries[0]));
+                self.set_value_term(scrutinee_block, Term::Jump(entries[0]));
                 let mut out_ty: Option<ValueTy> = None;
                 for i in 0..n {
                     let else_t = if i + 1 < n { entries[i + 1] } else { fail };
@@ -3533,12 +3652,20 @@ impl<'a> Lowerer<'a> {
                         // `Tuple2.first`/`.second` silently aliased.
                         let is_newtype = self.env.is_newtype(&_rec);
                         if is_newtype {
-                            self.emit_value(ValueInstr::ValueUnwrap { dst, src: arg_reg });
+                            self.emit_value(Stmt::Let {
+                                dst: Some(dst),
+                                rhs: Rhs::Prim {
+                                    op: Op::Unwrap,
+                                    args: vec![Atom::Reg(arg_reg)],
+                                },
+                            });
                         } else {
-                            self.emit_value(ValueInstr::ValueProject {
-                                dst,
-                                slot: arg_reg,
-                                field: idx,
+                            self.emit_value(Stmt::Let {
+                                dst: Some(dst),
+                                rhs: Rhs::Prim {
+                                    op: Op::Project(idx),
+                                    args: vec![Atom::Reg(arg_reg)],
+                                },
                             });
                         }
                         let ret_ty = match &arg_vty {
@@ -3693,10 +3820,12 @@ impl<'a> Lowerer<'a> {
                     // allocates a FRESH region, applies `unST` to the new state
                     // token, discards the final state, and returns the payload.
                     let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueEffectOp {
-                        dst,
-                        op: ValueEffectOp::RunST,
-                        args: vec![body_reg],
+                    self.emit_value(Stmt::Let {
+                        dst: Some(dst),
+                        rhs: Rhs::Prim {
+                            op: Op::Effect(ValueEffectOp::RunST),
+                            args: vec![Atom::Reg(body_reg)],
+                        },
                     });
                     return Ok((dst, payload));
                 }
@@ -3720,10 +3849,12 @@ impl<'a> Lowerer<'a> {
                         });
                     }
                     let eff = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueEffectOp {
-                        dst: eff,
-                        op: ValueEffectOp::Retry,
-                        args: vec![],
+                    self.emit_value(Stmt::Let {
+                        dst: Some(eff),
+                        rhs: Rhs::Prim {
+                            op: Op::Effect(ValueEffectOp::Retry),
+                            args: vec![],
+                        },
                     });
                     return Ok(self.finish_stm(eff, ValueTy::unit_ty(&self.env)));
                 }
@@ -3771,10 +3902,12 @@ impl<'a> Lowerer<'a> {
                         payload = ValueTy::unit_ty(&self.env);
                     }
                     let eff = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueEffectOp {
-                        dst: eff,
-                        op,
-                        args: arg_regs,
+                    self.emit_value(Stmt::Let {
+                        dst: Some(eff),
+                        rhs: Rhs::Prim {
+                            op: Op::Effect(op),
+                            args: arg_regs.iter().map(|r| Atom::Reg(*r)).collect(),
+                        },
                     });
                     return Ok(self.finish_stm(eff, payload));
                 }
@@ -3795,10 +3928,12 @@ impl<'a> Lowerer<'a> {
                         _ => ValueTy::unit_ty(&self.env),
                     };
                     let eff = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueEffectOp {
-                        dst: eff,
-                        op: ValueEffectOp::OrElse,
-                        args: vec![ra, rb],
+                    self.emit_value(Stmt::Let {
+                        dst: Some(eff),
+                        rhs: Rhs::Prim {
+                            op: Op::Effect(ValueEffectOp::OrElse),
+                            args: vec![Atom::Reg(ra), Atom::Reg(rb)],
+                        },
                     });
                     return Ok(self.finish_stm(eff, payload));
                 }
@@ -3812,10 +3947,12 @@ impl<'a> Lowerer<'a> {
                     }
                     let (r, _) = self.lower_value(&call_args[0])?;
                     let eff = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueEffectOp {
-                        dst: eff,
-                        op: ValueEffectOp::ForkIO,
-                        args: vec![r],
+                    self.emit_value(Stmt::Let {
+                        dst: Some(eff),
+                        rhs: Rhs::Prim {
+                            op: Op::Effect(ValueEffectOp::ForkIO),
+                            args: vec![Atom::Reg(r)],
+                        },
                     });
                     return Ok(self.finish_io(eff, ValueTy::unit_ty(&self.env)));
                 }
@@ -3836,10 +3973,12 @@ impl<'a> Lowerer<'a> {
                         _ => ValueTy::unit_ty(&self.env),
                     };
                     let eff = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueEffectOp {
-                        dst: eff,
-                        op: ValueEffectOp::Atomically,
-                        args: vec![r],
+                    self.emit_value(Stmt::Let {
+                        dst: Some(eff),
+                        rhs: Rhs::Prim {
+                            op: Op::Effect(ValueEffectOp::Atomically),
+                            args: vec![Atom::Reg(r)],
+                        },
                     });
                     return Ok(self.finish_io(eff, payload));
                 }
@@ -3880,10 +4019,12 @@ impl<'a> Lowerer<'a> {
                         ValueEffectOp::NewStRef => {
                             let (r, ty) = self.lower_value(&call_args[0])?;
                             let init = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueEffectOp {
-                                dst: init,
-                                op,
-                                args: vec![r],
+                            self.emit_value(Stmt::Let {
+                                dst: Some(init),
+                                rhs: Rhs::Prim {
+                                    op: Op::Effect(op),
+                                    args: vec![Atom::Reg(r)],
+                                },
                             });
                             return Ok(self.finish_st_effect(
                                 init,
@@ -3905,10 +4046,12 @@ impl<'a> Lowerer<'a> {
                                 _ => ValueTy::double_ty(&self.env),
                             };
                             let read = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueEffectOp {
-                                dst: read,
-                                op,
-                                args: vec![r],
+                            self.emit_value(Stmt::Let {
+                                dst: Some(read),
+                                rhs: Rhs::Prim {
+                                    op: Op::Effect(op),
+                                    args: vec![Atom::Reg(r)],
+                                },
                             });
                             return Ok(self.finish_st_effect(read, elem));
                         }
@@ -3920,10 +4063,12 @@ impl<'a> Lowerer<'a> {
                         regs.push(r);
                     }
                     let effect = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueEffectOp {
-                        dst: effect,
-                        op,
-                        args: regs,
+                    self.emit_value(Stmt::Let {
+                        dst: Some(effect),
+                        rhs: Rhs::Prim {
+                            op: Op::Effect(op),
+                            args: regs.iter().map(|r| Atom::Reg(*r)).collect(),
+                        },
                     });
                     return Ok(self.finish_st_effect(effect, payload));
                 }
@@ -4023,10 +4168,12 @@ impl<'a> Lowerer<'a> {
                         _ => ValueTy::unit_ty(&self.env),
                     };
                     let effect = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueEffectOp {
-                        dst: effect,
-                        op,
-                        args: arg_regs,
+                    self.emit_value(Stmt::Let {
+                        dst: Some(effect),
+                        rhs: Rhs::Prim {
+                            op: Op::Effect(op),
+                            args: arg_regs.iter().map(|r| Atom::Reg(*r)).collect(),
+                        },
                     });
                     let rec = effect;
                     return Ok((
@@ -4104,10 +4251,12 @@ impl<'a> Lowerer<'a> {
                         };
                         let (r, _) = self.lower_value_expected(&call_args[0], Some(&expected))?;
                         let effect = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueEffectOp {
-                            dst: effect,
-                            op,
-                            args: vec![r],
+                        self.emit_value(Stmt::Let {
+                            dst: Some(effect),
+                            rhs: Rhs::Prim {
+                                op: Op::Effect(op),
+                                args: vec![Atom::Reg(r)],
+                            },
                         });
                         let rec = effect;
                         let name = match op {
@@ -4156,10 +4305,12 @@ impl<'a> Lowerer<'a> {
                         _ => ValueTy::unit_ty(&self.env),
                     };
                     let effect = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueEffectOp {
-                        dst: effect,
-                        op,
-                        args: arg_regs,
+                    self.emit_value(Stmt::Let {
+                        dst: Some(effect),
+                        rhs: Rhs::Prim {
+                            op: Op::Effect(op),
+                            args: arg_regs.iter().map(|r| Atom::Reg(*r)).collect(),
+                        },
                     });
                     let rec = effect;
                     return Ok((
@@ -4249,7 +4400,13 @@ impl<'a> Lowerer<'a> {
                     let a = self.buffer_operand(a_reg, &a_ty)?;
                     let b = self.buffer_operand(b_reg, &b_ty)?;
                     let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueBufferBin { dst, op, a, b });
+                    self.emit_value(Stmt::Let {
+                        dst: Some(dst),
+                        rhs: Rhs::Prim {
+                            op: Op::BufferBin(op),
+                            args: vec![Atom::Reg(a), Atom::Reg(b)],
+                        },
+                    });
                     return Ok((dst, self.env.buffer_vty()));
                 }
                 // Unary math over a Buffer (`sin i1`, `sqrt x`). These remain
@@ -4292,7 +4449,13 @@ impl<'a> Lowerer<'a> {
                         });
                     }
                     let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueBufferUn { dst, op, src });
+                    self.emit_value(Stmt::Let {
+                        dst: Some(dst),
+                        rhs: Rhs::Prim {
+                            op: Op::BufferUn(op),
+                            args: vec![Atom::Reg(src)],
+                        },
+                    });
                     return Ok((dst, self.env.buffer_vty()));
                 }
                 // Binary math over buffers (`min i1 0.5`, `atan2 b a`): a
@@ -4335,11 +4498,12 @@ impl<'a> Lowerer<'a> {
                         let a = self.buffer_operand(a_reg, &a_ty)?;
                         let b = self.buffer_operand(b_reg, &b_ty)?;
                         let dst = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueBufferBin {
-                            dst,
-                            op: BinArith::Atan2,
-                            a,
-                            b,
+                        self.emit_value(Stmt::Let {
+                            dst: Some(dst),
+                            rhs: Rhs::Prim {
+                                op: Op::BufferBin(BinArith::Atan2),
+                                args: vec![Atom::Reg(a), Atom::Reg(b)],
+                            },
                         });
                         return Ok((dst, self.env.buffer_vty()));
                     }
@@ -4347,26 +4511,6 @@ impl<'a> Lowerer<'a> {
                         msg: "`atan2` over scalar values is not supported; use buffers".into(),
                         span: *span,
                     });
-                }
-                // Boolean negation: `not b` — a prefix value-track builtin
-                // (the `!` token stays the signal wire-cut combinator).
-                if name == "not" {
-                    if call_args.len() != 1 {
-                        return Err(CompileError::Type {
-                            msg: format!("`not` expects 1 argument, got {}", call_args.len()),
-                            span: *span,
-                        });
-                    }
-                    let (src, ty) = self.lower_value(&call_args[0])?;
-                    if ty != ValueTy::bool_ty(&self.env) {
-                        return Err(CompileError::Type {
-                            msg: format!("`not` expects a Bool argument, got {ty:?}"),
-                            span: call_args[0].span(),
-                        });
-                    }
-                    let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueNot { dst, src });
-                    return Ok((dst, ValueTy::bool_ty(&self.env)));
                 }
                 // `error msg` — Haskell 2010 Prelude §9.1's `error :: String ->
                 // a`. Out of line so this arm does not grow `lower_value`'s
@@ -4442,9 +4586,12 @@ impl<'a> Lowerer<'a> {
                         .value_ty_at((span.start, span.end))
                         .unwrap_or_else(|| ValueTy::double_ty(&self.env));
                     let callee = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueCreateBuiltinCallable {
-                        dst: callee,
-                        op: crate::arena::PrimOp::Value(op),
+                    self.emit_value(Stmt::Let {
+                        dst: Some(callee),
+                        rhs: Rhs::Prim {
+                            op: Op::CreateBuiltinCallable(crate::arena::PrimOp::Value(op)),
+                            args: vec![],
+                        },
                     });
                     let mut cur = callee;
                     let n = arg_regs.len();
@@ -4565,9 +4712,12 @@ impl<'a> Lowerer<'a> {
                     // intermediate a register before an operand is lowered let
                     // the two collide.
                     let callee = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueCreateBuiltinCallable {
-                        dst: callee,
-                        op: crate::arena::PrimOp::Value(op),
+                    self.emit_value(Stmt::Let {
+                        dst: Some(callee),
+                        rhs: Rhs::Prim {
+                            op: Op::CreateBuiltinCallable(crate::arena::PrimOp::Value(op)),
+                            args: vec![],
+                        },
                     });
                     if arg_regs.is_empty() {
                         // A niladic operation: one application with no
@@ -4679,9 +4829,12 @@ impl<'a> Lowerer<'a> {
                         let (fr, ft) = self.lower_value_expected(arg, Some(&want))?;
                         let fr = if *strict {
                             let forced = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueForce {
-                                dst: forced,
-                                src: fr,
+                            self.emit_value(Stmt::Let {
+                                dst: Some(forced),
+                                rhs: Rhs::Prim {
+                                    op: Op::Demand,
+                                    args: vec![Atom::Reg(fr)],
+                                },
                             });
                             forced
                         } else {
@@ -4707,10 +4860,12 @@ impl<'a> Lowerer<'a> {
                         });
                     }
                     let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueConstructSum {
-                        dst,
-                        ctor: ctor_index,
-                        payload: field_regs,
+                    self.emit_value(Stmt::Let {
+                        dst: Some(dst),
+                        rhs: Rhs::Con {
+                            tag: ctor_index,
+                            fields: field_regs.iter().map(|r| Atom::Reg(*r)).collect(),
+                        },
                     });
                     let ret = match rec_args {
                         Some(a) if !a.is_empty() => ValueTy::Con(
@@ -4762,9 +4917,12 @@ impl<'a> Lowerer<'a> {
                         // argument to WHNF at construction.
                         let pr = if bangs.get(i).copied().unwrap_or(false) {
                             let forced = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueForce {
-                                dst: forced,
-                                src: pr,
+                            self.emit_value(Stmt::Let {
+                                dst: Some(forced),
+                                rhs: Rhs::Prim {
+                                    op: Op::Demand,
+                                    args: vec![Atom::Reg(pr)],
+                                },
                             });
                             forced
                         } else {
@@ -4781,16 +4939,20 @@ impl<'a> Lowerer<'a> {
                     // because every list consumer reads the dedicated variants.
                     if sum_name == crate::types::ty::LIST_TY {
                         debug_assert_eq!(payload_regs.len(), 2, "`(:)` takes a head and a tail");
-                        self.emit_value(ValueInstr::ValueConstructCons {
-                            dst,
-                            head: payload_regs[0],
-                            tail: payload_regs[1],
+                        self.emit_value(Stmt::Let {
+                            dst: Some(dst),
+                            rhs: Rhs::Prim {
+                                op: Op::Builtin(ValueBuiltinOp::LazyCons),
+                                args: vec![Atom::Reg(payload_regs[0]), Atom::Reg(payload_regs[1])],
+                            },
                         });
                     } else {
-                        self.emit_value(ValueInstr::ValueConstructSum {
-                            dst,
-                            ctor: ctor_idx as u32,
-                            payload: payload_regs,
+                        self.emit_value(Stmt::Let {
+                            dst: Some(dst),
+                            rhs: Rhs::Con {
+                                tag: ctor_idx as u32,
+                                fields: payload_regs.iter().map(|r| Atom::Reg(*r)).collect(),
+                            },
                         });
                     }
                     // The constructor application's static type keeps its
@@ -6414,9 +6576,12 @@ impl<'a> Lowerer<'a> {
                                 cur_call
                             } else {
                                 let forced = self.fresh_value_reg();
-                                self.emit_value(ValueInstr::ValueForce {
-                                    dst: forced,
-                                    src: cur_call,
+                                self.emit_value(Stmt::Let {
+                                    dst: Some(forced),
+                                    rhs: Rhs::Prim {
+                                        op: Op::Demand,
+                                        args: vec![Atom::Reg(cur_call)],
+                                    },
                                 });
                                 forced
                             };
@@ -6480,11 +6645,13 @@ impl<'a> Lowerer<'a> {
                             fields.push(callee_reg);
                             fields.extend(arg_regs.iter().copied());
                             let dst = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueMakeClosure {
-                                dst,
-                                env_fields: fields,
-                                fragment: fragment_id,
-                                lazy: false,
+                            self.emit_value(Stmt::Let {
+                                dst: Some(dst),
+                                rhs: Rhs::Closure {
+                                    fragment: fragment_id as u32,
+                                    captures: fields.iter().map(|r| Atom::Reg(*r)).collect(),
+                                    lazy: false,
+                                },
                             });
                             let remaining_arg_tys: Vec<ValueTy> =
                                 arg_tys[call_args.len()..].to_vec();
@@ -6573,15 +6740,17 @@ impl<'a> Lowerer<'a> {
                     // the converted form then faulted at run time.
                     if self.env.is_int_ty(&target) {
                         let payload = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueConstInt {
-                            dst: payload,
-                            value: literal_to_i64(&-v),
+                        self.emit_value(Stmt::Let {
+                            dst: Some(payload),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Int(literal_to_i64(&-v)))),
                         });
                         let dst = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueConstructSum {
-                            dst,
-                            ctor: 0,
-                            payload: vec![payload],
+                        self.emit_value(Stmt::Let {
+                            dst: Some(dst),
+                            rhs: Rhs::Con {
+                                tag: 0,
+                                fields: vec![Atom::Reg(payload)],
+                            },
                         });
                         return Ok((dst, target));
                     }
@@ -6592,11 +6761,13 @@ impl<'a> Lowerer<'a> {
                         return Ok((exact, target));
                     }
                     let dst = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueFromInteger {
-                        dst,
-                        src: exact,
-                        target: self.conversion_tag(&target),
-                    });
+                    let op = match self.conversion_tag(&target) {
+                        crate::ir::ValueTyTag::Int => ValueBuiltinOp::FromIntegerInt,
+                        crate::ir::ValueTyTag::Integer => ValueBuiltinOp::FromIntegerInteger,
+                        crate::ir::ValueTyTag::Double => ValueBuiltinOp::FromIntegerDouble,
+                        crate::ir::ValueTyTag::Buffer => ValueBuiltinOp::FromIntegerBuffer,
+                    };
+                    self.emit_prim(dst, Op::Builtin(op), vec![Atom::Reg(exact)]);
                     return Ok((dst, target));
                 }
                 // A negated FRACTIONAL literal is `fromRational` of the exact
@@ -6611,7 +6782,10 @@ impl<'a> Lowerer<'a> {
                 match const_f64(inner) {
                     Some(v) => {
                         let dst = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueConstDouble { dst, value: -v });
+                        self.emit_value(Stmt::Let {
+                            dst: Some(dst),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Double(-v))),
+                        });
                         Ok((dst, ValueTy::double_ty(&self.env)))
                     }
                     None => {
@@ -6620,29 +6794,31 @@ impl<'a> Lowerer<'a> {
                         // The zero must be the OPERAND's own track, so `-x` for an
                         // `Integer` x is `0 - x` at `Integer`.
                         if self.env.is_int_ty(&inner_ty) {
-                            self.emit_value(ValueInstr::ValueConstInt {
-                                dst: zero,
-                                value: 0,
+                            self.emit_value(Stmt::Let {
+                                dst: Some(zero),
+                                rhs: Rhs::Atom(Atom::Lit(Lit::Int(0))),
                             });
                         } else if self.env.is_integer_ty(&inner_ty) {
-                            self.emit_value(ValueInstr::ValueConstInteger {
-                                dst: zero,
-                                value: Box::new(0.into()),
+                            self.emit_value(Stmt::Let {
+                                dst: Some(zero),
+                                rhs: Rhs::Prim {
+                                    op: Op::IntegerLit(Box::new(0.into())),
+                                    args: vec![],
+                                },
                             });
                         } else {
-                            self.emit_value(ValueInstr::ValueConstDouble {
-                                dst: zero,
-                                value: 0.0,
+                            self.emit_value(Stmt::Let {
+                                dst: Some(zero),
+                                rhs: Rhs::Atom(Atom::Lit(Lit::Double(0.0))),
                             });
                         }
                         let dst = self.fresh_value_reg();
-                        let target = self.conversion_tag(&inner_ty);
-                        self.emit_value(ValueInstr::ValueSub {
-                            dst,
-                            a: zero,
-                            b: ir,
-                            target,
-                        });
+                        let op = match &inner_ty {
+                            t if self.env.is_int_ty(t) => ValueBuiltinOp::SubInt,
+                            t if self.env.is_integer_ty(t) => ValueBuiltinOp::SubInteger,
+                            _ => ValueBuiltinOp::SubDouble,
+                        };
+                        self.emit_prim(dst, Op::Builtin(op), vec![Atom::Reg(zero), Atom::Reg(ir)]);
                         Ok((dst, inner_ty))
                     }
                 }
@@ -6751,11 +6927,13 @@ impl<'a> Lowerer<'a> {
                             let (env_fields, _self_cell) =
                                 self.emit_env_snapshot(&free, *span, None)?;
                             let dst = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueMakeClosure {
-                                dst,
-                                env_fields,
-                                fragment: fragment_id,
-                                lazy: false,
+                            self.emit_value(Stmt::Let {
+                                dst: Some(dst),
+                                rhs: Rhs::Closure {
+                                    fragment: fragment_id as u32,
+                                    captures: env_fields.iter().map(|r| Atom::Reg(*r)).collect(),
+                                    lazy: false,
+                                },
                             });
                             return Ok((dst, ValueTy::thunk(head_ty.clone(), ret_ty)));
                         }
@@ -6798,11 +6976,13 @@ impl<'a> Lowerer<'a> {
                 let (fragment_id, ret_ty) = frag?;
                 let (env_fields, _self_cell) = self.emit_env_snapshot(&free, *span, None)?;
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueMakeClosure {
-                    dst,
-                    env_fields,
-                    fragment: fragment_id,
-                    lazy: false,
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Closure {
+                        fragment: fragment_id as u32,
+                        captures: env_fields.iter().map(|r| Atom::Reg(*r)).collect(),
+                        lazy: false,
+                    },
                 });
                 // CURRIED result type: the fragment takes ONE argument (that is
                 // the only arity the execution system applies), so an n-parameter
@@ -6814,14 +6994,23 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Void(_) => {
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstVoid { dst });
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Con {
+                        tag: 0,
+                        fields: vec![],
+                    },
+                });
                 Ok((dst, ValueTy::unit_ty(&self.env)))
             }
             Expr::Str(s, _) => {
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstString {
-                    dst,
-                    value: s.clone(),
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Prim {
+                        op: Op::StringLit(s.clone()),
+                        args: vec![],
+                    },
                 });
                 Ok((dst, ValueTy::string_ty(&self.env)))
             }
@@ -6843,15 +7032,17 @@ impl<'a> Lowerer<'a> {
                 // tell a `Char` element from an `Int` one and printed
                 // `[Some(Int(97)), …]` for `show "ab"`.
                 let payload = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstInt {
-                    dst: payload,
-                    value: *c as u32 as i64,
+                self.emit_value(Stmt::Let {
+                    dst: Some(payload),
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Int(*c as u32 as i64))),
                 });
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstructSum {
-                    dst,
-                    ctor: 0,
-                    payload: vec![payload],
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Con {
+                        tag: 0,
+                        fields: vec![Atom::Reg(payload)],
+                    },
                 });
                 Ok((
                     dst,
@@ -6925,11 +7116,13 @@ impl<'a> Lowerer<'a> {
                         let (env_fields, _self_cell) =
                             self.emit_env_snapshot(&free, *span, None)?;
                         let x_reg = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueMakeClosure {
-                            dst: x_reg,
-                            env_fields,
-                            fragment: fragment_id,
-                            lazy: true,
+                        self.emit_value(Stmt::Let {
+                            dst: Some(x_reg),
+                            rhs: Rhs::Closure {
+                                fragment: fragment_id as u32,
+                                captures: env_fields.iter().map(|r| Atom::Reg(*r)).collect(),
+                                lazy: true,
+                            },
                         });
                         (x_reg, ret_ty)
                     } else {
@@ -6942,9 +7135,12 @@ impl<'a> Lowerer<'a> {
                     // already makes the RHS run once — the force is about WHEN.
                     let reg = if d.is_bang() {
                         let forced = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueForce {
-                            dst: forced,
-                            src: reg,
+                        self.emit_value(Stmt::Let {
+                            dst: Some(forced),
+                            rhs: Rhs::Prim {
+                                op: Op::Demand,
+                                args: vec![Atom::Reg(reg)],
+                            },
                         });
                         forced
                     } else {
@@ -6980,12 +7176,20 @@ impl<'a> Lowerer<'a> {
                 // LIFTED: `data Double = D# Double#`, so a parameter VALUE is
                 // `D# v##`. A bare `v##` unifies with nothing but itself.
                 let payload = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueReadParam { dst: payload, idx });
+                self.emit_value(Stmt::Let {
+                    dst: Some(payload),
+                    rhs: Rhs::Prim {
+                        op: Op::ReadParam(idx),
+                        args: vec![],
+                    },
+                });
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstructSum {
-                    dst,
-                    ctor: 0,
-                    payload: vec![payload],
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Con {
+                        tag: 0,
+                        fields: vec![Atom::Reg(payload)],
+                    },
                 });
                 Ok((dst, ValueTy::double_ty(&self.env)))
             }
@@ -10280,11 +10484,13 @@ impl<'a> Lowerer<'a> {
                 {
                     let fragment = *fragment as usize;
                     let reg = self.fresh_value_reg();
-                    self.emit_value(crate::ir::ValueInstr::ValueMakeClosure {
-                        dst: reg,
-                        env_fields: Vec::new(),
-                        fragment,
-                        lazy: false,
+                    self.emit_value(Stmt::Let {
+                        dst: Some(reg),
+                        rhs: Rhs::Closure {
+                            fragment: fragment as u32,
+                            captures: vec![],
+                            lazy: false,
+                        },
                     });
                     // THE TYPE OF A METHOD VALUE IS THE SLOT'S WHOLE TYPE, not
                     // its result.
@@ -10659,11 +10865,14 @@ impl<'a> Lowerer<'a> {
         let mut result = callee;
         for a in arg_regs.iter() {
             let out = self.fresh_value_reg();
-            self.emit_value(crate::ir::ValueInstr::ValueApply {
-                dst: out,
-                closure_slot: callee,
-                arg: Some(*a),
-                lazy: self.policy.lazy_calls,
+            self.emit_value(Stmt::Let {
+                dst: Some(out),
+                rhs: Rhs::Prim {
+                    op: Op::Apply {
+                        lazy: self.policy.lazy_calls,
+                    },
+                    args: vec![Atom::Reg(callee), Atom::Reg(*a)],
+                },
             });
             callee = out;
             result = out;
@@ -10690,11 +10899,13 @@ impl<'a> Lowerer<'a> {
             }
         };
         let reg = self.fresh_value_reg();
-        self.emit_value(crate::ir::ValueInstr::ValueMakeClosure {
-            dst: reg,
-            env_fields: Vec::new(),
-            fragment: fragment as usize,
-            lazy: false,
+        self.emit_value(Stmt::Let {
+            dst: Some(reg),
+            rhs: Rhs::Closure {
+                fragment: fragment as usize as u32,
+                captures: vec![],
+                lazy: false,
+            },
         });
         Some(reg)
     }
@@ -10752,11 +10963,13 @@ impl<'a> Lowerer<'a> {
             _ => return None,
         };
         let slot_reg = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueMakeClosure {
-            dst: slot_reg,
-            env_fields: Vec::new(),
-            fragment,
-            lazy: false,
+        self.emit_value(Stmt::Let {
+            dst: Some(slot_reg),
+            rhs: Rhs::Closure {
+                fragment: fragment as u32,
+                captures: vec![],
+                lazy: false,
+            },
         });
         let mut callee = slot_reg;
         let mut result = callee;
@@ -10774,11 +10987,14 @@ impl<'a> Lowerer<'a> {
             // Strict. A lazy-mode program must not have eager applications in
             // it. With ONE instruction the mode is the flag, so the mistake
             // cannot be written at this site again.
-            self.emit_value(ValueInstr::ValueApply {
-                dst: out,
-                closure_slot: callee,
-                arg: Some(*a),
-                lazy: self.policy.lazy_calls,
+            self.emit_value(Stmt::Let {
+                dst: Some(out),
+                rhs: Rhs::Prim {
+                    op: Op::Apply {
+                        lazy: self.policy.lazy_calls,
+                    },
+                    args: vec![Atom::Reg(callee), Atom::Reg(*a)],
+                },
             });
             callee = out;
             result = out;
@@ -11846,10 +12062,12 @@ impl<'a> Lowerer<'a> {
             Local::Reg(reg) => Ok(*reg),
             Local::Proj { base, field } => {
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueProject {
-                    dst,
-                    slot: *base,
-                    field: *field,
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Prim {
+                        op: Op::Project(*field),
+                        args: vec![Atom::Reg(*base)],
+                    },
                 });
                 Ok(dst)
             }
@@ -11940,17 +12158,25 @@ impl<'a> Lowerer<'a> {
         };
         if let Some((handle, ty)) = stdio {
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstOpaque { dst, handle });
+            self.emit_value(Stmt::Let {
+                dst: Some(dst),
+                rhs: Rhs::Prim {
+                    op: Op::Opaque(handle),
+                    args: vec![],
+                },
+            });
             return Ok((dst, ty));
         }
         // `retry` is a VALUE (`retry :: STM a`), not a call, so a bare
         // reference must produce the signal itself wrapped in the `STM` record.
         if name == "retry" {
             let eff = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueEffectOp {
-                dst: eff,
-                op: ValueEffectOp::Retry,
-                args: vec![],
+            self.emit_value(Stmt::Let {
+                dst: Some(eff),
+                rhs: Rhs::Prim {
+                    op: Op::Effect(ValueEffectOp::Retry),
+                    args: vec![],
+                },
             });
             return Ok(self.finish_stm(eff, ValueTy::double_ty(&self.env)));
         }
@@ -11964,7 +12190,13 @@ impl<'a> Lowerer<'a> {
             // method call inside the fragment resolves).
             let ty = self.fragment_captures[idx].1.clone();
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueReadCell { dst, cell: idx });
+            self.emit_value(Stmt::Let {
+                dst: Some(dst),
+                rhs: Rhs::Prim {
+                    op: Op::ReadCell(idx),
+                    args: vec![],
+                },
+            });
             return Ok((dst, ty));
         }
         let foreign = self
@@ -12019,12 +12251,20 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(&idx) = self.param_names.get(name) {
             let payload = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueReadParam { dst: payload, idx });
+            self.emit_value(Stmt::Let {
+                dst: Some(payload),
+                rhs: Rhs::Prim {
+                    op: Op::ReadParam(idx),
+                    args: vec![],
+                },
+            });
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstructSum {
-                dst,
-                ctor: 0,
-                payload: vec![payload],
+            self.emit_value(Stmt::Let {
+                dst: Some(dst),
+                rhs: Rhs::Con {
+                    tag: 0,
+                    fields: vec![Atom::Reg(payload)],
+                },
             });
             return Ok((dst, ValueTy::double_ty(&self.env)));
         }
@@ -12054,7 +12294,13 @@ impl<'a> Lowerer<'a> {
             if payload.is_empty() {
                 let dst = self.fresh_value_reg();
                 if sum_name == crate::types::ty::LIST_TY {
-                    self.emit_value(ValueInstr::ValueConstructNil { dst });
+                    self.emit_value(Stmt::Let {
+                        dst: Some(dst),
+                        rhs: Rhs::Prim {
+                            op: Op::Nil,
+                            args: vec![],
+                        },
+                    });
                     // `[] :: [a]` (Haskell 2010 §4.1.3: `data [] a = [] | a :
                     // [a]`). The VALUE is Nil and carries no element — but the
                     // TYPE has one slot, and it must be there even while
@@ -12082,10 +12328,12 @@ impl<'a> Lowerer<'a> {
                         ),
                     ));
                 }
-                self.emit_value(ValueInstr::ValueConstructSum {
-                    dst,
-                    ctor: ctor_idx as u32,
-                    payload: vec![],
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Con {
+                        tag: ctor_idx as u32,
+                        fields: vec![],
+                    },
                 });
                 return Ok((
                     dst,
@@ -12283,9 +12531,12 @@ impl<'a> Lowerer<'a> {
                 ..
             } => {
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueCreateBuiltinCallable {
-                    dst,
-                    op: crate::arena::PrimOp::Value(op),
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Prim {
+                        op: Op::CreateBuiltinCallable(crate::arena::PrimOp::Value(op)),
+                        args: vec![],
+                    },
                 });
                 let vty = self
                     .env
@@ -12338,9 +12589,12 @@ impl<'a> Lowerer<'a> {
                     // self-cycle yields the memoized bottom, not a hang.
                     let reg = if bang {
                         let forced = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueForce {
-                            dst: forced,
-                            src: reg,
+                        self.emit_value(Stmt::Let {
+                            dst: Some(forced),
+                            rhs: Rhs::Prim {
+                                op: Op::Demand,
+                                args: vec![Atom::Reg(reg)],
+                            },
                         });
                         forced
                     } else {
@@ -12414,9 +12668,12 @@ impl<'a> Lowerer<'a> {
                 match res {
                     Ok((reg, ty)) if bang => {
                         let forced = self.fresh_value_reg();
-                        self.emit_value(ValueInstr::ValueForce {
-                            dst: forced,
-                            src: reg,
+                        self.emit_value(Stmt::Let {
+                            dst: Some(forced),
+                            rhs: Rhs::Prim {
+                                op: Op::Demand,
+                                args: vec![Atom::Reg(reg)],
+                            },
                         });
                         Ok((forced, ty))
                     }
@@ -12589,11 +12846,13 @@ impl<'a> Lowerer<'a> {
                 )?;
                 let (env_fields, self_cell) = self.emit_env_snapshot(&free, dspan, Some(name))?;
                 let dst = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueMakeClosure {
-                    dst,
-                    env_fields,
-                    fragment: fragment_id,
-                    lazy: false,
+                self.emit_value(Stmt::Let {
+                    dst: Some(dst),
+                    rhs: Rhs::Closure {
+                        fragment: fragment_id as u32,
+                        captures: env_fields.iter().map(|r| Atom::Reg(*r)).collect(),
+                        lazy: false,
+                    },
                 });
                 // Strict mode: recursion is rejected, so self_cell is only
                 // ever produced here for the complete-mode path above (which
@@ -12601,7 +12860,13 @@ impl<'a> Lowerer<'a> {
                 // safety if a self-cell is ever threaded through.
                 if let Some(sc) = self_cell {
                     if self.policy.allow_cycles {
-                        self.emit_value(ValueInstr::ValueWriteCell { cell: sc, src: dst });
+                        self.emit_value(Stmt::Let {
+                            dst: None,
+                            rhs: Rhs::Prim {
+                                op: Op::WriteCell { cell: sc },
+                                args: vec![Atom::Reg(dst)],
+                            },
+                        });
                     }
                 }
                 // The closure's signature carries the parameter types inference
@@ -13239,7 +13504,13 @@ impl<'a> Lowerer<'a> {
     fn reserve_fragment(&mut self) -> u32 {
         let id = self.fragments.len() as u32;
         let mut block = ValueBlock::default();
-        block.instrs.push(ValueInstr::ValueArrayHoleFault);
+        block.instrs.push(Stmt::Let {
+            dst: None,
+            rhs: Rhs::Prim {
+                op: Op::ArrayHoleFault,
+                args: vec![],
+            },
+        });
         self.fragments.push(std::sync::Arc::new(FragmentIr::blocks(
             vec![block],
             crate::types::ty::ValueTy::Bottom,
@@ -13503,9 +13774,12 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             let forced = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueForce {
-                dst: forced,
-                src: i,
+            self.emit_value(Stmt::Let {
+                dst: Some(forced),
+                rhs: Rhs::Prim {
+                    op: Op::Demand,
+                    args: vec![Atom::Reg(i)],
+                },
             });
             let ty = param_tys
                 .get(i)
@@ -13542,7 +13816,7 @@ impl<'a> Lowerer<'a> {
         // `Default` — i.e. `Halt` with no value — and the caller read the value
         // from a `result_reg` field instead. Both are gone: the terminator
         // carries the result, and the walk returns it.
-        self.set_value_term(self.cur_value_block, ValueTerm::Halt);
+        self.set_value_term(self.cur_value_block, Term::Halt);
         // The body's TYPE: one arrow over its result when this frame binds a
         // parameter, and the result alone for a CAF. `lower_fragment` binds at
         // most one parameter (application is unary), so the shape is exact
@@ -13680,7 +13954,13 @@ impl<'a> Lowerer<'a> {
                     // Self-reference: a cell that the caller writes the closure
                     // into.
                     let cell_reg = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueBindCell { dst: cell_reg });
+                    self.emit_value(Stmt::Let {
+                        dst: Some(cell_reg),
+                        rhs: Rhs::Prim {
+                            op: Op::BindCell,
+                            args: vec![],
+                        },
+                    });
                     field_regs.push(cell_reg);
                     self_cell = Some(cell_reg);
                 }
@@ -13826,7 +14106,13 @@ impl<'a> Lowerer<'a> {
         let saved_block = self.cur_value_block;
         self.cur_value_block = self.value_entry;
         let c = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBindCell { dst: c });
+        self.emit_value(Stmt::Let {
+            dst: Some(c),
+            rhs: Rhs::Prim {
+                op: Op::BindCell,
+                args: vec![],
+            },
+        });
         self.cur_value_block = saved_block;
         self.anchor_cells.insert(name.to_string(), c);
         c
@@ -14210,28 +14496,38 @@ impl<'a> Lowerer<'a> {
         let (env_fields, _) = self.emit_env_snapshot(&free, dspan, Some(name))?;
         let dst = self.fresh_value_reg();
         if is_anchor {
-            self.emit_value(ValueInstr::ValueMakeClosure {
-                dst,
-                env_fields,
-                fragment: fragment_id,
-                lazy: false,
+            self.emit_value(Stmt::Let {
+                dst: Some(dst),
+                rhs: Rhs::Closure {
+                    fragment: fragment_id as u32,
+                    captures: env_fields.iter().map(|r| Atom::Reg(*r)).collect(),
+                    lazy: false,
+                },
             });
         } else {
             // A recursive CAF (`fibs = cons 0.0 (cons 1.0 (... fibs ...))`) is
             // a THUNK over its body fragment, not a closure: the shared cell
             // holds the lazy computation, and the body's self-reference reads
             // the cell (forcing on demand, memoizing the result).
-            self.emit_value(ValueInstr::ValueMakeClosure {
-                dst,
-                env_fields,
-                fragment: fragment_id,
-                lazy: true,
+            self.emit_value(Stmt::Let {
+                dst: Some(dst),
+                rhs: Rhs::Closure {
+                    fragment: fragment_id as u32,
+                    captures: env_fields.iter().map(|r| Atom::Reg(*r)).collect(),
+                    lazy: true,
+                },
             });
         }
         // Complete-mode recursion: fill the shared cell with the just-created
         // closure/thunk, so a recursive reference in the body reads it through
         // the cell.
-        self.emit_value(ValueInstr::ValueWriteCell { cell, src: dst });
+        self.emit_value(Stmt::Let {
+            dst: None,
+            rhs: Rhs::Prim {
+                op: Op::WriteCell { cell },
+                args: vec![Atom::Reg(dst)],
+            },
+        });
         let ty = if is_anchor {
             // The closure's signature carries the parameter types inference
             // actually PINNED, and a `Double` placeholder for one it did not
@@ -14293,9 +14589,12 @@ impl<'a> Lowerer<'a> {
         // ordinary value — a Buffer, but any value the boundary can unbox — so
         // there is no "buffer count" to honour.
         let callee = operands;
-        self.emit_value(ValueInstr::ValueReadCell {
-            dst: callee,
-            cell: 0,
+        self.emit_value(Stmt::Let {
+            dst: Some(callee),
+            rhs: Rhs::Prim {
+                op: Op::ReadCell(0),
+                args: vec![],
+            },
         });
         let fst = operands + 1;
         // AT MOST ONE operand: a FILTER takes one buffer, a GENERATOR takes
@@ -14306,16 +14605,17 @@ impl<'a> Lowerer<'a> {
             operands <= 1,
             "a foreign call takes at most one buffer operand, got {operands}"
         );
-        self.emit_value(ValueInstr::ValueCallForeign {
-            dst: fst,
-            arg: (operands == 1).then_some(0),
-            callee,
-        });
+        let args = if operands == 1 {
+            vec![Atom::Reg(callee), Atom::Reg(0)]
+        } else {
+            vec![Atom::Reg(callee)]
+        };
+        self.emit_prim(fst, Op::CallForeign, args);
         // The body's result terminates it. Without this the block kept the
         // `Default` (`Halt { result: None }`), which now means "yields no value"
         // — so every FFI arrow returned nothing and its callers faulted with
         // "unary numeric operand is absent".
-        self.set_value_term(self.cur_value_block, ValueTerm::Halt);
+        self.set_value_term(self.cur_value_block, Term::Halt);
         let frag = FragmentIr::blocks(
             std::mem::take(&mut self.value_blocks),
             {
@@ -14352,16 +14652,21 @@ impl<'a> Lowerer<'a> {
         // VALUE created by execution, so the arrow captures it like any other
         // free variable.
         let builtin_reg = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueCreateBuiltin {
-            dst: builtin_reg,
-            recipe: instance,
+        self.emit_value(Stmt::Let {
+            dst: Some(builtin_reg),
+            rhs: Rhs::Prim {
+                op: Op::CreateBuiltin(instance),
+                args: vec![],
+            },
         });
         let callee_reg = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueMakeClosure {
-            dst: callee_reg,
-            env_fields: vec![builtin_reg],
-            fragment: fid,
-            lazy: false,
+        self.emit_value(Stmt::Let {
+            dst: Some(callee_reg),
+            rhs: Rhs::Closure {
+                fragment: fid as u32,
+                captures: vec![Atom::Reg(builtin_reg)],
+                lazy: false,
+            },
         });
         let call_dst = self.fresh_value_reg();
         Ok((callee_reg, call_dst))
@@ -14390,21 +14695,27 @@ impl<'a> Lowerer<'a> {
         let num_value_regs = call_dst + 1;
         self.next_value_reg = num_value_regs;
         // Capture index 0 = the captured function value; 1.. = the applied args.
-        self.emit_value(ValueInstr::ValueReadCell {
-            dst: func_reg,
-            cell: 0,
+        self.emit_value(Stmt::Let {
+            dst: Some(func_reg),
+            rhs: Rhs::Prim {
+                op: Op::ReadCell(0),
+                args: vec![],
+            },
         });
         for i in 0..applied {
-            self.emit_value(ValueInstr::ValueReadCell {
-                dst: arg0_reg + i,
-                cell: 1 + i,
+            self.emit_value(Stmt::Let {
+                dst: Some(arg0_reg + i),
+                rhs: Rhs::Prim {
+                    op: Op::ReadCell(1 + i),
+                    args: vec![],
+                },
             });
         }
         let mut call_args: Vec<usize> = (arg0_reg..arg0_reg + applied).collect();
         call_args.extend(0..remaining_arity);
         self.emit_call(call_dst, func_reg, call_args);
         // The body's result terminates it (see `build_ffi_arrow`).
-        self.set_value_term(self.cur_value_block, ValueTerm::Halt);
+        self.set_value_term(self.cur_value_block, Term::Halt);
 
         let frag = FragmentIr::blocks(
             std::mem::take(&mut self.value_blocks),
@@ -14867,12 +15178,21 @@ impl<'a> Lowerer<'a> {
         // be given one.
         let Some(selected) = selected else {
             let msg = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueConstString {
-                dst: msg,
-                value: format!("non-exhaustive match: `{cname}` not covered"),
+            self.emit_value(Stmt::Let {
+                dst: Some(msg),
+                rhs: Rhs::Prim {
+                    op: Op::StringLit(format!("non-exhaustive match: `{cname}` not covered")),
+                    args: vec![],
+                },
             });
             let dst = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueFault { dst, src: msg });
+            self.emit_value(Stmt::Let {
+                dst: Some(dst),
+                rhs: Rhs::Prim {
+                    op: Op::Fault,
+                    args: vec![Atom::Reg(msg)],
+                },
+            });
             // `Bottom` unifies with everything, which is what a ⊥ value's type
             // must do: the match would have produced the arms' result type had an
             // arm existed, and any use of this value faults before it is read, so
@@ -14934,10 +15254,12 @@ impl<'a> Lowerer<'a> {
                     .collect();
                 for (idx, reg) in forced_regs.iter().enumerate() {
                     if let Some(reg) = reg {
-                        self.emit_value(ValueInstr::ValueProject {
-                            dst: *reg,
-                            slot: scrutinee_reg,
-                            field: idx,
+                        self.emit_value(Stmt::Let {
+                            dst: Some(*reg),
+                            rhs: Rhs::Prim {
+                                op: Op::Project(idx),
+                                args: vec![Atom::Reg(scrutinee_reg)],
+                            },
                         });
                     }
                 }
@@ -15062,20 +15384,23 @@ impl<'a> Lowerer<'a> {
                 let lit_reg = self.fresh_value_reg();
                 match vty {
                     ty if self.env.is_integer_ty(ty) => {
-                        self.emit_value(ValueInstr::ValueConstInteger {
-                            dst: lit_reg,
-                            value: Box::new(v.clone()),
-                        })
+                        self.emit_value(Stmt::Let {
+                            dst: Some(lit_reg),
+                            rhs: Rhs::Prim {
+                                op: Op::IntegerLit(Box::new(v.clone())),
+                                args: vec![],
+                            },
+                        });
                     }
                     ty if self.env.is_double_ty(ty) => {
-                        self.emit_value(ValueInstr::ValueConstDouble {
-                            dst: lit_reg,
-                            value: literal_to_f64(v),
-                        })
+                        self.emit_value(Stmt::Let {
+                            dst: Some(lit_reg),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Double(literal_to_f64(v)))),
+                        });
                     }
-                    _ => self.emit_value(ValueInstr::ValueConstInt {
-                        dst: lit_reg,
-                        value: literal_to_i64(v),
+                    _ => self.emit_value(Stmt::Let {
+                        dst: Some(lit_reg),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Int(literal_to_i64(v)))),
                     }),
                 }
                 // `Integer`'s constant is ALREADY a lifted `Sum` (its three
@@ -15090,9 +15415,9 @@ impl<'a> Lowerer<'a> {
             }
             Pattern::FractionalLit(v, _) => {
                 let lit_reg = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstDouble {
-                    dst: lit_reg,
-                    value: rational_to_f64(v),
+                self.emit_value(Stmt::Let {
+                    dst: Some(lit_reg),
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Double(rational_to_f64(v)))),
                 });
                 // A `Double` scrutinee is `Sum(D#, [Double#])` — a LIFTED value —
                 // so the constant must be lifted the same way. The bare
@@ -15104,9 +15429,12 @@ impl<'a> Lowerer<'a> {
             }
             Pattern::LitStr(v) => {
                 let lit_reg = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstString {
-                    dst: lit_reg,
-                    value: v.clone(),
+                self.emit_value(Stmt::Let {
+                    dst: Some(lit_reg),
+                    rhs: Rhs::Prim {
+                        op: Op::StringLit(v.clone()),
+                        args: vec![],
+                    },
                 });
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
@@ -15114,9 +15442,9 @@ impl<'a> Lowerer<'a> {
                 // The payload IS the code point (`Char#` is unlifted), so the
                 // test compares numbers exactly as an `Int` literal test does.
                 let lit_reg = self.fresh_value_reg();
-                self.emit_value(ValueInstr::ValueConstInt {
-                    dst: lit_reg,
-                    value: *c as u32 as i64,
+                self.emit_value(Stmt::Let {
+                    dst: Some(lit_reg),
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Int(*c as u32 as i64))),
                 });
                 // `data Char = C# Char#`: lift the code point into its constructor.
                 let lit_reg = self.emit_lift_literal(lit_reg);
@@ -15140,9 +15468,12 @@ impl<'a> Lowerer<'a> {
                         });
                     }
                     let inner_reg = self.fresh_value_reg();
-                    self.emit_value(ValueInstr::ValueUnwrap {
-                        dst: inner_reg,
-                        src: scrutinee_reg,
+                    self.emit_value(Stmt::Let {
+                        dst: Some(inner_reg),
+                        rhs: Rhs::Prim {
+                            op: Op::Unwrap,
+                            args: vec![Atom::Reg(scrutinee_reg)],
+                        },
                     });
                     // The wrapper's OWN type arguments, read from the
                     // scrutinee's static type. Passing `&[]` left every
@@ -15202,11 +15533,18 @@ impl<'a> Lowerer<'a> {
                 let cur = self.cur_value_block;
                 self.set_value_term(
                     cur,
-                    ValueTerm::BranchCtor {
-                        slot: scrutinee_reg,
-                        ctor: ctor_idx as u32,
-                        then: bind_b,
-                        els: else_t,
+                    Term::Case {
+                        scrut: Atom::Reg(scrutinee_reg),
+                        alts: vec![
+                            Alt {
+                                tag: Some(ctor_idx as u32),
+                                target: bind_b,
+                            },
+                            Alt {
+                                tag: None,
+                                target: else_t,
+                            },
+                        ],
                     },
                 );
                 self.cur_value_block = bind_b;
@@ -15299,10 +15637,12 @@ impl<'a> Lowerer<'a> {
                         Pattern::Var(name) => {
                             let local = if matches!(arg, Pattern::Bang(_)) {
                                 let r = self.fresh_value_reg();
-                                self.emit_value(ValueInstr::ValueProject {
-                                    dst: r,
-                                    slot: scrutinee_reg,
-                                    field: i,
+                                self.emit_value(Stmt::Let {
+                                    dst: Some(r),
+                                    rhs: Rhs::Prim {
+                                        op: Op::Project(i),
+                                        args: vec![Atom::Reg(scrutinee_reg)],
+                                    },
                                 });
                                 Local::Reg(self.force_bang_markers(arg, r))
                             } else {
@@ -15319,10 +15659,12 @@ impl<'a> Lowerer<'a> {
                         }
                         _ => {
                             let field_reg = self.fresh_value_reg();
-                            self.emit_value(ValueInstr::ValueProject {
-                                dst: field_reg,
-                                slot: scrutinee_reg,
-                                field: i,
+                            self.emit_value(Stmt::Let {
+                                dst: Some(field_reg),
+                                rhs: Rhs::Prim {
+                                    op: Op::Project(i),
+                                    args: vec![Atom::Reg(scrutinee_reg)],
+                                },
                             });
                             pass = self.lower_pattern_test(
                                 arg,
@@ -15372,7 +15714,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Emit one `ValueInstr::ValueForce` per bang marker on `pattern`,
+    /// Emit one force (`Op::Demand`) per bang marker on `pattern`,
     /// returning the register the stripped pattern should test/bind against.
     /// Forcing is to WHNF only — no deep strictness.
     fn force_bang_markers(&mut self, pattern: &Pattern, reg: usize) -> usize {
@@ -15380,9 +15722,12 @@ impl<'a> Lowerer<'a> {
         let mut p = pattern;
         while let Pattern::Bang(inner) = p {
             let forced = self.fresh_value_reg();
-            self.emit_value(ValueInstr::ValueForce {
-                dst: forced,
-                src: reg,
+            self.emit_value(Stmt::Let {
+                dst: Some(forced),
+                rhs: Rhs::Prim {
+                    op: Op::Demand,
+                    args: vec![Atom::Reg(reg)],
+                },
             });
             reg = forced;
             p = inner;
@@ -15406,10 +15751,12 @@ impl<'a> Lowerer<'a> {
     /// types with ONE mechanism.
     fn emit_lift_literal(&mut self, src: usize) -> usize {
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueConstructSum {
-            dst,
-            ctor: 0,
-            payload: vec![src],
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Con {
+                tag: 0,
+                fields: vec![Atom::Reg(src)],
+            },
         });
         dst
     }
@@ -15419,11 +15766,12 @@ impl<'a> Lowerer<'a> {
     /// `else_t` otherwise. Returns the pass block.
     fn emit_literal_test(&mut self, scrutinee_reg: usize, lit_reg: usize, else_t: usize) -> usize {
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueCompare {
-            dst,
-            op: CmpOp::Eq,
-            a: scrutinee_reg,
-            b: lit_reg,
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Prim {
+                op: Op::Compare(CmpOp::Eq),
+                args: vec![Atom::Reg(scrutinee_reg), Atom::Reg(lit_reg)],
+            },
         });
         let pass_b = self.new_value_block();
         let cur = self.cur_value_block;
@@ -15431,11 +15779,18 @@ impl<'a> Lowerer<'a> {
         // the same constructor-tag branch every other data match uses.
         self.set_value_term(
             cur,
-            ValueTerm::BranchCtor {
-                slot: dst,
-                ctor: crate::arena::BOOL_TRUE_TAG,
-                then: pass_b,
-                els: else_t,
+            Term::Case {
+                scrut: Atom::Reg(dst),
+                alts: vec![
+                    Alt {
+                        tag: Some(crate::arena::BOOL_TRUE_TAG),
+                        target: pass_b,
+                    },
+                    Alt {
+                        tag: None,
+                        target: else_t,
+                    },
+                ],
             },
         );
         self.cur_value_block = pass_b;
@@ -15478,11 +15833,14 @@ impl<'a> Lowerer<'a> {
                     Some(exp) => self.lower_value_expected(body, Some(exp))?,
                     None => self.lower_value(body)?,
                 };
-                self.emit_value(ValueInstr::ValueMove {
-                    dst: *out,
-                    src: body_reg,
+                self.emit_value(Stmt::Let {
+                    dst: Some(*out),
+                    rhs: Rhs::Prim {
+                        op: Op::Move,
+                        args: vec![Atom::Reg(body_reg)],
+                    },
                 });
-                self.set_value_term(self.cur_value_block, ValueTerm::Fallthrough(join));
+                self.set_value_term(self.cur_value_block, Term::Jump(join));
                 if first_ty.is_none() {
                     first_ty = Some(body_ty);
                 }
@@ -15500,11 +15858,18 @@ impl<'a> Lowerer<'a> {
             // constructor-tag branch (`True` is tag 1).
             self.set_value_term(
                 self.cur_value_block,
-                ValueTerm::BranchCtor {
-                    slot: guard_reg,
-                    ctor: crate::arena::BOOL_TRUE_TAG,
-                    then: body_b,
-                    els: next,
+                Term::Case {
+                    scrut: Atom::Reg(guard_reg),
+                    alts: vec![
+                        Alt {
+                            tag: Some(crate::arena::BOOL_TRUE_TAG),
+                            target: body_b,
+                        },
+                        Alt {
+                            tag: None,
+                            target: next,
+                        },
+                    ],
                 },
             );
             self.cur_value_block = body_b;
@@ -15512,11 +15877,14 @@ impl<'a> Lowerer<'a> {
                 Some(exp) => self.lower_value_expected(body, Some(exp))?,
                 None => self.lower_value(body)?,
             };
-            self.emit_value(ValueInstr::ValueMove {
-                dst: *out,
-                src: body_reg,
+            self.emit_value(Stmt::Let {
+                dst: Some(*out),
+                rhs: Rhs::Prim {
+                    op: Op::Move,
+                    args: vec![Atom::Reg(body_reg)],
+                },
             });
-            self.set_value_term(self.cur_value_block, ValueTerm::Fallthrough(join));
+            self.set_value_term(self.cur_value_block, Term::Jump(join));
             if first_ty.is_none() {
                 first_ty = Some(body_ty);
             }
@@ -16174,7 +16542,13 @@ impl<'a> Lowerer<'a> {
             return Ok(reg);
         }
         let dst = self.fresh_value_reg();
-        self.emit_value(ValueInstr::ValueBufferFill { dst, src: reg });
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Prim {
+                op: Op::BufferFill,
+                args: vec![Atom::Reg(reg)],
+            },
+        });
         Ok(dst)
     }
 }
@@ -17570,7 +17944,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
             match lw.lower_value_expected(body, decl_expectation.as_ref()) {
                 Ok((vr, _vty)) => {
                     lw.value_regs_out.push(vr);
-                    lw.set_value_term(lw.cur_value_block, ValueTerm::Halt);
+                    lw.set_value_term(lw.cur_value_block, Term::Halt);
                     // `clone`, not `take`: `take` leaves the Lowerer with an
                     // EMPTY block list while `cur_value_block` still indexes the
                     // block it just used, so the NEXT declaration's
@@ -17787,7 +18161,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
             // The bound is computed from the literal's own bytes, so it is
             // exact rather than estimated: no program can make this chain
             // longer than the literal it was built from.
-            ValueInstr::ValueConstString { value, .. } => 1 + 3 * value.chars().count(),
+            Stmt::Let { rhs: Rhs::Prim { op: Op::StringLit(value), .. }, .. } => 1 + 3 * value.chars().count(),
             other => usize::from(is_alloc_producing(other)),
         })
         .sum::<usize>()
@@ -17798,7 +18172,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
             .filter_map(|d| d.fragment.as_ref())
             .flat_map(|t| t.blocks_ref().iter())
             .flat_map(|b| &b.instrs)
-            .filter(|i| matches!(i, ValueInstr::ValueApply { lazy: true, .. }))
+            .filter(|i| matches!(i, Stmt::Let { rhs: Rhs::Prim { op: Op::Apply { lazy: true }, .. }, .. }))
             .count();
     let decl_output_capacity: usize = decl_irs
         .iter()
@@ -17876,8 +18250,14 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         let hole_id = lw.fragments.len() as u32;
         lw.fragments.push(std::sync::Arc::new(FragmentIr::blocks(
             vec![ValueBlock {
-                instrs: vec![ValueInstr::ValueArrayHoleFault],
-                term: ValueTerm::Halt,
+                instrs: vec![Stmt::Let {
+                    dst: None,
+                    rhs: Rhs::Prim {
+                        op: Op::ArrayHoleFault,
+                        args: vec![],
+                    },
+                }],
+                term: Term::Halt,
             }],
             crate::types::ty::ValueTy::Bottom,
             1,
@@ -17903,7 +18283,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
     let max_call_regs = call_depth_allowance * max_fragment_regs;
     // Terminate the program's value track: the entry block's fallthrough chain
     // ends here. Every existing program is a single block ending in `Halt`.
-    lw.set_value_term(lw.cur_value_block, ValueTerm::Halt);
+    lw.set_value_term(lw.cur_value_block, Term::Halt);
     // The program's single result register: where the entry body's value
     // landed. `lw.value_regs_out[0]` — architecturally there are no signal
     // programs (no output channels), so the result is exactly one register
@@ -17973,7 +18353,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
 mod tests {
     use super::*;
     use crate::builtin::BuiltinKind;
-    use crate::ir::ValueInstr;
+    use crate::ir::{Atom, Op, Rhs, Stmt};
     use crate::lexer::tokenize;
     use crate::parser::parse;
     use crate::reduce::reduce_with_cafs;
@@ -18128,7 +18508,7 @@ mod tests {
     /// Whether any main-block or fragment instruction matches the predicate. A
     /// lambda argument (`map (fn x -> …) xs`) compiles its body into a
     /// fragment, so the instruction under test may live outside `value_blocks`.
-    fn has_instr(ir: &Ir, pred: impl Fn(&ValueInstr) -> bool) -> bool {
+    fn has_instr(ir: &Ir, pred: impl Fn(&Stmt) -> bool) -> bool {
         let in_blocks = |blocks: &[ValueBlock]| blocks.iter().any(|b| b.instrs.iter().any(&pred));
         let entry_blocks = ir.entry_body().map(|t| t.blocks_ref()).unwrap_or(&[]);
         in_blocks(entry_blocks) || ir.fragments.iter().any(|f| in_blocks(&f.blocks_ref()))
@@ -18256,8 +18636,11 @@ entry = bufferMul (sine 440.0 1.0 0.0) (bufferFromDouble 0.5);",
         );
         assert!(has_instr(&ir, |i| matches!(
             i,
-            ValueInstr::ValueBufferBin {
-                op: BinArith::Mul,
+            Stmt::Let {
+                rhs: Rhs::Prim {
+                    op: Op::BufferBin(BinArith::Mul),
+                    ..
+                },
                 ..
             }
         )));
@@ -18266,14 +18649,23 @@ entry = bufferMul (sine 440.0 1.0 0.0) (bufferFromDouble 0.5);",
     #[test]
     fn actor_param_lowers_to_param_read() {
         // An actor param (`?gain`) is a named control parameter read as a
-        // scalar VALUE (`ValueInstr::ValueReadParam`). `entry` has no λ-params
+        // scalar VALUE (`Op::ReadParam`). `entry` has no λ-params
         // (String launch arguments are gone), so dynamic control uses `?name`.
         let ir = ir_of(
             r"module Test where
 entry = ?gain * 1.0;",
         );
         assert!(
-            has_instr(&ir, |i| matches!(i, ValueInstr::ValueReadParam { .. })),
+            has_instr(&ir, |i| matches!(
+                i,
+                Stmt::Let {
+                    rhs: Rhs::Prim {
+                        op: Op::ReadParam(_),
+                        ..
+                    },
+                    ..
+                }
+            )),
             "expected a ValueReadParam instruction for `?gain`"
         );
     }
@@ -18285,7 +18677,16 @@ entry = ?gain * 1.0;",
 entry = onepole 200.0 (sine 440.0 1.0 0.0);",
         );
         assert!(
-            has_instr(&ir, |i| matches!(i, ValueInstr::ValueCallForeign { .. })),
+            has_instr(&ir, |i| matches!(
+                i,
+                Stmt::Let {
+                    rhs: Rhs::Prim {
+                        op: Op::CallForeign,
+                        ..
+                    },
+                    ..
+                }
+            )),
             "expected a CallBlock instruction"
         );
         let bi = ir
@@ -18305,7 +18706,16 @@ entry = onepole 200.0 (sine 440.0 1.0 0.0);",
 entry = lowpass 1000.0 0.7 (sine 440.0 1.0 0.0);",
         );
         assert!(
-            has_instr(&ir, |i| matches!(i, ValueInstr::ValueCallForeign { .. })),
+            has_instr(&ir, |i| matches!(
+                i,
+                Stmt::Let {
+                    rhs: Rhs::Prim {
+                        op: Op::CallForeign,
+                        ..
+                    },
+                    ..
+                }
+            )),
             "expected a CallBlock instruction"
         );
         let bi = ir
@@ -18327,7 +18737,13 @@ entry = smooth (sine 440.0 1.0 0.0) 10.0 44100.0;",
         );
         assert!(has_instr(&ir, |i| matches!(
             i,
-            ValueInstr::ValueBufferScan { .. }
+            Stmt::Let {
+                rhs: Rhs::Prim {
+                    op: Op::BufferScan,
+                    ..
+                },
+                ..
+            }
         )));
     }
 
@@ -18344,7 +18760,18 @@ entry = smooth (smooth (sine 440.0 1.0 0.0) 10.0 44100.0) 20.0 44100.0;",
             .blocks_ref()
             .iter()
             .flat_map(|b| b.instrs.iter())
-            .filter(|i| matches!(i, ValueInstr::ValueBufferScan { .. }))
+            .filter(|i| {
+                matches!(
+                    i,
+                    Stmt::Let {
+                        rhs: Rhs::Prim {
+                            op: Op::BufferScan,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
             .count();
         assert_eq!(scans, 2, "one scan per smooth site");
     }
@@ -18490,10 +18917,13 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         );
         let track = track_of(&ir, "entry");
         assert!(
-            track.blocks_ref()[0]
-                .instrs
-                .iter()
-                .any(|i| matches!(i, ValueInstr::ValueConstructSum { ctor: 0, .. })),
+            track.blocks_ref()[0].instrs.iter().any(|i| matches!(
+                i,
+                Stmt::Let {
+                    rhs: Rhs::Con { tag: 0, .. },
+                    ..
+                }
+            )),
             "a product must lower to `ValueConstructSum` with constructor 0, got: {:?}",
             track.blocks_ref()[0].instrs
         );
@@ -18507,7 +18937,16 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         assert!(track_of(&ir, "entry").blocks_ref()[0]
             .instrs
             .iter()
-            .any(|i| matches!(i, ValueInstr::ValueProject { .. })));
+            .any(|i| matches!(
+                i,
+                Stmt::Let {
+                    rhs: Rhs::Prim {
+                        op: Op::Project(_),
+                        ..
+                    },
+                    ..
+                }
+            )));
     }
 
     #[test]
@@ -18523,9 +18962,13 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             "a newtype must leave no wrapper in the value track; got: {instrs:?}"
         );
         assert!(
-            instrs
-                .iter()
-                .any(|i| format!("{i:?}").contains("ValueConstDouble")),
+            instrs.iter().any(|i| matches!(
+                i,
+                Stmt::Let {
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Double(_))),
+                    ..
+                }
+            )),
             "the payload must be the `Double` literal itself; got: {instrs:?}"
         );
     }
@@ -18554,7 +18997,16 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
             track_of(&ir, "entry").blocks_ref()[0]
                 .instrs
                 .iter()
-                .any(|i| matches!(i, ValueInstr::ValueProject { field: 0, .. })),
+                .any(|i| matches!(
+                    i,
+                    Stmt::Let {
+                        rhs: Rhs::Prim {
+                            op: Op::Project(0),
+                            ..
+                        },
+                        ..
+                    }
+                )),
             "the selected arm's field must be read by a projection"
         );
     }
@@ -18579,9 +19031,14 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
             .iter()
             .flat_map(|b| b.instrs.iter())
             .find_map(|i| match i {
-                ValueInstr::ValueProject { dst, slot, field } if *slot == 2 && *field == 0 => {
-                    Some(*dst)
-                }
+                Stmt::Let {
+                    dst: Some(dst),
+                    rhs:
+                        Rhs::Prim {
+                            op: Op::Project(0),
+                            args,
+                        },
+                } if matches!(args.first(), Some(Atom::Reg(2))) => Some(*dst),
                 _ => None,
             })
             .expect("the selected arm's field must be projected");
@@ -18610,7 +19067,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
             track_of(&ir, "entry")
                 .blocks_ref()
                 .iter()
-                .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
+                .any(|b| matches!(b.term, Term::Case { .. })),
             "a guarded match must lower to BranchCtor dispatch"
         );
     }
@@ -18627,7 +19084,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
             track_of(&ir, "entry")
                 .blocks_ref()
                 .iter()
-                .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
+                .any(|b| matches!(b.term, Term::Case { .. })),
             "a literal match must lower to a constructor-tag branch"
         );
     }
@@ -18652,7 +19109,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
             track_of(&ir, "entry")
                 .blocks_ref()
                 .iter()
-                .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
+                .any(|b| matches!(b.term, Term::Case { .. })),
             "a guarded match must lower to BranchCtor dispatch"
         );
     }
@@ -18669,7 +19126,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
             track_of(&ir, "entry")
                 .blocks_ref()
                 .iter()
-                .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
+                .any(|b| matches!(b.term, Term::Case { .. })),
             "a non-constant if condition must lower to a BranchCtor"
         );
     }
@@ -18684,7 +19141,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
                 .expect("entry track")
                 .blocks_ref()
                 .iter()
-                .any(|b| matches!(b.term, ValueTerm::BranchCtor { .. })),
+                .any(|b| matches!(b.term, Term::Case { .. })),
             "a literal-Bool if must not lower to a branch"
         );
     }
@@ -18761,8 +19218,11 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
         assert!(
             has_instr(&ir, |i| matches!(
                 i,
-                ValueInstr::ValueEffectOp {
-                    op: ValueEffectOp::RunST,
+                Stmt::Let {
+                    rhs: Rhs::Prim {
+                        op: Op::Effect(ValueEffectOp::RunST),
+                        ..
+                    },
                     ..
                 }
             )),
@@ -18787,7 +19247,7 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
             assert!(
                 has_instr(&ir, |i| matches!(
                     i,
-                    ValueInstr::ValueEffectOp { op: o, .. } if *o == op
+                    Stmt::Let { rhs: Rhs::Prim { op: Op::Effect(o), .. }, .. } if *o == op
                 )),
                 "expected a {op:?} effect instruction"
             );
@@ -18944,7 +19404,7 @@ mod gap_od64_double_is_a_constructor {
     fn a_double_literal_is_a_constructor_over_an_unboxed_payload() {
         let got = instrs(&ir_of("module Test where\nentry = 1.5;"));
         assert!(
-            got.iter().any(|i| i.contains("ValueConstructSum")),
+            got.iter().any(|i| i.contains("Con {")),
             "OD-64: a `Double` literal must be WRAPPED (GHC: `D# 1.5##`), so the type's value and \
              the machine primitive are not one thing; got: {got:?}"
         );
@@ -18957,7 +19417,7 @@ mod gap_od64_double_is_a_constructor {
     fn an_integer_literal_is_already_wrapped() {
         let got = instrs(&ir_of("module Test where\nentry = (1 :: Integer);"));
         assert!(
-            got.iter().any(|i| i.contains("ValueConstructSum")),
+            got.iter().any(|i| i.contains("Con {")),
             "the `IS` wrapper this row names as the model must be present; got: {got:?}"
         );
     }
@@ -18977,7 +19437,7 @@ mod gap_od64_double_is_a_constructor {
         assert_eq!(
             integer
                 .iter()
-                .filter(|i| i.contains("ValueConstInt") || i.contains("ValueConstructSum"))
+                .filter(|i| i.contains("Lit(Int(") || i.contains("Con {"))
                 .count(),
             2,
             "an `Integer` literal is a payload PLUS an `IS` box; got: {integer:?}"
@@ -18990,7 +19450,7 @@ mod gap_od64_double_is_a_constructor {
         assert_eq!(
             double
                 .iter()
-                .filter(|i| i.contains("ValueConstDouble") || i.contains("ValueConstructSum"))
+                .filter(|i| i.contains("Lit(Double(") || i.contains("Con {"))
                 .count(),
             2,
             "a `Double` literal is a payload PLUS a `D#` box; got: {double:?}"

@@ -12822,22 +12822,6 @@ fn infer_apply_impl_scoped(
         let what = format!("`{name}`");
         return apply_args_curried(ctx, &param_tys, &ret_ty, args, span, &what);
     }
-    if name == "not" {
-        if args.len() != 1 {
-            return Err(CompileError::Type {
-                msg: format!("`not` expects 1 argument, got {}", args.len()),
-                span,
-            });
-        }
-        let arg_vty = infer_method_value_vty(ctx, &args[0], "argument")?;
-        if arg_vty != ValueTy::bool_ty(&ctx.env) {
-            return Err(CompileError::Type {
-                msg: format!("`not` expects a Bool argument, got {arg_vty:?}"),
-                span: args[0].span(),
-            });
-        }
-        return Ok(ArrowTy::value_channel(ValueTy::bool_ty(&ctx.env)));
-    }
     // Binary elementwise buffer ops (`atan2 y x`, `min a b`, `max a b`): each
     // operand may be a Buffer computation or a scalar constant (broadcast), so
     // type them as 2→1 over a fresh value type and let the lowering pin it.

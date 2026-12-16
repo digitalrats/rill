@@ -50,7 +50,7 @@ fn atan2_in_value_position_lowers_to_buffer_bin() {
     // `atan2` over buffers lowers to `ValueBufferBin(Atan2)` — the curried
     // binary value function emits the buffer bin op when an operand is a
     // Buffer (here both, from the two DC generators).
-    use crate::ir::ValueInstr;
+    use crate::ir::{Atom, Op, Rhs, Stmt};
     use crate::lower::lower_with_cafs;
 
     // A named module: a headerless file is `Main`, whose `main :: IO t`.
@@ -71,8 +71,11 @@ fn atan2_in_value_position_lowers_to_buffer_bin() {
             .flat_map(|b| &b.instrs)
             .any(|i| matches!(
                 i,
-                ValueInstr::ValueBufferBin {
-                    op: crate::ir::BinArith::Atan2,
+                Stmt::Let {
+                    rhs: Rhs::Prim {
+                        op: Op::BufferBin(crate::ir::BinArith::Atan2),
+                        ..
+                    },
                     ..
                 }
             )),

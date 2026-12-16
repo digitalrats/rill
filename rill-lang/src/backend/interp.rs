@@ -9,7 +9,8 @@ use rill_core::traits::ProcessError;
 
 use crate::arena::{Arena, ArenaRef, ThunkState, Value};
 use crate::ir::{
-    BinArith, CmpOp, Fault, FragmentIr, Ir, UnOp, ValueBlock, ValueBuiltinOp, ValueInstr, ValueTerm,
+    Alt, Atom, BinArith, CmpOp, Fault, FragmentIr, Ir, Lit, Op, Rhs, Stmt, Term, UnOp, ValueBlock,
+    ValueBuiltinOp,
 };
 use crate::program::{StCell, StreamHandle, WorldState, STREAM_HANDLE_TAG, WORLD_TOKEN};
 
@@ -343,7 +344,7 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
 /// (`ValueWriteCell`, `ValueUpdateField`, `ValueDrop`, `ValueSetError`,
 /// `ValueArrayHoleFault`) — and a body cannot end on one, which is why a walk
 /// may keep the previous value across such an instruction.
-fn result_register(i: &ValueInstr) -> Option<usize> {
+fn result_register(i: &Stmt) -> Option<usize> {
     let mut dst = None;
     i.for_each_result(|r| dst = Some(r));
     dst
@@ -405,7 +406,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
             });
         };
         for i in &b.instrs {
-            exec_value_instr(ir, world, i, base, drops);
+            exec_stmt(ir, world, i, base, drops);
             // The instruction's own result, if it produced one. An effect
             // writes nothing, so `value` keeps the last real one — which is
             // exactly what a unary track means: the value between instructions
@@ -432,29 +433,40 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
                 return Err(Fault::Retry);
             }
         }
-        cur = match b.term {
-            ValueTerm::Fallthrough(n) => n,
-            ValueTerm::BranchCtor {
-                slot,
-                ctor,
-                then,
-                els,
-            } => {
-                if value_reg_ctor(ir, world, slot + base) == Some(ctor) {
-                    then
-                } else {
-                    els
+        cur = match &b.term {
+            Term::Jump(n) => *n,
+            Term::Case { scrut, alts } => {
+                let slot = match scrut {
+                    Atom::Reg(r) => *r,
+                    Atom::Lit(_) => {
+                        return Err(Fault::NonExhaustive);
+                    }
+                };
+                let tag = value_reg_ctor(ir, world, slot + base);
+                let mut next = None;
+                for alt in alts {
+                    match (alt.tag, tag) {
+                        (Some(want), Some(got)) if want == got => {
+                            next = Some(alt.target);
+                            break;
+                        }
+                        (None, _) => {
+                            next = Some(alt.target);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                match next {
+                    Some(n) => n,
+                    None => {
+                        return Err(Fault::NonExhaustive);
+                    }
                 }
             }
-            // The body FINISHED. Its value is what the walk HOLDS — not a
-            // register named by the caller and not a field on this terminator.
-            ValueTerm::Halt => {
+            Term::Halt => {
                 return match value {
                     Some(v) => Ok(v),
-                    // No value and no argument: the body's type is `Bottom`,
-                    // and a `Bottom` body IS ⊥ — it faults rather than
-                    // answering one. This is the only way a body can finish
-                    // empty-handed, because an arrow body starts seeded.
                     None => Err(Fault::NoValue),
                 };
             }
@@ -1595,7 +1607,7 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
     }
 }
 
-/// The arithmetic operator of a [`ValueInstr::ValueAdd`]-family instruction.
+/// The arithmetic operator of an `Op::Builtin` arithmetic primitive.
 #[derive(Debug, Clone, Copy)]
 enum ValueArith {
     Add,
@@ -2357,7 +2369,7 @@ fn exec_value_arith<T: Transcendental, const BUF: usize>(
     world.value_regs[dst] = alloc_double(ir, world, result);
 }
 
-/// The unary numeric operation of a [`ValueInstr::ValueNegate`]-family
+/// The unary numeric operation of an `Op::Builtin` numeric primitive
 /// instruction — the scalar half of the operand dispatch.
 ///
 /// The four operations share one executor because they share one rule: the
@@ -2437,7 +2449,7 @@ fn signum_sample<T: Transcendental>(x: T) -> T {
     }
 }
 
-/// Execute a [`ValueInstr::ValueFromInteger`] conversion and store the result
+/// Execute an `Op::Builtin(FromInteger*)` conversion and store the result
 /// in `dst`.
 ///
 /// `target` names the numeric track to build; the source is an `Int` or an
@@ -2447,7 +2459,7 @@ fn signum_sample<T: Transcendental>(x: T) -> T {
 /// `dst`/`src` are FRAGMENT-RELATIVE registers and `base` is their offset into
 /// the world's register store: the `Buffer` arm resolves its destination
 /// through [`buffer_page`] with the same `(relative, base)` convention
-/// [`ValueBufferUn`](crate::ir::ValueInstr::ValueBufferUn) uses.
+/// `Op::BufferUn` uses.
 fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
@@ -2575,7 +2587,7 @@ fn exec_value_from_integer<T: Transcendental, const BUF: usize>(
     }
 }
 
-/// Execute a [`ValueInstr::ValueFromRational`] conversion and store the result
+/// Execute an `Op::Builtin(FromRational*)` conversion and store the result
 /// in `dst`.
 ///
 /// The source is an exact rational decoded from a declared `Ratio` value
@@ -2686,1121 +2698,1180 @@ fn forced_operand<T: Transcendental, const BUF: usize>(
     Some(force(ir, world, r, drops))
 }
 
-fn exec_value_instr<T: Transcendental, const BUF: usize>(
+fn exec_stmt<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
-    instr: &ValueInstr,
+    stmt: &Stmt,
     base: usize,
     drops: &mut Vec<ArenaRef>,
 ) {
-    match instr {
-        ValueInstr::ValueBindCell { dst } => {
-            // A cell is a fresh slot holding the cell's value directly; the
-            // register owns the cell ref. The CELL sentinel: an unwritten cell,
-            // NOT the unit value — `ValueReadCell` maps it to `0.0`, and `()`
-            // is the declared constructor `Sum(0, [])` built by `alloc_unit`.
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Void);
-        }
-        ValueInstr::ValueReadCell { dst, cell } => {
-            // Inside a fragment (`frag_cells_base < frag_cells.len()`), `cell`
-            // is a CAPTURE index into the current call's env frame — the
-            // lambda's free variables, resolved at `frag_cells_base + cell`.
-            // Otherwise `cell` is a value register holding a cell ref
-            // (main-track reads). `cell` is never a fragment-local register, so
-            // it is NOT offset by `base`.
-            let capture = if world.frag_cells_base < world.frag_cells.len() {
-                Some(world.frag_cells[world.frag_cells_base + *cell])
-            } else {
-                None
+    let Stmt::Let { dst, rhs } = stmt;
+    match rhs {
+        Rhs::Atom(Atom::Lit(lit)) => {
+            let v = match lit {
+                Lit::Int(i) => alloc_owned(ir, world, Value::IntHash(*i)),
+                Lit::Double(f) => alloc_owned(ir, world, Value::DoubleHash(*f)),
+                Lit::Char(c) => alloc_owned(ir, world, Value::IntHash(*c as i64)),
+                Lit::Bytes(b) => alloc_owned(ir, world, Value::Bytes(Box::new(b.clone()))),
             };
-            match capture.or_else(|| world.value_regs.get(*cell).copied().flatten()) {
-                Some(cr) => {
-                    // Copy the value OUT of the cell into a fresh slot: a
-                    // read result is a new owner, it does not share. An
-                    // uninitialised (Void) cell reads as 0.0 — this is the
-                    // do-block/continuation machinery's initial state, NOT an
-                    // absent-operand coercion: `ValueBindCell` deliberately
-                    // starts a cell as `Void` and the writer fills it on the
-                    // same path. (An absent OPERAND is a different case and is
-                    // faulted at the arithmetic/list/state-write points.)
-                    // Payloads are pooled (no per-tick heap allocation).
-                    world.value_regs[*dst + base] =
-                        if matches!(world.arena.get(cr), Some(&Value::Void)) {
-                            alloc_owned(ir, world, Value::DoubleHash(0.0))
-                        } else {
-                            alloc_copy_slot(ir, world, cr)
-                        };
-                }
-                None => world.value_regs[*dst + base] = None,
+            if let Some(d) = *dst {
+                world.value_regs[d + base] = v;
             }
         }
-        ValueInstr::ValueWriteCell { cell, src } => {
-            // Write src's value INTO the existing cell slot, PRESERVING the
-            // cell's identity: any other reference to the cell (an env-record
-            // field capturing a self-cell for a recursive closure) must see
-            // the new value. The old implementation allocated a fresh slot and
-            // updated only the register — captured references went stale and
-            // read the freed slot as Void. Both `cell` and `src` are
-            // fragment-local registers — offset both.
-            if let (Some(cr), Some(sr)) = (
-                world.value_regs[*cell + base],
-                world.value_regs[*src + base],
-            ) {
-                // A safe copy: recount (RC++) the children so the cell owns
-                // them independently of src.
-                let new_value: Option<Value<T>> = match world.arena.get(sr).cloned() {
-                    Some(v) => {
-                        recount_children(ir, world, &v);
-                        Some(v.clone())
-                    }
-                    None => None,
-                };
-                if let Some(nv) = new_value {
-                    // Release the old cell value's children, then write the
-                    // new value into the same slot.
-                    if let Some(old) = world.arena.get(cr).cloned() {
-                        drop_value_children(ir, world, &old);
-                    }
-                    let _ = world.arena.mutate_slot(cr, |slot| {
-                        *slot = nv;
-                    });
-                }
-            }
-        }
-        ValueInstr::ValueConstInt { dst, value } => {
-            // The LITERAL is the unlifted payload `42#`. The lifted value comes
-            // from `I#` (`ValueConstructSum`), exactly as GHC's Core reads
-            // `f = I# 42#`. Measured: `f :: Int; f = 42#` alone is illegal at
-            // top level ("bindings for unlifted types aren't allowed"), so a
-            // payload is never a value in a lifted position.
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::IntHash(*value));
-        }
-        ValueInstr::ValueConstInteger { dst, value } => {
-            // Release the previous occupant first: the payload is a heap
-            // `BigInt`, so a re-assigned register must not leak it. (Registers
-            // are SSA in lowering, so this is the defensive hand-written-IR
-            // case, exactly like `ValueMove`.)
-            if let Some(old) = world.value_regs[*dst + base].take() {
-                drops.push(old);
-            }
-            world.value_regs[*dst + base] = alloc_integer(ir, world, (**value).clone());
-        }
-        ValueInstr::ValueIntegerTag { dst, src } => {
-            // The boundary is "fits `Int#`", NOT "magnitude below 64 bits":
-            // measured, `-2^63` is `IS` although its magnitude needs 64 bits,
-            // and `BigInt::to_i64()` is exactly that predicate.
-            // A non-integer operand is a FAULT, never a tag: swallowing it as `0`
-            // would make `True`, `"hi"`, `1.5` and bottom all classify as "fits
-            // Int#", i.e. exactly the value a real `42` has (the argument check
-            // is defeated today for anything that is not a bare literal — OD-63).
-            match world
-                .value_regs
-                .get(*src + base)
-                .copied()
-                .flatten()
-                .and_then(|r| forced_bigint(ir, world, r, drops))
-            {
-                Some(big) => {
-                    let tag = if big.to_i64().is_some() {
-                        0
-                    } else if big.sign() == num_bigint::Sign::Minus {
-                        2
-                    } else {
-                        1
-                    };
-                    // `__integer_tag` is declared `Integer -> Int`, so its
-                    // result is a LIFTED `Int` (`I# tag#`) — a value carries
-                    // its constructor.
-                    world.value_regs[*dst + base] = alloc_int(ir, world, tag);
-                }
-                None => latch_fault(ir, world, "`integerTag` needs an Integer operand"),
-            }
-        }
-        ValueInstr::ValueIntegerMagnitudeBytes { dst, src } => {
-            // Whole 8-byte limbs, never a minimal byte string: `BigInt::bits()`
-            // is the magnitude's bit length, and GHC's `IP` rounds it up to the
-            // word boundary (measured: 2^64 -> 16, not 9).
-            match world
-                .value_regs
-                .get(*src + base)
-                .copied()
-                .flatten()
-                .and_then(|r| forced_bigint(ir, world, r, drops))
-            {
-                Some(big) => {
-                    let bytes = big.bits().div_ceil(64) * 8;
-                    world.value_regs[*dst + base] = alloc_int(ir, world, bytes as i64);
-                }
-                None => latch_fault(
-                    ir,
-                    world,
-                    "`integerMagnitudeBytes` needs an Integer operand",
-                ),
-            }
-        }
-        ValueInstr::ValuePrimitiveConvert { dst, src } => {
-            // The payload is one machine word under two static types (GHC's
-            // `Int = I# Int#`), so the register is COPIED, not moved: `src` is the
-            // register of an arbitrary expression, and for a `Ref` that is the
-            // VARIABLE's own register, which a second use still needs. Measured:
-            // a move made `g x = f (__box_int (__unbox_int x)) (__box_int
-            // (__unbox_int x))` fault with `value-track resource exhausted`, while
-            // a copy answers correctly (the fragment's scratch slice drops the
-            // original, and `arena.copy` bumps the RC).
-            if *dst != *src {
-                if let Some(old) = world.value_regs[*dst + base].take() {
-                    drops.push(old);
-                }
-                world.value_regs[*dst + base] = world
+        Rhs::Atom(Atom::Reg(r)) => {
+            if let Some(d) = *dst {
+                let old = world.value_regs.get(d + base).copied().flatten();
+                let copied = world
                     .value_regs
-                    .get(*src + base)
+                    .get(*r + base)
                     .copied()
                     .flatten()
-                    .and_then(|r| copy_owned(ir, world, r));
-            }
-        }
-        ValueInstr::ValueConstBytes { dst, value } => {
-            world.value_regs[*dst + base] =
-                alloc_owned(ir, world, Value::Bytes(Box::new(value.clone())));
-        }
-        ValueInstr::ValueConstDouble { dst, value } => {
-            // The LITERAL is the unlifted payload `42.0##`; `D#` lifts it.
-            // GHC's Core for `f :: Double; f = 42.0` is `f = D# 42.0##`.
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::DoubleHash(*value));
-        }
-        ValueInstr::ValueAdd { dst, a, b, target } => exec_value_arith(
-            ir,
-            world,
-            ValueArith::Add,
-            *dst + base,
-            *a + base,
-            *b + base,
-            *target,
-            drops,
-        ),
-        ValueInstr::ValueSub { dst, a, b, target } => exec_value_arith(
-            ir,
-            world,
-            ValueArith::Sub,
-            *dst + base,
-            *a + base,
-            *b + base,
-            *target,
-            drops,
-        ),
-        ValueInstr::ValueMul { dst, a, b, target } => exec_value_arith(
-            ir,
-            world,
-            ValueArith::Mul,
-            *dst + base,
-            *a + base,
-            *b + base,
-            *target,
-            drops,
-        ),
-        ValueInstr::ValueDiv { dst, a, b, target } => exec_value_arith(
-            ir,
-            world,
-            ValueArith::Div,
-            *dst + base,
-            *a + base,
-            *b + base,
-            *target,
-            drops,
-        ),
-        // The `Integral` methods exist only on `Int`/`Integer` (Haskell 2010
-        // §6.4.1); the instruction carries which, so there is no float track to
-        // confuse it with.
-        ValueInstr::ValueQuot { dst, a, b, target } => exec_value_arith(
-            ir,
-            world,
-            ValueArith::Quot,
-            *dst + base,
-            *a + base,
-            *b + base,
-            *target,
-            drops,
-        ),
-        // The `Integral` methods exist only on `Int`/`Integer` (Haskell 2010
-        // §6.4.1); the instruction carries which, so there is no float track to
-        // confuse it with.
-        ValueInstr::ValueRem { dst, a, b, target } => exec_value_arith(
-            ir,
-            world,
-            ValueArith::Rem,
-            *dst + base,
-            *a + base,
-            *b + base,
-            *target,
-            drops,
-        ),
-        // The `Integral` methods exist only on `Int`/`Integer` (Haskell 2010
-        // §6.4.1); the instruction carries which, so there is no float track to
-        // confuse it with.
-        ValueInstr::ValueIntDiv { dst, a, b, target } => exec_value_arith(
-            ir,
-            world,
-            ValueArith::IntDiv,
-            *dst + base,
-            *a + base,
-            *b + base,
-            *target,
-            drops,
-        ),
-        // The `Integral` methods exist only on `Int`/`Integer` (Haskell 2010
-        // §6.4.1); the instruction carries which, so there is no float track to
-        // confuse it with.
-        ValueInstr::ValueMod { dst, a, b, target } => exec_value_arith(
-            ir,
-            world,
-            ValueArith::Mod,
-            *dst + base,
-            *a + base,
-            *b + base,
-            *target,
-            drops,
-        ),
-        ValueInstr::ValueCompare3 { dst, a, b } => {
-            let (ar, br) = (
-                forced_operand(ir, world, *a + base, drops),
-                forced_operand(ir, world, *b + base, drops),
-            );
-            // `compare :: a -> a -> Ordering` DECODES to an `Int` here (the
-            // kernel's contract), and a LIFTED `Int` is `Sum(I#, [Int#])` — so
-            // the result is built with the `I#` constructor. A bare `IntHash`
-            // made `compare 2.0 2.0 == 0` answer False: the comparison's left
-            // side was a bare payload and the literal `0` a `Sum`, and no
-            // structural comparison can match those two shapes.
-            let res = match (ar, br) {
-                (Some(x), Some(y)) => match (world.arena.get(x), world.arena.get(y)) {
-                    (Some(Value::Bottom), _) | (_, Some(Value::Bottom)) => {
-                        alloc_owned(ir, world, Value::Bottom)
-                    }
-                    _ => alloc_int(ir, world, i64::from(value_cmp(&world.arena, x, y))),
-                },
-                _ => None,
-            };
-            world.value_regs[*dst + base] = res;
-        }
-        ValueInstr::ValueFromInteger { dst, src, target } => {
-            exec_value_from_integer(ir, world, *dst, *src, *target, base, drops)
-        }
-        ValueInstr::ValueFromRational { dst, src, target } => {
-            exec_value_from_rational(ir, world, *dst, *src, *target, base, drops)
-        }
-        ValueInstr::ValueConstructSum { dst, ctor, payload } => {
-            world.value_regs[*dst + base] =
-                if let Some(refs) = read_field_refs(ir, world, payload, base) {
-                    alloc_owned(ir, world, Value::Sum(*ctor, refs))
-                } else {
-                    None
-                };
-        }
-        ValueInstr::ValueConstructCons { dst, head, tail } => {
-            // A CONSTRUCTOR, so it OWNS its two refs. `copy` (not a move) so an
-            // operand register keeps its value: `(:) x xs` may name a variable
-            // that a later expression reads again.
-            let head_ref = world.value_regs[*head + base].and_then(|r| world.arena.copy(r).ok());
-            let Some(head_ref) = head_ref else {
-                world.value_regs[*dst + base] = None;
-                return;
-            };
-            let tail_ref = world.value_regs[*tail + base].and_then(|r| world.arena.copy(r).ok());
-            let Some(tail_ref) = tail_ref else {
-                drops.push(head_ref);
-                world.value_regs[*dst + base] = None;
-                return;
-            };
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Cons(head_ref, tail_ref));
-        }
-        ValueInstr::ValueConstructNil { dst } => {
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Nil);
-        }
-        // `I# payload` / `D# payload`: the LIFTING constructor. Measured on GHC
-        // 9.10.3, it has NO runtime cost — `h n = I# (unbox n)` is a register
-        // move, while a real `data Tuple2` allocates — so the payload IS the
-        // representation and this COPIES it, exactly like
-        // `ValuePrimitiveConvert`. The copy (not a move) matters: `src` may be a
-        // `Ref`'s own register that a second use still needs.
-        //
-        // A `Bottom` payload stays bottom: `I# ⊥` is ⊥ in GHC too.
-        ValueInstr::ValueProject { dst, slot, field } => {
-            match forced_operand(ir, world, *slot + base, drops) {
-                Some(rec) => {
-                    let fref: Option<ArenaRef> = match world.arena.get(rec) {
-                        Some(Value::Bottom) => {
-                            // Projecting bottom is bottom.
-                            write_bottom(ir, world, *dst + base, drops);
-                            return;
-                        }
-                        Some(Value::Sum(_, fields)) => fields.get(*field).cloned(),
-                        // `List` keeps its spine in its own arena variants
-                        // rather than a `Sum` (the tail is a thunk, which is
-                        // what makes infinite lists representable), so a field
-                        // of `(:)` is its head or its tail — the same two a
-                        // `Sum` would hold, read from the dedicated variants.
-                        // Projecting a list field the same way the `BranchCtor`
-                        // terminator routes on one keeps the shape honest.
-                        Some(Value::Cons(h, t)) => match *field {
-                            0 => Some(*h),
-                            1 => Some(*t),
-                            _ => None,
-                        },
-                        Some(Value::Nil) => None,
-                        _ => None,
-                    };
-                    // A project result is a new owner: share the field ref.
-                    match fref {
-                        Some(fr) => world.value_regs[*dst + base] = copy_owned(ir, world, fr),
-                        None => world.value_regs[*dst + base] = None,
-                    }
+                    .and_then(|x| copy_owned(ir, world, x));
+                if let Some(o) = old {
+                    drops.push(o);
                 }
-                None => world.value_regs[*dst + base] = None,
+                world.value_regs[d + base] = copied;
             }
         }
-        ValueInstr::ValueUpdateField { slot, field, src } => {
-            match (
-                world.value_regs[*slot + base],
-                world.value_regs[*src + base],
-            ) {
-                (Some(rec), Some(sr)) => {
-                    // COW: if the record is shared, mutate gives us a private
-                    // copy; the slot register takes the (possibly new) ref.
-                    let new_rec = match world.arena.mutate(rec) {
-                        Ok(r) => r,
-                        Err(_) => {
-                            world.value_regs[*slot + base] = None;
-                            return;
-                        }
-                    };
-                    // Snapshot the old field ref and count the source ref
-                    // before touching the record, so the field write below is
-                    // a clean replacement.
-                    let old_field: Option<ArenaRef> = match world.arena.get(new_rec) {
-                        Some(Value::Sum(_, fields)) => fields.get(*field).cloned(),
-                        _ => None,
-                    };
-                    let new_field = copy_owned(ir, world, sr);
-                    let wrote = match new_field {
-                        Some(nf) => match world.arena.get_mut(new_rec) {
-                            Some(Value::Sum(_, fields)) => {
-                                fields[*field] = nf;
-                                true
-                            }
-                            _ => {
-                                // The slot held no record after all: release
-                                // the counted ref and fail the update.
-                                world.arena.drop_ref(nf);
-                                false
-                            }
-                        },
-                        None => false,
-                    };
-                    // Release the previous field ref now that the record no
-                    // longer points at it, and surface the (possibly
-                    // COW-copied) record ref to the slot register.
-                    if wrote {
-                        if let Some(of) = old_field {
-                            world.arena.drop_ref(of);
-                        }
-                        world.value_regs[*slot + base] = Some(new_rec);
+        Rhs::Con { tag, fields } => {
+            let payload_regs: Vec<usize> = fields.iter().map(atom_reg).collect();
+            let payload = &payload_regs;
+            let ctor = tag;
+            let dst_val = dst.expect("Con statement must bind a register");
+            let dst = &dst_val;
+            {
+                world.value_regs[*dst + base] =
+                    if let Some(refs) = read_field_refs(ir, world, payload, base) {
+                        alloc_owned(ir, world, Value::Sum(*ctor, refs))
                     } else {
-                        world.value_regs[*slot + base] = None;
-                    }
-                }
-                _ => world.value_regs[*slot + base] = None,
+                        None
+                    };
             }
         }
-        ValueInstr::ValueUnwrap { dst, src } => {
-            world.value_regs[*dst + base] = match world.value_regs[*src + base] {
-                Some(sr) => copy_owned(ir, world, sr),
-                None => None,
-            };
-        }
-        ValueInstr::ValueApply {
-            dst,
-            closure_slot,
-            arg,
-            lazy,
-        } => {
-            // ONE arm for four shapes: {argument, niladic} x {run now, suspend}.
-            //
-            // What CANNOT be suspended is applied now, whatever the mode says:
-            // a primitive effect closure and a callee that is already a thunk.
-            // Both go through `apply_callable`, which is where "an effect runs
-            // when applied to its token" lives. Deciding that ONCE here is what
-            // stops the four shapes from drifting apart — measured: when they
-            // were separate instructions, a lazy niladic call fell through to
-            // the eager one and RAN an effect that was supposed to suspend.
-            let Some(cr) = world
-                .value_regs
-                .get(*closure_slot + base)
-                .copied()
-                .flatten()
-            else {
-                world.value_regs[*dst + base] = None;
-                return;
-            };
-            // The argument is read ONCE, here, and travels by value: `run_call`
-            // binds it into the fragment's leading register directly, so nothing
-            // parks it in a scratch slot (`max_call_regs` is what that would
-            // spend — measured: a one-argument `show (1 :: Int)` exhausted it
-            // exactly because the argument was parked).
-            let arg_ref = arg.and_then(|a| world.value_regs.get(a + base).copied().flatten());
-            let suspensible = *lazy
-                && matches!(
-                    world.arena.get(cr),
-                    Some(Value::Callable { cell: None, .. })
-                );
-            if !suspensible {
-                // Runs NOW: an eager application, or a shape that cannot be
-                // suspended.
-                //
-                // The ARGUMENT decides which entry point, because
-                // `apply_callable` requires one while a niladic call binds no
-                // parameter at all. Neither path parks anything, and neither
-                // adds a `force` of its own — `apply_callable` and `run_call`
-                // force the callee themselves, so an extra `force` here would be
-                // a second WHNF walk.
-                world.value_regs[*dst + base] = match arg_ref {
-                    // One argument: `apply_callable` forces the callee and runs
-                    // it. No force of our own — that would be a second scratch
-                    // register and a second WHNF walk.
-                    Some(a) => apply_callable(ir, world, cr, a, drops),
-                    // NILADIC: no parameter to bind. The callee is forced first
-                    // (a complete-mode `let` may hold it as a thunk), then the
-                    // fragment or the effect runs with no argument.
-                    None => {
-                        // The callee may be a thunk only when it is a `let`
-                        // binding in complete mode; forcing it here would claim
-                        // a value register from the call-scratch tail, which
-                        // `run_call` then finds already spent. A niladic call
-                        // therefore reads the kind from the callee AS IT IS and
-                        // lets `run_call`/`exec_effect` handle a thunk callee
-                        // through their own path.
-                        let kind = match world.arena.get(cr) {
-                            Some(Value::BuiltinCallable { op, env, .. }) => {
-                                NilKind::Effect(*op, *env)
-                            }
-                            Some(Value::Callable { fragment, env, .. }) => {
-                                NilKind::Func(*fragment, *env)
-                            }
-                            _ => NilKind::Missing,
-                        };
-                        match kind {
-                            NilKind::Effect(op, env) => match op {
-                                crate::arena::PrimOp::Effect(e) => {
-                                    exec_effect(ir, world, e, env, None, drops)
-                                }
-                                // A NILADIC value operation (arity 0) IS run
-                                // here: `list`, `Nil`, the empty containers.
-                                // It has no argument to append, so the
-                                // application that receives none is the
-                                // application that completes it.
-                                crate::arena::PrimOp::Value(v) if v.arity() == 0 => {
-                                    let out = exec_value_call_builtin(ir, world, v, env, drops);
-                                    world.arena.drop_ref(env);
-                                    out
-                                }
-                                // A value operation that still wants arguments
-                                // cannot be completed by a niladic application.
-                                crate::arena::PrimOp::Value(_) => None,
-                            },
-                            NilKind::Func(fid, env) => {
-                                match ir.fragments.get(fid as usize).cloned() {
-                                    Some(frag) => {
-                                        run_call(
-                                            ir,
-                                            world,
-                                            &frag,
-                                            env,
-                                            None,
-                                            Some(*dst + base),
-                                            drops,
-                                        );
-                                        world.value_regs[*dst + base]
-                                    }
-                                    None => None,
-                                }
-                            }
-                            NilKind::Missing => None,
-                        }
-                    }
-                };
-                return;
-            }
-            // SUSPEND: build a thunk over the callee's fragment, its captured
-            // env, and — when there is one — the unforced argument.
-            let (env_ref, fid) = match world.arena.get(cr) {
-                Some(Value::Callable {
-                    fragment,
-                    env,
-                    cell: None,
-                    ..
-                }) => (*env, *fragment),
-                _ => {
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
-            };
-            // The cell is allocated through `alloc_owned` so a REFUSED cell
-            // latches the arena exhaustion. Calling `world.arena.alloc` directly
-            // wrote `None` to `dst` with NO latch, and the walk then kept the
-            // PREVIOUS instruction's value — in `loop x = loop x`'s body that is
-            // the anchor closure, so a divergent program answered
-            // `Callable{cell:None}` instead of reporting exhaustion. Measured:
-            // `True && loop 1.0` returned a Callable while bare `loop 1.0`
-            // latched (its refusal took a different path).
-            let Some(cell) = alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced)) else {
-                world.value_regs[*dst + base] = None;
-                return;
-            };
-            // The thunk's env is the callee's CAPTURE RECORD, recounted so both
-            // the callee and this thunk own it. The ARGUMENT is NOT a field of
-            // it: `env` is the closure context (exactly the body's free
-            // variables) and the argument travels in the callable's own `arg`
-            // field, because a mis-built record would silently move the
-            // capture/argument boundary `run_call` splits at.
-            let mut fields: Vec<ArenaRef> = match world.arena.get(env_ref) {
-                Some(Value::Sum(_, fs)) => {
-                    let fs = fs.clone();
-                    for f in &fs {
-                        let _ = world.arena.copy(*f);
-                    }
-                    fs
-                }
-                _ => Vec::new(),
-            };
-            let arg_owned = match arg_ref {
-                Some(r) => match world.arena.copy(r) {
-                    Ok(c) => Some(c),
-                    Err(_) => {
-                        for f in &fields {
-                            world.arena.drop_ref(*f);
-                        }
-                        world.arena.drop_ref(cell);
-                        world.value_regs[*dst + base] = None;
-                        return;
-                    }
-                },
-                None => None,
-            };
-            let env_owned = match alloc_owned(ir, world, Value::Sum(0, fields)) {
-                Some(e) => e,
-                None => {
-                    world.arena.drop_ref(cell);
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
-            };
-            world.value_regs[*dst + base] = alloc_owned(
-                ir,
-                world,
-                Value::Callable {
-                    fragment: fid,
-                    env: env_owned,
-                    arg: arg_owned,
-                    cell: Some(cell),
-                },
-            );
-        }
-
-        ValueInstr::ValueMakeClosure {
-            dst,
-            env_fields,
+        Rhs::Closure {
             fragment,
+            captures,
             lazy,
         } => {
-            // A callable is a leaf holding the env record ref, the fragment id,
-            // and optionally a memo cell. `lazy` distinguishes the two shapes
-            // this ONE instruction builds, and they differ by nothing else: an
-            // EAGER closure (a function value awaiting application) has no cell,
-            // a LAZY binding (a thunk) has one. Measured: the two former
-            // instructions built the same `Value::Callable` and differed only in
-            // whether they allocated a `ThunkCell(Unforced)` first.
-            //
-            // The cell is created BEFORE the env so a failure below can drop it;
-            // it starts at rc 1 and is referenced only by this callable, so
-            // copies SHARE the slot (`copy_owned`) and forcing mutates it in
-            // place.
-            // Same reason as the suspend path above: `alloc_owned` latches a
-            // refused cell, so a lazy closure that cannot be built reports
-            // exhaustion instead of leaving `dst` empty and letting the walk
-            // keep a stale value.
-            let memo = if *lazy {
-                match alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced)) {
-                    Some(c) => Some(c),
-                    None => {
-                        world.value_regs[*dst + base] = None;
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-            // The env is this instruction's PAYLOAD: the captures are read from
-            // their registers here and the record is allocated once, by the
-            // callable. A capture register that holds no value was faulted
-            // upstream, and that fault is already latched — the closure then has
-            // no value either, unless the fragment captures nothing (a `Void`
-            // env is sound exactly then, because `run_call` reads no capture
-            // cells at all).
-            let mut captures: Vec<crate::arena::ArenaRef> = Vec::with_capacity(env_fields.len());
-            let mut faulted = false;
-            for reg in env_fields {
-                match world.value_regs.get(*reg + base).copied().flatten() {
-                    Some(r) => match world.arena.copy(r) {
-                        Ok(c) => captures.push(c),
-                        Err(_) => {
-                            faulted = true;
-                            break;
-                        }
-                    },
-                    None => {
-                        faulted = true;
-                        break;
-                    }
-                }
-            }
-            if faulted {
-                for c in captures {
-                    world.arena.drop_ref(c);
-                }
-                if let Some(m) = memo {
-                    world.arena.drop_ref(m);
-                }
-                if ir.fragments[*fragment].num_capture_cells != 0 {
-                    world.value_regs[*dst + base] = None;
-                } else {
-                    world.value_regs[*dst + base] = match world.arena.alloc(Value::Void) {
-                        Ok(v) => Some(v),
-                        Err(_) => None,
-                    };
-                }
-                return;
-            }
-            let env_ref = match alloc_owned(ir, world, Value::Sum(0, captures)) {
-                Some(r) => r,
-                None => {
-                    if let Some(m) = memo {
-                        world.arena.drop_ref(m);
-                    }
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
-            };
-            world.value_regs[*dst + base] = alloc_owned(
-                ir,
-                world,
-                Value::Callable {
-                    fragment: *fragment as u32,
-                    env: env_ref,
-                    arg: None,
-                    cell: memo,
-                },
-            );
-        }
-        ValueInstr::ValueMove { dst, src } => {
-            // A move overwrites `dst`, so release any previous occupant (dst
-            // regs are SSA in lowering, but re-assignment must not leak) — and
-            // a self-move (`dst == src`) is a no-op, never a clear.
-            if *dst != *src {
-                if let Some(old) = world.value_regs[*dst + base].take() {
-                    drops.push(old);
-                }
-                world.value_regs[*dst + base] = world.value_regs[*src + base].take();
-            }
-        }
-        ValueInstr::ValueDrop { src } => {
-            if let Some(r) = world.value_regs[*src + base].take() {
-                drops.push(r);
-            }
-        }
-        ValueInstr::ValueConstVoid { dst } => {
-            // The unit VALUE is the declared constructor `()`, i.e. `Sum(0, [])`.
-            // `Value::Void` is the CELL sentinel and must not stand for `()`:
-            // `value_reg_ctor` answers `None` for it, so a `case () of { () -> … }`
-            // fell through to the nonexhaustive fault.
-            world.value_regs[*dst + base] = alloc_unit(ir, world);
-        }
-        ValueInstr::ValueConstOpaque { dst, handle } => {
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Opaque(*handle));
-        }
-        ValueInstr::ValueReadParam { dst, idx } => {
-            let v = param_at(ir, world, *idx);
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::DoubleHash(v));
-        }
-        ValueInstr::ValueConstString { dst, value } => {
-            world.value_regs[*dst + base] = chars_to_chain(ir, world, value);
-        }
-        ValueInstr::ValueCompareBigInt { dst, op, a, b } => {
-            // Numeric order over the decoded values. A non-`Integer` operand is a
-            // lowering bug and faults by name, never a silent ordering.
-            let decoded = (
-                forced_operand(ir, world, *a + base, drops)
-                    .and_then(|r| integer_of(&world.arena, r)),
-                forced_operand(ir, world, *b + base, drops)
-                    .and_then(|r| integer_of(&world.arena, r)),
-            );
-            world.value_regs[*dst + base] = match decoded {
-                (Some(x), Some(y)) => {
-                    let c = x.cmp(&y) as i8;
-                    let b = match op {
-                        CmpOp::Eq => c == 0,
-                        CmpOp::Ne => c != 0,
-                        CmpOp::Lt => c < 0,
-                        CmpOp::Gt => c > 0,
-                        CmpOp::Le => c <= 0,
-                        CmpOp::Ge => c >= 0,
-                    };
-                    alloc_owned(ir, world, Value::bool(b))
-                }
-                _ => {
-                    latch_fault(ir, world, "`integer comparison` needs two Integer operands");
-                    None
-                }
-            };
-        }
-        ValueInstr::ValueCompare { dst, op, a, b } => {
-            let (ar, br) = (
-                forced_operand(ir, world, *a + base, drops),
-                forced_operand(ir, world, *b + base, drops),
-            );
-            let res = match (ar, br) {
-                (Some(x), Some(y)) => match (world.arena.get(x), world.arena.get(y)) {
-                    (Some(Value::Bottom), _) | (_, Some(Value::Bottom)) => Some(Value::Bottom),
-                    _ => {
-                        let c = value_cmp(&world.arena, x, y);
-                        let b = match op {
-                            CmpOp::Eq => c == 0,
-                            CmpOp::Ne => c != 0,
-                            CmpOp::Lt => c < 0,
-                            CmpOp::Gt => c > 0,
-                            CmpOp::Le => c <= 0,
-                            CmpOp::Ge => c >= 0,
-                        };
-                        Some(Value::bool(b))
-                    }
-                },
-                _ => None,
-            };
-            world.value_regs[*dst + base] = res.and_then(|v| alloc_owned(ir, world, v));
-        }
-        ValueInstr::ValueNot { dst, src } => {
-            // `not` flips the constructor tag; both constructors are nullary, so
-            // the operand's host boolean fully determines the result.
-            let b = match forced_operand(ir, world, *src + base, drops) {
-                Some(r) => match world.arena.get(r) {
-                    Some(Value::Bottom) => Some(Value::Bottom),
-                    Some(v) => v.as_bool().map(|p| Value::bool(!p)),
-                    None => None,
-                },
-                _ => None,
-            };
-            world.value_regs[*dst + base] = b.and_then(|v| alloc_owned(ir, world, v));
-        }
-        ValueInstr::ValueSetError => {
-            // FIRST fault wins. A `None` operand is the shape a FAULTED value
-            // already has (`latch_fault` leaves the register unset), so the arm
-            // that failed to match is a CONSEQUENCE of the real cause — an
-            // earlier `newArrayFlat: negative flat size`, say. Overwriting it
-            // here replaced that cause with a symptom, which is what a test
-            // asserting the cause then saw.
-            latch_fault(
-                ir,
-                world,
-                "match is non-exhaustive at runtime (no arm matched)",
-            );
-        }
-        ValueInstr::ValueFault { dst, src } => {
-            // `error msg` (Haskell 2010 §9.1): the value track's only
-            // source-level bottom. The message is a `String`, i.e. a `[Char]`
-            // cons chain, read back as text at this diagnostic boundary; `dst`
-            // is left unset because a faulting expression has no value — the
-            // same shape the absent-operand path uses, and the reason a
-            // downstream reader sees "absent" rather than a plausible `0`.
-            let msg = match world.value_regs.get(*src + base).copied().flatten() {
-                Some(r) => {
-                    let head = force(ir, world, r, drops);
-                    chain_to_text(world, head)
-                        .unwrap_or_else(|| "error: the message is not a String".to_string())
-                }
-                None => "error: the message operand is absent".to_string(),
-            };
-            latch_fault(ir, world, &msg);
-            world.value_regs[*dst + base] = None;
-        }
-        ValueInstr::ValueArrayHoleFault => {
-            // The synthetic hole fragment's sole instruction: forcing an
-            // unlisted position of an M8 array latches the clean fault (the
-            // message is the "undefined array element" contract, NOT the
-            // match-specific `ValueSetError` text). The forced thunk gets no
-            // register result — `run_call` returns None, `force()` memoizes
-            // bottom into the shared cell, and the fault surfaces at tick end.
-            latch_fault(ir, world, "array: undefined array element");
-        }
-        ValueInstr::ValueCreateBuiltinCallable { dst, op } => {
-            // An EMPTY env: the callable has received no arguments yet. Each
-            // `ValueApply` appends one, and the NATIVE `ValueCallBuiltin` path
-            // stays for the fully-applied form until lowering emits this shape.
-            let empty = match world.arena.alloc(Value::Sum(0, Vec::new())) {
-                Ok(e) => e,
-                Err(_) => {
-                    world.value_regs[*dst + base] = None;
-                    return;
-                }
-            };
-            world.value_regs[*dst + base] = alloc_owned(
-                ir,
-                world,
-                Value::BuiltinCallable {
-                    op: *op,
-                    env: empty,
-                    cell: None,
-                },
-            );
-        }
-        ValueInstr::ValueEffectOp { dst, op, args } => match op {
-            crate::ir::ValueEffectOp::RunST | crate::ir::ValueEffectOp::RunSTArray => {
-                // The argument register holds the `ST s a` value; run its region.
-                // `runSTArray` additionally FREEZES the region's `STArray`
-                // result into an immutable `Array` before the region unwinds.
-                let freeze = matches!(op, crate::ir::ValueEffectOp::RunSTArray);
-                let st_value = args
-                    .first()
-                    .and_then(|a| world.value_regs.get(*a + base).copied().flatten());
-                world.value_regs[*dst + base] = match st_value {
-                    Some(st) => exec_runst(ir, world, st, drops, freeze),
-                    None => None,
-                };
-            }
-            _ => {
-                // Build the effect closure: an argument record owning copies of
-                // the operand refs (the operand registers keep their own).
-                let mut fields: Vec<crate::arena::ArenaRef> = Vec::with_capacity(args.len());
-                for (idx, a) in args.iter().enumerate() {
-                    let Some(r) = world.value_regs.get(*a + base).copied().flatten() else {
-                        // `exec_effect` reads the captured operands
-                        // POSITIONALLY, so skipping an unbound one would
-                        // silently re-index the rest — a missing FIRST operand
-                        // would turn the stored value into the cell handle.
-                        // Typed code cannot reach this; fail loudly instead.
-                        for f in &fields {
-                            world.arena.drop_ref(*f);
-                        }
-                        world.value_regs[*dst + base] = None;
-                        // Name the operand: which effect, which position, which
-                        // register. Without the position the message says only
-                        // "some operand" and the fault cannot be traced to the
-                        // instruction that left the register empty.
-                        latch_fault(
-                            ir,
-                            world,
-                            &format!(
-                                "primitive effect {op:?} has an unbound operand at position \
-                                 {idx} of {} (register {a})",
-                                args.len()
-                            ),
-                        );
-                        return;
-                    };
-                    match copy_owned(ir, world, r) {
-                        Some(c) => fields.push(c),
+            let env_fields_regs: Vec<usize> = captures.iter().map(atom_reg).collect();
+            let env_fields = &env_fields_regs;
+            let dst_val = dst.expect("Closure statement must bind a register");
+            let dst = &dst_val;
+            let fragment_val = *fragment as usize;
+            let fragment = &fragment_val;
+            let lazy = lazy;
+            {
+                // A callable is a leaf holding the env record ref, the fragment id,
+                // and optionally a memo cell. `lazy` distinguishes the two shapes
+                // this ONE instruction builds, and they differ by nothing else: an
+                // EAGER closure (a function value awaiting application) has no cell,
+                // a LAZY binding (a thunk) has one. Measured: the two former
+                // instructions built the same `Value::Callable` and differed only in
+                // whether they allocated a `ThunkCell(Unforced)` first.
+                //
+                // The cell is created BEFORE the env so a failure below can drop it;
+                // it starts at rc 1 and is referenced only by this callable, so
+                // copies SHARE the slot (`copy_owned`) and forcing mutates it in
+                // place.
+                // Same reason as the suspend path above: `alloc_owned` latches a
+                // refused cell, so a lazy closure that cannot be built reports
+                // exhaustion instead of leaving `dst` empty and letting the walk
+                // keep a stale value.
+                let memo = if *lazy {
+                    match alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced)) {
+                        Some(c) => Some(c),
                         None => {
-                            for f in &fields {
-                                world.arena.drop_ref(*f);
-                            }
                             world.value_regs[*dst + base] = None;
                             return;
                         }
                     }
-                }
-                let env = alloc_owned(ir, world, Value::Sum(0, fields));
-                world.value_regs[*dst + base] = match env {
-                    Some(env) => alloc_owned(
-                        ir,
-                        world,
-                        Value::BuiltinCallable {
-                            op: crate::arena::PrimOp::Effect(*op),
-                            env,
-                            cell: None,
-                        },
-                    ),
-                    None => None,
+                } else {
+                    None
                 };
-            }
-        },
-        ValueInstr::ValueForce { dst, src } => {
-            // Force the source to WHNF and share the head ref with `dst`. The
-            // head is borrowed from the source's memo cell (or is the source
-            // itself when already WHNF), so `dst` claims its own copy.
-            match world.value_regs.get(*src + base).copied().flatten() {
-                Some(sr) => {
-                    let head = force(ir, world, sr, drops);
-                    world.value_regs[*dst + base] = copy_owned(ir, world, head);
+                // The env is this instruction's PAYLOAD: the captures are read from
+                // their registers here and the record is allocated once, by the
+                // callable. A capture register that holds no value was faulted
+                // upstream, and that fault is already latched — the closure then has
+                // no value either, unless the fragment captures nothing (a `Void`
+                // env is sound exactly then, because `run_call` reads no capture
+                // cells at all).
+                let mut captures: Vec<crate::arena::ArenaRef> =
+                    Vec::with_capacity(env_fields.len());
+                let mut faulted = false;
+                for reg in env_fields {
+                    match world.value_regs.get(*reg + base).copied().flatten() {
+                        Some(r) => match world.arena.copy(r) {
+                            Ok(c) => captures.push(c),
+                            Err(_) => {
+                                faulted = true;
+                                break;
+                            }
+                        },
+                        None => {
+                            faulted = true;
+                            break;
+                        }
+                    }
                 }
-                None => world.value_regs[*dst + base] = None,
-            }
-        }
-        // ---- Whole-buffer value ops ----
-        // Each op reads its operand value registers' `Value::Buffer` handles,
-        // operates on the program's page-backed buffers IN-PLACE (via
-        // `with_data`/`with_data_mut`), and stores a fresh `Value::Buffer(dst)`
-        // marker into the destination value register. A buffer op therefore
-        // allocates exactly one arena slot: the marker.
-        ValueInstr::ValueBufferConst { dst, value } => {
-            let n = world.block_len;
-            let di = match take_buffer_page(ir, world) {
-                Some(id) => id,
-                None => {
-                    world.value_regs[*dst + base] = None;
+                if faulted {
+                    for c in captures {
+                        world.arena.drop_ref(c);
+                    }
+                    if let Some(m) = memo {
+                        world.arena.drop_ref(m);
+                    }
+                    if ir.fragments[*fragment].num_capture_cells != 0 {
+                        world.value_regs[*dst + base] = None;
+                    } else {
+                        world.value_regs[*dst + base] = match world.arena.alloc(Value::Void) {
+                            Ok(v) => Some(v),
+                            Err(_) => None,
+                        };
+                    }
                     return;
                 }
-            };
-            di.with_data_mut(|b| crate::buffer_math::fill_into(&mut b[..n], T::from_f64(*value)));
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
-        }
-        ValueInstr::ValueBufferScan { dst, src, coef } => {
-            let n = world.block_len;
-            // A missing operand yields a ZERO-LENGTH handle (the fault is
-            // already latched by `buffer_page`), and indexing one panics inside
-            // the slab. Stop here instead: the latched fault ends the tick.
-            // The source may arrive as an UNFORCED thunk: a `let`-bound buffer
-            // is lazy, and the register holds `Callable { cell: Some(..) }` until
-            // something forces it. Every other buffer op receives an already
-            // evaluated operand because lowering forces it; a `smooth` site does
-            // not, and reading the page of a thunk finds nothing (measured: the
-            // handle was length 0 while the coefficient was fine).
-            let src_ref = world.value_regs.get(*src + base).copied().flatten();
-            if let Some(r) = src_ref {
-                force_owned(ir, world, r, drops).inspect(|forced| {
-                    world.value_regs[*src + base] = Some(*forced);
-                });
-            }
-            if buffer_len(ir, world, *src, base) == 0 || buffer_len(ir, world, *coef, base) == 0 {
-                world.value_regs[*dst + base] = None;
-                return;
-            }
-            let si = buffer_page(ir, world, buffer_operand(world, *src + base));
-            // The coefficient is a whole-block BUFFER constant (lowering builds
-            // it that way from the sample rate), so read its first sample.
-            let mut a = 0.0f64;
-            buffer_page(ir, world, buffer_operand(world, *coef + base)).with_data(|c| {
-                if let Some(v) = c.first() {
-                    a = v.to_f64();
-                }
-            });
-            let Some(di) = take_buffer_page(ir, world) else {
-                return;
-            };
-            // The accumulator is THIS loop's local: it starts at zero, folds one
-            // sample at a time, and is forgotten when the instruction returns.
-            // That is what makes a run idempotent — nothing about it survives
-            // into the next run.
-            si.with_data(|s| {
-                di.with_data_mut(|o| {
-                    let mut prev = T::ZERO;
-                    for i in 0..n {
-                        prev += T::from_f64(a) * (s[i] - prev);
-                        o[i] = prev;
+                let env_ref = match alloc_owned(ir, world, Value::Sum(0, captures)) {
+                    Some(r) => r,
+                    None => {
+                        if let Some(m) = memo {
+                            world.arena.drop_ref(m);
+                        }
+                        world.value_regs[*dst + base] = None;
+                        return;
                     }
-                });
-            });
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
-        }
-        ValueInstr::ValueBufferUn { dst, op, src } => {
-            let n = world.block_len;
-            let si = buffer_page(ir, world, buffer_operand(world, *src + base));
-            let Some(di) = take_buffer_page(ir, world) else {
-                return;
-            };
-            let mut scratch = [T::ZERO; BUF];
-            si.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
-            di.with_data_mut(|b| {
-                apply_un_slice(*op, &scratch[..n], &mut b[..n]);
-            });
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
-        }
-        ValueInstr::ValueBufferBin { dst, op, a, b } => {
-            let n = world.block_len;
-            let ai = buffer_page(ir, world, buffer_operand(world, *a + base));
-            let bi = buffer_page(ir, world, buffer_operand(world, *b + base));
-            let Some(di) = take_buffer_page(ir, world) else {
-                return;
-            };
-            let mut sa = [T::ZERO; BUF];
-            let mut sb = [T::ZERO; BUF];
-            ai.with_data(|s| sa[..n].copy_from_slice(&s[..n]));
-            bi.with_data(|s| sb[..n].copy_from_slice(&s[..n]));
-            di.with_data_mut(|out| {
-                apply_bin_slice(*op, &sa[..n], &sb[..n], &mut out[..n]);
-            });
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
-        }
-        ValueInstr::ValueBufferFill { dst, src } => {
-            // Broadcast a scalar Double value register into a buffer constant.
-            let n = world.block_len;
-            // A LIFTED `Double` is `Sum(D#, [Double#])` and a lifted `Int` is
-            // `Sum(I#, [Int#])`, so the payload sits one projection down; the
-            // bare variants are the UNLIFTED primitives a typed program never
-            // puts in a value position. Measured: reading `Value::DoubleHash`
-            // alone faulted with "buffer fill from an absent or non-numeric
-            // operand" for every `smooth`/`square` program once `D#` became a
-            // constructor.
-            let v = match world.value_regs.get(*src + base).copied().flatten() {
-                Some(r) => un_double_hash(&world.arena, r)
-                    .or_else(|| un_int_hash(&world.arena, r).map(|i| i as f64)),
-                None => None,
-            };
-            let Some(v) = v else {
-                latch_fault(
+                };
+                world.value_regs[*dst + base] = alloc_owned(
                     ir,
                     world,
-                    "buffer fill from an absent or non-numeric operand",
+                    Value::Callable {
+                        fragment: *fragment as u32,
+                        env: env_ref,
+                        arg: None,
+                        cell: memo,
+                    },
                 );
-                world.value_regs[*dst + base] = None;
-                return;
-            };
-            let Some(di) = take_buffer_page(ir, world) else {
-                return;
-            };
-            di.with_data_mut(|b| b[..n].fill(T::from_f64(v)));
-            world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+            }
         }
-        ValueInstr::ValueCreateBuiltin { dst, recipe } => {
-            let spec = &ir.builtins[*recipe];
-            match world.create_builtin(spec) {
-                Ok(id) => {
-                    apply_builtin_params(ir, world, id, *recipe);
-                    let refs = world
-                        .builtins
-                        .get(id as usize)
-                        .and_then(|s| s.as_ref())
-                        .map(|i| i.refs.clone());
-                    world.value_regs[*dst + base] = refs.and_then(|refs| {
-                        alloc_owned(ir, world, Value::Builtin { instance: id, refs })
-                    });
+        Rhs::Prim { op, args } => {
+            let arg_regs: Vec<usize> = args.iter().map(atom_reg).collect();
+            let args = &arg_regs;
+            match op {
+                Op::BindCell => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    {
+                        // A cell is a fresh slot holding the cell's value directly; the
+                        // register owns the cell ref. The CELL sentinel: an unwritten cell,
+                        // NOT the unit value — `ValueReadCell` maps it to `0.0`, and `()`
+                        // is the declared constructor `Sum(0, [])` built by `alloc_unit`.
+                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Void);
+                    }
                 }
-                Err(e) => {
-                    world.value_regs[*dst + base] = None;
-                    latch_fault(ir, world, &format!("{e:?}"));
+                Op::ReadCell(cell) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let cell = cell;
+                    {
+                        // Inside a fragment (`frag_cells_base < frag_cells.len()`), `cell`
+                        // is a CAPTURE index into the current call's env frame — the
+                        // lambda's free variables, resolved at `frag_cells_base + cell`.
+                        // Otherwise `cell` is a value register holding a cell ref
+                        // (main-track reads). `cell` is never a fragment-local register, so
+                        // it is NOT offset by `base`.
+                        let capture = if world.frag_cells_base < world.frag_cells.len() {
+                            Some(world.frag_cells[world.frag_cells_base + *cell])
+                        } else {
+                            None
+                        };
+                        match capture.or_else(|| world.value_regs.get(*cell).copied().flatten()) {
+                            Some(cr) => {
+                                // Copy the value OUT of the cell into a fresh slot: a
+                                // read result is a new owner, it does not share. An
+                                // uninitialised (Void) cell reads as 0.0 — this is the
+                                // do-block/continuation machinery's initial state, NOT an
+                                // absent-operand coercion: `ValueBindCell` deliberately
+                                // starts a cell as `Void` and the writer fills it on the
+                                // same path. (An absent OPERAND is a different case and is
+                                // faulted at the arithmetic/list/state-write points.)
+                                // Payloads are pooled (no per-tick heap allocation).
+                                world.value_regs[*dst + base] =
+                                    if matches!(world.arena.get(cr), Some(&Value::Void)) {
+                                        alloc_owned(ir, world, Value::DoubleHash(0.0))
+                                    } else {
+                                        alloc_copy_slot(ir, world, cr)
+                                    };
+                            }
+                            None => world.value_regs[*dst + base] = None,
+                        }
+                    }
+                }
+                Op::WriteCell { cell } => {
+                    let src_val = args[0];
+                    let src = &src_val;
+                    let cell = cell;
+                    {
+                        // Write src's value INTO the existing cell slot, PRESERVING the
+                        // cell's identity: any other reference to the cell (an env-record
+                        // field capturing a self-cell for a recursive closure) must see
+                        // the new value. The old implementation allocated a fresh slot and
+                        // updated only the register — captured references went stale and
+                        // read the freed slot as Void. Both `cell` and `src` are
+                        // fragment-local registers — offset both.
+                        if let (Some(cr), Some(sr)) = (
+                            world.value_regs[*cell + base],
+                            world.value_regs[*src + base],
+                        ) {
+                            // A safe copy: recount (RC++) the children so the cell owns
+                            // them independently of src.
+                            let new_value: Option<Value<T>> = match world.arena.get(sr).cloned() {
+                                Some(v) => {
+                                    recount_children(ir, world, &v);
+                                    Some(v.clone())
+                                }
+                                None => None,
+                            };
+                            if let Some(nv) = new_value {
+                                // Release the old cell value's children, then write the
+                                // new value into the same slot.
+                                if let Some(old) = world.arena.get(cr).cloned() {
+                                    drop_value_children(ir, world, &old);
+                                }
+                                let _ = world.arena.mutate_slot(cr, |slot| {
+                                    *slot = nv;
+                                });
+                            }
+                        }
+                    }
+                }
+                Op::IntegerLit(value) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let value = value;
+                    {
+                        // Release the previous occupant first: the payload is a heap
+                        // `BigInt`, so a re-assigned register must not leak it. (Registers
+                        // are SSA in lowering, so this is the defensive hand-written-IR
+                        // case, exactly like `ValueMove`.)
+                        if let Some(old) = world.value_regs[*dst + base].take() {
+                            drops.push(old);
+                        }
+                        world.value_regs[*dst + base] = alloc_integer(ir, world, (**value).clone());
+                    }
+                }
+                Op::Builtin(ValueBuiltinOp::IntegerTag) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let src_val = args[0];
+                    let src = &src_val;
+                    {
+                        // The boundary is "fits `Int#`", NOT "magnitude below 64 bits":
+                        // measured, `-2^63` is `IS` although its magnitude needs 64 bits,
+                        // and `BigInt::to_i64()` is exactly that predicate.
+                        // A non-integer operand is a FAULT, never a tag: swallowing it as `0`
+                        // would make `True`, `"hi"`, `1.5` and bottom all classify as "fits
+                        // Int#", i.e. exactly the value a real `42` has (the argument check
+                        // is defeated today for anything that is not a bare literal — OD-63).
+                        match world
+                            .value_regs
+                            .get(*src + base)
+                            .copied()
+                            .flatten()
+                            .and_then(|r| forced_bigint(ir, world, r, drops))
+                        {
+                            Some(big) => {
+                                let tag = if big.to_i64().is_some() {
+                                    0
+                                } else if big.sign() == num_bigint::Sign::Minus {
+                                    2
+                                } else {
+                                    1
+                                };
+                                // `__integer_tag` is declared `Integer -> Int`, so its
+                                // result is a LIFTED `Int` (`I# tag#`) — a value carries
+                                // its constructor.
+                                world.value_regs[*dst + base] = alloc_int(ir, world, tag);
+                            }
+                            None => latch_fault(ir, world, "`integerTag` needs an Integer operand"),
+                        }
+                    }
+                }
+                Op::Builtin(ValueBuiltinOp::IntegerMagnitudeBytes) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let src_val = args[0];
+                    let src = &src_val;
+                    {
+                        // Whole 8-byte limbs, never a minimal byte string: `BigInt::bits()`
+                        // is the magnitude's bit length, and GHC's `IP` rounds it up to the
+                        // word boundary (measured: 2^64 -> 16, not 9).
+                        match world
+                            .value_regs
+                            .get(*src + base)
+                            .copied()
+                            .flatten()
+                            .and_then(|r| forced_bigint(ir, world, r, drops))
+                        {
+                            Some(big) => {
+                                let bytes = big.bits().div_ceil(64) * 8;
+                                world.value_regs[*dst + base] = alloc_int(ir, world, bytes as i64);
+                            }
+                            None => latch_fault(
+                                ir,
+                                world,
+                                "`integerMagnitudeBytes` needs an Integer operand",
+                            ),
+                        }
+                    }
+                }
+                Op::Builtin(bop) => {
+                    let dst_val = dst.expect("Builtin statement must bind a register");
+                    let dst = &dst_val;
+                    let mut fields: Vec<crate::arena::ArenaRef> = Vec::with_capacity(args.len());
+                    let mut ok = true;
+                    for a in args.iter() {
+                        match world.value_regs.get(*a + base).copied().flatten() {
+                            Some(r) => match copy_owned(ir, world, r) {
+                                Some(c) => fields.push(c),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        for f in &fields {
+                            world.arena.drop_ref(*f);
+                        }
+                        world.value_regs[*dst + base] = None;
+                    } else {
+                        let env = match alloc_owned(ir, world, Value::Sum(0, fields)) {
+                            Some(e) => e,
+                            None => {
+                                world.value_regs[*dst + base] = None;
+                                return;
+                            }
+                        };
+                        let out = exec_value_call_builtin(ir, world, *bop, env, drops);
+                        world.arena.drop_ref(env);
+                        if let Some(old) = world.value_regs[*dst + base].take() {
+                            drops.push(old);
+                        }
+                        world.value_regs[*dst + base] = out;
+                    }
+                }
+                Op::StringLit(value) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let value = value;
+                    {
+                        world.value_regs[*dst + base] = chars_to_chain(ir, world, value);
+                    }
+                }
+                Op::Opaque(handle) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let handle = handle;
+                    {
+                        world.value_regs[*dst + base] =
+                            alloc_owned(ir, world, Value::Opaque(*handle));
+                    }
+                }
+                Op::Nil => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    {
+                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Nil);
+                    }
+                    // `I# payload` / `D# payload`: the LIFTING constructor. Measured on GHC
+                    // 9.10.3, it has NO runtime cost — `h n = I# (unbox n)` is a register
+                    // move, while a real `data Tuple2` allocates — so the payload IS the
+                    // representation and this COPIES it, exactly like
+                    // `ValuePrimitiveConvert`. The copy (not a move) matters: `src` may be a
+                    // `Ref`'s own register that a second use still needs.
+                    //
+                    // A `Bottom` payload stays bottom: `I# ⊥` is ⊥ in GHC too.
+                }
+                Op::ReadParam(idx) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let v = param_at(ir, world, *idx);
+                    world.value_regs[dst_val + base] = alloc_owned(ir, world, Value::DoubleHash(v));
+                }
+                Op::Project(field) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let slot_val = args[0];
+                    let slot = &slot_val;
+                    let field = field;
+                    {
+                        match forced_operand(ir, world, *slot + base, drops) {
+                            Some(rec) => {
+                                let fref: Option<ArenaRef> = match world.arena.get(rec) {
+                                    Some(Value::Bottom) => {
+                                        // Projecting bottom is bottom.
+                                        write_bottom(ir, world, *dst + base, drops);
+                                        return;
+                                    }
+                                    Some(Value::Sum(_, fields)) => fields.get(*field).cloned(),
+                                    // `List` keeps its spine in its own arena variants
+                                    // rather than a `Sum` (the tail is a thunk, which is
+                                    // what makes infinite lists representable), so a field
+                                    // of `(:)` is its head or its tail — the same two a
+                                    // `Sum` would hold, read from the dedicated variants.
+                                    // Projecting a list field the same way the `BranchCtor`
+                                    // terminator routes on one keeps the shape honest.
+                                    Some(Value::Cons(h, t)) => match *field {
+                                        0 => Some(*h),
+                                        1 => Some(*t),
+                                        _ => None,
+                                    },
+                                    Some(Value::Nil) => None,
+                                    _ => None,
+                                };
+                                // A project result is a new owner: share the field ref.
+                                match fref {
+                                    Some(fr) => {
+                                        world.value_regs[*dst + base] = copy_owned(ir, world, fr)
+                                    }
+                                    None => world.value_regs[*dst + base] = None,
+                                }
+                            }
+                            None => world.value_regs[*dst + base] = None,
+                        }
+                    }
+                }
+                Op::UpdateField { field } => {
+                    let slot_val = args[0];
+                    let slot = &slot_val;
+                    let src_val = args[1];
+                    let src = &src_val;
+                    let field = field;
+                    {
+                        match (
+                            world.value_regs[*slot + base],
+                            world.value_regs[*src + base],
+                        ) {
+                            (Some(rec), Some(sr)) => {
+                                // COW: if the record is shared, mutate gives us a private
+                                // copy; the slot register takes the (possibly new) ref.
+                                let new_rec = match world.arena.mutate(rec) {
+                                    Ok(r) => r,
+                                    Err(_) => {
+                                        world.value_regs[*slot + base] = None;
+                                        return;
+                                    }
+                                };
+                                // Snapshot the old field ref and count the source ref
+                                // before touching the record, so the field write below is
+                                // a clean replacement.
+                                let old_field: Option<ArenaRef> = match world.arena.get(new_rec) {
+                                    Some(Value::Sum(_, fields)) => fields.get(*field).cloned(),
+                                    _ => None,
+                                };
+                                let new_field = copy_owned(ir, world, sr);
+                                let wrote = match new_field {
+                                    Some(nf) => match world.arena.get_mut(new_rec) {
+                                        Some(Value::Sum(_, fields)) => {
+                                            fields[*field] = nf;
+                                            true
+                                        }
+                                        _ => {
+                                            // The slot held no record after all: release
+                                            // the counted ref and fail the update.
+                                            world.arena.drop_ref(nf);
+                                            false
+                                        }
+                                    },
+                                    None => false,
+                                };
+                                // Release the previous field ref now that the record no
+                                // longer points at it, and surface the (possibly
+                                // COW-copied) record ref to the slot register.
+                                if wrote {
+                                    if let Some(of) = old_field {
+                                        world.arena.drop_ref(of);
+                                    }
+                                    world.value_regs[*slot + base] = Some(new_rec);
+                                } else {
+                                    world.value_regs[*slot + base] = None;
+                                }
+                            }
+                            _ => world.value_regs[*slot + base] = None,
+                        }
+                    }
+                }
+                Op::Unwrap => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let src_val = args[0];
+                    let src = &src_val;
+                    {
+                        world.value_regs[*dst + base] = match world.value_regs[*src + base] {
+                            Some(sr) => copy_owned(ir, world, sr),
+                            None => None,
+                        };
+                    }
+                }
+                Op::Move => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let src_val = args[0];
+                    let src = &src_val;
+                    {
+                        // A move overwrites `dst`, so release any previous occupant (dst
+                        // regs are SSA in lowering, but re-assignment must not leak) — and
+                        // a self-move (`dst == src`) is a no-op, never a clear.
+                        if *dst != *src {
+                            if let Some(old) = world.value_regs[*dst + base].take() {
+                                drops.push(old);
+                            }
+                            world.value_regs[*dst + base] = world.value_regs[*src + base].take();
+                        }
+                    }
+                }
+                Op::Drop => {
+                    let src_val = args[0];
+                    let src = &src_val;
+                    {
+                        if let Some(r) = world.value_regs[*src + base].take() {
+                            drops.push(r);
+                        }
+                    }
+                }
+                Op::Apply { lazy } => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let closure_slot_val = args[0];
+                    let closure_slot = &closure_slot_val;
+                    let arg_val: Option<usize> = if args.len() > 1 { Some(args[1]) } else { None };
+                    let arg = &arg_val;
+                    let lazy = lazy;
+                    {
+                        // ONE arm for four shapes: {argument, niladic} x {run now, suspend}.
+                        //
+                        // What CANNOT be suspended is applied now, whatever the mode says:
+                        // a primitive effect closure and a callee that is already a thunk.
+                        // Both go through `apply_callable`, which is where "an effect runs
+                        // when applied to its token" lives. Deciding that ONCE here is what
+                        // stops the four shapes from drifting apart — measured: when they
+                        // were separate instructions, a lazy niladic call fell through to
+                        // the eager one and RAN an effect that was supposed to suspend.
+                        let Some(cr) = world
+                            .value_regs
+                            .get(*closure_slot + base)
+                            .copied()
+                            .flatten()
+                        else {
+                            world.value_regs[*dst + base] = None;
+                            return;
+                        };
+                        // The argument is read ONCE, here, and travels by value: `run_call`
+                        // binds it into the fragment's leading register directly, so nothing
+                        // parks it in a scratch slot (`max_call_regs` is what that would
+                        // spend — measured: a one-argument `show (1 :: Int)` exhausted it
+                        // exactly because the argument was parked).
+                        let arg_ref =
+                            arg.and_then(|a| world.value_regs.get(a + base).copied().flatten());
+                        let suspensible = *lazy
+                            && matches!(
+                                world.arena.get(cr),
+                                Some(Value::Callable { cell: None, .. })
+                            );
+                        if !suspensible {
+                            // Runs NOW: an eager application, or a shape that cannot be
+                            // suspended.
+                            //
+                            // The ARGUMENT decides which entry point, because
+                            // `apply_callable` requires one while a niladic call binds no
+                            // parameter at all. Neither path parks anything, and neither
+                            // adds a `force` of its own — `apply_callable` and `run_call`
+                            // force the callee themselves, so an extra `force` here would be
+                            // a second WHNF walk.
+                            world.value_regs[*dst + base] = match arg_ref {
+                                // One argument: `apply_callable` forces the callee and runs
+                                // it. No force of our own — that would be a second scratch
+                                // register and a second WHNF walk.
+                                Some(a) => apply_callable(ir, world, cr, a, drops),
+                                // NILADIC: no parameter to bind. The callee is forced first
+                                // (a complete-mode `let` may hold it as a thunk), then the
+                                // fragment or the effect runs with no argument.
+                                None => {
+                                    // The callee may be a thunk only when it is a `let`
+                                    // binding in complete mode; forcing it here would claim
+                                    // a value register from the call-scratch tail, which
+                                    // `run_call` then finds already spent. A niladic call
+                                    // therefore reads the kind from the callee AS IT IS and
+                                    // lets `run_call`/`exec_effect` handle a thunk callee
+                                    // through their own path.
+                                    let kind = match world.arena.get(cr) {
+                                        Some(Value::BuiltinCallable { op, env, .. }) => {
+                                            NilKind::Effect(*op, *env)
+                                        }
+                                        Some(Value::Callable { fragment, env, .. }) => {
+                                            NilKind::Func(*fragment, *env)
+                                        }
+                                        _ => NilKind::Missing,
+                                    };
+                                    match kind {
+                                        NilKind::Effect(op, env) => match op {
+                                            crate::arena::PrimOp::Effect(e) => {
+                                                exec_effect(ir, world, e, env, None, drops)
+                                            }
+                                            // A NILADIC value operation (arity 0) IS run
+                                            // here: `list`, `Nil`, the empty containers.
+                                            // It has no argument to append, so the
+                                            // application that receives none is the
+                                            // application that completes it.
+                                            crate::arena::PrimOp::Value(v) if v.arity() == 0 => {
+                                                let out = exec_value_call_builtin(
+                                                    ir, world, v, env, drops,
+                                                );
+                                                world.arena.drop_ref(env);
+                                                out
+                                            }
+                                            // A value operation that still wants arguments
+                                            // cannot be completed by a niladic application.
+                                            crate::arena::PrimOp::Value(_) => None,
+                                        },
+                                        NilKind::Func(fid, env) => {
+                                            match ir.fragments.get(fid as usize).cloned() {
+                                                Some(frag) => {
+                                                    run_call(
+                                                        ir,
+                                                        world,
+                                                        &frag,
+                                                        env,
+                                                        None,
+                                                        Some(*dst + base),
+                                                        drops,
+                                                    );
+                                                    world.value_regs[*dst + base]
+                                                }
+                                                None => None,
+                                            }
+                                        }
+                                        NilKind::Missing => None,
+                                    }
+                                }
+                            };
+                            return;
+                        }
+                        // SUSPEND: build a thunk over the callee's fragment, its captured
+                        // env, and — when there is one — the unforced argument.
+                        let (env_ref, fid) = match world.arena.get(cr) {
+                            Some(Value::Callable {
+                                fragment,
+                                env,
+                                cell: None,
+                                ..
+                            }) => (*env, *fragment),
+                            _ => {
+                                world.value_regs[*dst + base] = None;
+                                return;
+                            }
+                        };
+                        // The cell is allocated through `alloc_owned` so a REFUSED cell
+                        // latches the arena exhaustion. Calling `world.arena.alloc` directly
+                        // wrote `None` to `dst` with NO latch, and the walk then kept the
+                        // PREVIOUS instruction's value — in `loop x = loop x`'s body that is
+                        // the anchor closure, so a divergent program answered
+                        // `Callable{cell:None}` instead of reporting exhaustion. Measured:
+                        // `True && loop 1.0` returned a Callable while bare `loop 1.0`
+                        // latched (its refusal took a different path).
+                        let Some(cell) =
+                            alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced))
+                        else {
+                            world.value_regs[*dst + base] = None;
+                            return;
+                        };
+                        // The thunk's env is the callee's CAPTURE RECORD, recounted so both
+                        // the callee and this thunk own it. The ARGUMENT is NOT a field of
+                        // it: `env` is the closure context (exactly the body's free
+                        // variables) and the argument travels in the callable's own `arg`
+                        // field, because a mis-built record would silently move the
+                        // capture/argument boundary `run_call` splits at.
+                        let mut fields: Vec<ArenaRef> = match world.arena.get(env_ref) {
+                            Some(Value::Sum(_, fs)) => {
+                                let fs = fs.clone();
+                                for f in &fs {
+                                    let _ = world.arena.copy(*f);
+                                }
+                                fs
+                            }
+                            _ => Vec::new(),
+                        };
+                        let arg_owned = match arg_ref {
+                            Some(r) => match world.arena.copy(r) {
+                                Ok(c) => Some(c),
+                                Err(_) => {
+                                    for f in &fields {
+                                        world.arena.drop_ref(*f);
+                                    }
+                                    world.arena.drop_ref(cell);
+                                    world.value_regs[*dst + base] = None;
+                                    return;
+                                }
+                            },
+                            None => None,
+                        };
+                        let env_owned = match alloc_owned(ir, world, Value::Sum(0, fields)) {
+                            Some(e) => e,
+                            None => {
+                                world.arena.drop_ref(cell);
+                                world.value_regs[*dst + base] = None;
+                                return;
+                            }
+                        };
+                        world.value_regs[*dst + base] = alloc_owned(
+                            ir,
+                            world,
+                            Value::Callable {
+                                fragment: fid,
+                                env: env_owned,
+                                arg: arg_owned,
+                                cell: Some(cell),
+                            },
+                        );
+                    }
+                }
+                Op::Demand => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let src_val = args[0];
+                    let src = &src_val;
+                    {
+                        // Force the source to WHNF and share the head ref with `dst`. The
+                        // head is borrowed from the source's memo cell (or is the source
+                        // itself when already WHNF), so `dst` claims its own copy.
+                        match world.value_regs.get(*src + base).copied().flatten() {
+                            Some(sr) => {
+                                let head = force(ir, world, sr, drops);
+                                world.value_regs[*dst + base] = copy_owned(ir, world, head);
+                            }
+                            None => world.value_regs[*dst + base] = None,
+                        }
+                    }
+                    // ---- Whole-buffer value ops ----
+                    // Each op reads its operand value registers' `Value::Buffer` handles,
+                    // operates on the program's page-backed buffers IN-PLACE (via
+                    // `with_data`/`with_data_mut`), and stores a fresh `Value::Buffer(dst)`
+                    // marker into the destination value register. A buffer op therefore
+                    // allocates exactly one arena slot: the marker.
+                }
+                Op::Compare(cmp) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let op = cmp;
+                    let a_val = args[0];
+                    let a = &a_val;
+                    let b_val = args[1];
+                    let b = &b_val;
+                    {
+                        let (ar, br) = (
+                            forced_operand(ir, world, *a + base, drops),
+                            forced_operand(ir, world, *b + base, drops),
+                        );
+                        let res = match (ar, br) {
+                            (Some(x), Some(y)) => match (world.arena.get(x), world.arena.get(y)) {
+                                (Some(Value::Bottom), _) | (_, Some(Value::Bottom)) => {
+                                    Some(Value::Bottom)
+                                }
+                                _ => {
+                                    let c = value_cmp(&world.arena, x, y);
+                                    let b = match op {
+                                        CmpOp::Eq => c == 0,
+                                        CmpOp::Ne => c != 0,
+                                        CmpOp::Lt => c < 0,
+                                        CmpOp::Gt => c > 0,
+                                        CmpOp::Le => c <= 0,
+                                        CmpOp::Ge => c >= 0,
+                                    };
+                                    Some(Value::bool(b))
+                                }
+                            },
+                            _ => None,
+                        };
+                        world.value_regs[*dst + base] = res.and_then(|v| alloc_owned(ir, world, v));
+                    }
+                }
+                Op::Fault => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let src_val = args[0];
+                    let src = &src_val;
+                    {
+                        // `error msg` (Haskell 2010 §9.1): the value track's only
+                        // source-level bottom. The message is a `String`, i.e. a `[Char]`
+                        // cons chain, read back as text at this diagnostic boundary; `dst`
+                        // is left unset because a faulting expression has no value — the
+                        // same shape the absent-operand path uses, and the reason a
+                        // downstream reader sees "absent" rather than a plausible `0`.
+                        let msg = match world.value_regs.get(*src + base).copied().flatten() {
+                            Some(r) => {
+                                let head = force(ir, world, r, drops);
+                                chain_to_text(world, head).unwrap_or_else(|| {
+                                    "error: the message is not a String".to_string()
+                                })
+                            }
+                            None => "error: the message operand is absent".to_string(),
+                        };
+                        latch_fault(ir, world, &msg);
+                        world.value_regs[*dst + base] = None;
+                    }
+                }
+                Op::SetError => {
+                    {
+                        // FIRST fault wins. A `None` operand is the shape a FAULTED value
+                        // already has (`latch_fault` leaves the register unset), so the arm
+                        // that failed to match is a CONSEQUENCE of the real cause — an
+                        // earlier `newArrayFlat: negative flat size`, say. Overwriting it
+                        // here replaced that cause with a symptom, which is what a test
+                        // asserting the cause then saw.
+                        latch_fault(
+                            ir,
+                            world,
+                            "match is non-exhaustive at runtime (no arm matched)",
+                        );
+                    }
+                }
+                Op::ArrayHoleFault => {
+                    {
+                        // The synthetic hole fragment's sole instruction: forcing an
+                        // unlisted position of an M8 array latches the clean fault (the
+                        // message is the "undefined array element" contract, NOT the
+                        // match-specific `ValueSetError` text). The forced thunk gets no
+                        // register result — `run_call` returns None, `force()` memoizes
+                        // bottom into the shared cell, and the fault surfaces at tick end.
+                        latch_fault(ir, world, "array: undefined array element");
+                    }
+                }
+                Op::BufferConst(value) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let value = value;
+                    {
+                        let n = world.block_len;
+                        let di = match take_buffer_page(ir, world) {
+                            Some(id) => id,
+                            None => {
+                                world.value_regs[*dst + base] = None;
+                                return;
+                            }
+                        };
+                        di.with_data_mut(|b| {
+                            crate::buffer_math::fill_into(&mut b[..n], T::from_f64(*value))
+                        });
+                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                    }
+                }
+                Op::BufferUn(uop) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let op = uop;
+                    let src_val = args[0];
+                    let src = &src_val;
+                    {
+                        let n = world.block_len;
+                        let si = buffer_page(ir, world, buffer_operand(world, *src + base));
+                        let Some(di) = take_buffer_page(ir, world) else {
+                            return;
+                        };
+                        let mut scratch = [T::ZERO; BUF];
+                        si.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
+                        di.with_data_mut(|b| {
+                            apply_un_slice(*op, &scratch[..n], &mut b[..n]);
+                        });
+                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                    }
+                }
+                Op::BufferBin(bop) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let op = bop;
+                    let a_val = args[0];
+                    let a = &a_val;
+                    let b_val = args[1];
+                    let b = &b_val;
+                    {
+                        let n = world.block_len;
+                        let ai = buffer_page(ir, world, buffer_operand(world, *a + base));
+                        let bi = buffer_page(ir, world, buffer_operand(world, *b + base));
+                        let Some(di) = take_buffer_page(ir, world) else {
+                            return;
+                        };
+                        let mut sa = [T::ZERO; BUF];
+                        let mut sb = [T::ZERO; BUF];
+                        ai.with_data(|s| sa[..n].copy_from_slice(&s[..n]));
+                        bi.with_data(|s| sb[..n].copy_from_slice(&s[..n]));
+                        di.with_data_mut(|out| {
+                            apply_bin_slice(*op, &sa[..n], &sb[..n], &mut out[..n]);
+                        });
+                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                    }
+                }
+                Op::BufferFill => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let src_val = args[0];
+                    let src = &src_val;
+                    {
+                        // Broadcast a scalar Double value register into a buffer constant.
+                        let n = world.block_len;
+                        // A LIFTED `Double` is `Sum(D#, [Double#])` and a lifted `Int` is
+                        // `Sum(I#, [Int#])`, so the payload sits one projection down; the
+                        // bare variants are the UNLIFTED primitives a typed program never
+                        // puts in a value position. Measured: reading `Value::DoubleHash`
+                        // alone faulted with "buffer fill from an absent or non-numeric
+                        // operand" for every `smooth`/`square` program once `D#` became a
+                        // constructor.
+                        let v = match world.value_regs.get(*src + base).copied().flatten() {
+                            Some(r) => un_double_hash(&world.arena, r)
+                                .or_else(|| un_int_hash(&world.arena, r).map(|i| i as f64)),
+                            None => None,
+                        };
+                        let Some(v) = v else {
+                            latch_fault(
+                                ir,
+                                world,
+                                "buffer fill from an absent or non-numeric operand",
+                            );
+                            world.value_regs[*dst + base] = None;
+                            return;
+                        };
+                        let Some(di) = take_buffer_page(ir, world) else {
+                            return;
+                        };
+                        di.with_data_mut(|b| b[..n].fill(T::from_f64(v)));
+                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                    }
+                }
+                Op::BufferScan => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let src_val = args[0];
+                    let src = &src_val;
+                    let coef_val = args[1];
+                    let coef = &coef_val;
+                    {
+                        let n = world.block_len;
+                        // A missing operand yields a ZERO-LENGTH handle (the fault is
+                        // already latched by `buffer_page`), and indexing one panics inside
+                        // the slab. Stop here instead: the latched fault ends the tick.
+                        // The source may arrive as an UNFORCED thunk: a `let`-bound buffer
+                        // is lazy, and the register holds `Callable { cell: Some(..) }` until
+                        // something forces it. Every other buffer op receives an already
+                        // evaluated operand because lowering forces it; a `smooth` site does
+                        // not, and reading the page of a thunk finds nothing (measured: the
+                        // handle was length 0 while the coefficient was fine).
+                        let src_ref = world.value_regs.get(*src + base).copied().flatten();
+                        if let Some(r) = src_ref {
+                            force_owned(ir, world, r, drops).inspect(|forced| {
+                                world.value_regs[*src + base] = Some(*forced);
+                            });
+                        }
+                        if buffer_len(ir, world, *src, base) == 0
+                            || buffer_len(ir, world, *coef, base) == 0
+                        {
+                            world.value_regs[*dst + base] = None;
+                            return;
+                        }
+                        let si = buffer_page(ir, world, buffer_operand(world, *src + base));
+                        // The coefficient is a whole-block BUFFER constant (lowering builds
+                        // it that way from the sample rate), so read its first sample.
+                        let mut a = 0.0f64;
+                        buffer_page(ir, world, buffer_operand(world, *coef + base)).with_data(
+                            |c| {
+                                if let Some(v) = c.first() {
+                                    a = v.to_f64();
+                                }
+                            },
+                        );
+                        let Some(di) = take_buffer_page(ir, world) else {
+                            return;
+                        };
+                        // The accumulator is THIS loop's local: it starts at zero, folds one
+                        // sample at a time, and is forgotten when the instruction returns.
+                        // That is what makes a run idempotent — nothing about it survives
+                        // into the next run.
+                        si.with_data(|s| {
+                            di.with_data_mut(|o| {
+                                let mut prev = T::ZERO;
+                                for i in 0..n {
+                                    prev += T::from_f64(a) * (s[i] - prev);
+                                    o[i] = prev;
+                                }
+                            });
+                        });
+                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                    }
+                }
+                Op::CreateBuiltin(recipe) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let recipe = recipe;
+                    {
+                        let spec = &ir.builtins[*recipe];
+                        match world.create_builtin(spec) {
+                            Ok(id) => {
+                                apply_builtin_params(ir, world, id, *recipe);
+                                let refs = world
+                                    .builtins
+                                    .get(id as usize)
+                                    .and_then(|s| s.as_ref())
+                                    .map(|i| i.refs.clone());
+                                world.value_regs[*dst + base] = refs.and_then(|refs| {
+                                    alloc_owned(ir, world, Value::Builtin { instance: id, refs })
+                                });
+                            }
+                            Err(e) => {
+                                world.value_regs[*dst + base] = None;
+                                latch_fault(ir, world, &format!("{e:?}"));
+                            }
+                        }
+                    }
+                }
+                Op::CreateBuiltinCallable(op) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let op = op;
+                    {
+                        // An EMPTY env: the callable has received no arguments yet. Each
+                        // `ValueApply` appends one, and the NATIVE `ValueCallBuiltin` path
+                        // stays for the fully-applied form until lowering emits this shape.
+                        let empty = match world.arena.alloc(Value::Sum(0, Vec::new())) {
+                            Ok(e) => e,
+                            Err(_) => {
+                                world.value_regs[*dst + base] = None;
+                                return;
+                            }
+                        };
+                        world.value_regs[*dst + base] = alloc_owned(
+                            ir,
+                            world,
+                            Value::BuiltinCallable {
+                                op: *op,
+                                env: empty,
+                                cell: None,
+                            },
+                        );
+                    }
+                }
+                Op::CallForeign => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let callee_val = args[0];
+                    let callee = &callee_val;
+                    let arg_val: Option<usize> = if args.len() > 1 { Some(args[1]) } else { None };
+                    let arg = &arg_val;
+                    {
+                        // The callee is a VALUE (a `Value::Builtin` handle), not a table
+                        // index: an instance exists because the program created it.
+                        let handle = world.value_regs.get(*callee + base).copied().flatten();
+                        let Some(instance) = handle.and_then(|r| match world.arena.get(r) {
+                            Some(Value::Builtin { instance, .. }) => Some(*instance as usize),
+                            _ => None,
+                        }) else {
+                            world.value_regs[*dst + base] = None;
+                            latch_fault(ir, world, "foreign callee is not a built-in value");
+                            return;
+                        };
+                        exec_value_foreign(ir, world, *dst, *arg, instance, base, drops);
+                    }
+                }
+                Op::Effect(eff) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let op = eff;
+                    let op = op;
+                    match op {
+                        crate::ir::ValueEffectOp::RunST | crate::ir::ValueEffectOp::RunSTArray => {
+                            // The argument register holds the `ST s a` value; run its region.
+                            // `runSTArray` additionally FREEZES the region's `STArray`
+                            // result into an immutable `Array` before the region unwinds.
+                            let freeze = matches!(op, crate::ir::ValueEffectOp::RunSTArray);
+                            let st_value = args
+                                .first()
+                                .and_then(|a| world.value_regs.get(*a + base).copied().flatten());
+                            world.value_regs[*dst + base] = match st_value {
+                                Some(st) => exec_runst(ir, world, st, drops, freeze),
+                                None => None,
+                            };
+                        }
+                        _ => {
+                            // Build the effect closure: an argument record owning copies of
+                            // the operand refs (the operand registers keep their own).
+                            let mut fields: Vec<crate::arena::ArenaRef> =
+                                Vec::with_capacity(args.len());
+                            for (idx, a) in args.iter().enumerate() {
+                                let Some(r) = world.value_regs.get(*a + base).copied().flatten()
+                                else {
+                                    // `exec_effect` reads the captured operands
+                                    // POSITIONALLY, so skipping an unbound one would
+                                    // silently re-index the rest — a missing FIRST operand
+                                    // would turn the stored value into the cell handle.
+                                    // Typed code cannot reach this; fail loudly instead.
+                                    for f in &fields {
+                                        world.arena.drop_ref(*f);
+                                    }
+                                    world.value_regs[*dst + base] = None;
+                                    // Name the operand: which effect, which position, which
+                                    // register. Without the position the message says only
+                                    // "some operand" and the fault cannot be traced to the
+                                    // instruction that left the register empty.
+                                    latch_fault(
+                                        ir,
+                                        world,
+                                        &format!(
+                                "primitive effect {op:?} has an unbound operand at position \
+                                 {idx} of {} (register {a})",
+                                args.len()
+                            ),
+                                    );
+                                    return;
+                                };
+                                match copy_owned(ir, world, r) {
+                                    Some(c) => fields.push(c),
+                                    None => {
+                                        for f in &fields {
+                                            world.arena.drop_ref(*f);
+                                        }
+                                        world.value_regs[*dst + base] = None;
+                                        return;
+                                    }
+                                }
+                            }
+                            let env = alloc_owned(ir, world, Value::Sum(0, fields));
+                            world.value_regs[*dst + base] = match env {
+                                Some(env) => alloc_owned(
+                                    ir,
+                                    world,
+                                    Value::BuiltinCallable {
+                                        op: crate::arena::PrimOp::Effect(*op),
+                                        env,
+                                        cell: None,
+                                    },
+                                ),
+                                None => None,
+                            };
+                        }
+                    }
+                }
+                _ => {
+                    latch_fault(ir, world, "unimplemented STG primitive");
                 }
             }
         }
-        ValueInstr::ValueCallForeign { dst, arg, callee } => {
-            // The callee is a VALUE (a `Value::Builtin` handle), not a table
-            // index: an instance exists because the program created it.
-            let handle = world.value_regs.get(*callee + base).copied().flatten();
-            let Some(instance) = handle.and_then(|r| match world.arena.get(r) {
-                Some(Value::Builtin { instance, .. }) => Some(*instance as usize),
-                _ => None,
-            }) else {
-                world.value_regs[*dst + base] = None;
-                latch_fault(ir, world, "foreign callee is not a built-in value");
-                return;
-            };
-            exec_value_foreign(ir, world, *dst, *arg, instance, base, drops);
-        }
+    }
+}
+
+fn atom_reg(a: &Atom) -> usize {
+    match a {
+        Atom::Reg(r) => *r,
+        Atom::Lit(_) => panic!("literal atom used where a register is required"),
     }
 }
 
@@ -4854,7 +4925,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         // A method with a BODY calls a NAMED operation rather than relying on a
         // primitive dispatch: `fromInteger n = __from_integer_int n`. The
         // operation is the same conversion, and the instruction that performs it
-        // is `ValueInstr::ValueFromInteger`.
+        // is `Op::Builtin(FromInteger*)`.
         FromIntegerInt => {
             let src = alloc_from_integer(ir, world, args[0], crate::ir::ValueTyTag::Int, drops)?;
             return Some(src);
@@ -8922,7 +8993,7 @@ fn apply_bin_slice<T: Transcendental>(op: BinArith, a: &[T], b: &[T], out: &mut 
 #[cfg(test)]
 mod closure_dispatch_tests {
     use crate::backend::interp::exec_entry;
-    use crate::ir::{FragmentIr, Ir, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
+    use crate::ir::{Atom, FragmentIr, Ir, Lit, Op, Rhs, Stmt, Term, ValueBlock, ValueLayout};
     use crate::program::{WorldConfig, WorldState};
 
     /// The module id these fixtures stand for. A hand-built `Ir` has no
@@ -8939,21 +9010,30 @@ mod closure_dispatch_tests {
             "main",
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueBindCell { dst: 0 },
-                    ValueInstr::ValueMakeClosure {
-                        dst: 1,
-                        env_fields: Vec::new(),
-                        fragment: 0,
-                        lazy: false,
+                    Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Prim {
+                            op: Op::BindCell,
+                            args: vec![],
+                        },
                     },
-                    ValueInstr::ValueApply {
-                        dst: 2,
-                        closure_slot: 1,
-                        arg: None,
-                        lazy: false,
+                    Stmt::Let {
+                        dst: Some(1),
+                        rhs: Rhs::Closure {
+                            fragment: 0 as u32,
+                            captures: vec![],
+                            lazy: false,
+                        },
+                    },
+                    Stmt::Let {
+                        dst: Some(2),
+                        rhs: Rhs::Prim {
+                            op: Op::Apply { lazy: false },
+                            args: vec![Atom::Reg(1)],
+                        },
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             3,
@@ -8979,8 +9059,11 @@ mod closure_dispatch_tests {
             dict_gaps: Vec::new(),
             fragments: vec![std::sync::Arc::new(FragmentIr::blocks_from(
                 vec![ValueBlock {
-                    instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
-                    term: ValueTerm::Halt,
+                    instrs: vec![Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Int(7))),
+                    }],
+                    term: Term::Halt,
                     ..Default::default()
                 }],
                 0,
@@ -9020,22 +9103,34 @@ mod closure_dispatch_tests {
                         // Dummy `Void` cell as the thunk's capture environment (the
                         // same shape `emit_env_snapshot` uses when nothing is
                         // captured).
-                        ValueInstr::ValueBindCell { dst: 0 },
-                        ValueInstr::ValueMakeClosure {
-                            dst: 1,
-                            env_fields: Vec::new(),
-                            fragment: 0,
-                            lazy: true,
+                        Stmt::Let {
+                            dst: Some(0),
+                            rhs: Rhs::Prim {
+                                op: Op::BindCell,
+                                args: vec![],
+                            },
                         },
-                        ValueInstr::ValueConstInt { dst: 3, value: 9 },
-                        ValueInstr::ValueApply {
-                            dst: 2,
-                            closure_slot: 1,
-                            arg: Some(3),
-                            lazy: true,
+                        Stmt::Let {
+                            dst: Some(1),
+                            rhs: Rhs::Closure {
+                                fragment: 0 as u32,
+                                captures: vec![],
+                                lazy: true,
+                            },
+                        },
+                        Stmt::Let {
+                            dst: Some(3),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Int(9))),
+                        },
+                        Stmt::Let {
+                            dst: Some(2),
+                            rhs: Rhs::Prim {
+                                op: Op::Apply { lazy: true },
+                                args: vec![Atom::Reg(1), Atom::Reg(3)],
+                            },
                         },
                     ],
-                    term: ValueTerm::Halt,
+                    term: Term::Halt,
                     ..Default::default()
                 }],
                 4,
@@ -9056,15 +9151,23 @@ mod closure_dispatch_tests {
                 std::sync::Arc::new(FragmentIr::blocks_from(
                     vec![ValueBlock {
                         instrs: vec![
-                            ValueInstr::ValueBindCell { dst: 0 },
-                            ValueInstr::ValueMakeClosure {
-                                dst: 1,
-                                env_fields: Vec::new(),
-                                fragment: 1,
-                                lazy: false,
+                            Stmt::Let {
+                                dst: Some(0),
+                                rhs: Rhs::Prim {
+                                    op: Op::BindCell,
+                                    args: vec![],
+                                },
+                            },
+                            Stmt::Let {
+                                dst: Some(1),
+                                rhs: Rhs::Closure {
+                                    fragment: 1 as u32,
+                                    captures: vec![],
+                                    lazy: false,
+                                },
                             },
                         ],
-                        term: ValueTerm::Halt,
+                        term: Term::Halt,
                         ..Default::default()
                     }],
                     0,
@@ -9076,7 +9179,7 @@ mod closure_dispatch_tests {
                 std::sync::Arc::new(FragmentIr::blocks_from(
                     vec![ValueBlock {
                         instrs: vec![],
-                        term: ValueTerm::Halt,
+                        term: Term::Halt,
                         ..Default::default()
                     }],
                     0,
@@ -9105,7 +9208,7 @@ mod value_track_tests {
     /// `Ir::module` for a hand-built fixture: no compilation produced it, so the
     /// id only satisfies the field's type.
     const TEST_MODULE: crate::types::ty::ModuleId = 0;
-    use crate::ir::{Ir, StateLayout, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
+    use crate::ir::{Atom, Ir, Lit, Op, Rhs, StateLayout, Stmt, Term, ValueBlock, ValueLayout};
     use crate::program::WorldConfig;
 
     fn prog_with(
@@ -9155,10 +9258,16 @@ mod value_track_tests {
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueConstInt { dst: 0, value: 42 },
-                    ValueInstr::ValueConstDouble { dst: 1, value: 1.5 },
+                    Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Int(42))),
+                    },
+                    Stmt::Let {
+                        dst: Some(1),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(1.5))),
+                    },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,
@@ -9180,12 +9289,33 @@ mod value_track_tests {
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueConstInt { dst: 0, value: 7 },
-                    ValueInstr::ValueBindCell { dst: 1 },
-                    ValueInstr::ValueWriteCell { cell: 1, src: 0 },
-                    ValueInstr::ValueReadCell { dst: 2, cell: 1 },
+                    Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Int(7))),
+                    },
+                    Stmt::Let {
+                        dst: Some(1),
+                        rhs: Rhs::Prim {
+                            op: Op::BindCell,
+                            args: vec![],
+                        },
+                    },
+                    Stmt::Let {
+                        dst: None,
+                        rhs: Rhs::Prim {
+                            op: Op::WriteCell { cell: 1 },
+                            args: vec![Atom::Reg(0)],
+                        },
+                    },
+                    Stmt::Let {
+                        dst: Some(2),
+                        rhs: Rhs::Prim {
+                            op: Op::ReadCell(1),
+                            args: vec![],
+                        },
+                    },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,
@@ -9211,12 +9341,14 @@ mod value_track_tests {
         // a (user-facing) fault instead.
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
-                instrs: vec![ValueInstr::ValueEffectOp {
-                    dst: 1,
-                    op: crate::ir::ValueEffectOp::WriteStRef,
-                    args: vec![0, 0],
+                instrs: vec![Stmt::Let {
+                    dst: Some(1),
+                    rhs: Rhs::Prim {
+                        op: Op::Effect(crate::ir::ValueEffectOp::WriteStRef),
+                        args: vec![Atom::Reg(0), Atom::Reg(0)],
+                    },
                 }],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,
@@ -9241,10 +9373,16 @@ mod value_track_tests {
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueConstInt { dst: 0, value: 42 },
-                    ValueInstr::ValueConstDouble { dst: 1, value: 1.5 },
+                    Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Int(42))),
+                    },
+                    Stmt::Let {
+                        dst: Some(1),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(1.5))),
+                    },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,
@@ -9284,28 +9422,37 @@ mod value_track_tests {
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueConstInt { dst: 0, value: 3 },
-                    ValueInstr::ValueConstDouble { dst: 1, value: 2.0 },
-                    ValueInstr::ValueAdd {
-                        dst: 2,
-                        a: 0,
-                        b: 1,
-                        target: crate::ir::ValueTyTag::Double,
+                    Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(3.0))),
                     },
-                    ValueInstr::ValueMul {
-                        dst: 3,
-                        a: 1,
-                        b: 2,
-                        target: crate::ir::ValueTyTag::Double,
+                    Stmt::Let {
+                        dst: Some(1),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(2.0))),
                     },
-                    ValueInstr::ValueDiv {
-                        dst: 4,
-                        a: 3,
-                        b: 1,
-                        target: crate::ir::ValueTyTag::Double,
+                    Stmt::Let {
+                        dst: Some(2),
+                        rhs: Rhs::Prim {
+                            op: Op::Builtin(ValueBuiltinOp::AddDouble),
+                            args: vec![Atom::Reg(0), Atom::Reg(1)],
+                        },
+                    },
+                    Stmt::Let {
+                        dst: Some(3),
+                        rhs: Rhs::Prim {
+                            op: Op::Builtin(ValueBuiltinOp::MulDouble),
+                            args: vec![Atom::Reg(1), Atom::Reg(2)],
+                        },
+                    },
+                    Stmt::Let {
+                        dst: Some(4),
+                        rhs: Rhs::Prim {
+                            op: Op::Builtin(ValueBuiltinOp::DivDouble),
+                            args: vec![Atom::Reg(3), Atom::Reg(1)],
+                        },
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,
@@ -9497,16 +9644,23 @@ mod value_track_tests {
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueConstInt { dst: 0, value: 42 },
-                    ValueInstr::ValueConstDouble { dst: 1, value: 2.0 },
-                    ValueInstr::ValueMul {
-                        dst: 0,
-                        a: 0,
-                        b: 1,
-                        target: crate::ir::ValueTyTag::Double,
+                    Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(42.0))),
+                    },
+                    Stmt::Let {
+                        dst: Some(1),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(2.0))),
+                    },
+                    Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Prim {
+                            op: Op::Builtin(ValueBuiltinOp::MulDouble),
+                            args: vec![Atom::Reg(0), Atom::Reg(1)],
+                        },
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,
@@ -9534,19 +9688,26 @@ mod value_track_tests {
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueConstInt { dst: 0, value: 7 },
-                    ValueInstr::ValueConstructSum {
-                        dst: 1,
-                        ctor: 0,
-                        payload: vec![0],
+                    Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Int(7))),
                     },
-                    ValueInstr::ValueProject {
-                        dst: 2,
-                        slot: 1,
-                        field: 0,
+                    Stmt::Let {
+                        dst: Some(1),
+                        rhs: Rhs::Con {
+                            tag: 0,
+                            fields: vec![Atom::Reg(0)],
+                        },
+                    },
+                    Stmt::Let {
+                        dst: Some(2),
+                        rhs: Rhs::Prim {
+                            op: Op::Project(0),
+                            args: vec![Atom::Reg(1)],
+                        },
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,
@@ -9581,48 +9742,75 @@ mod value_track_tests {
             vec![
                 ValueBlock {
                     instrs: vec![
-                        ValueInstr::ValueConstructSum {
-                            dst: 0,
-                            ctor: crate::arena::BOOL_TRUE_TAG,
-                            payload: vec![],
+                        Stmt::Let {
+                            dst: Some(0),
+                            rhs: Rhs::Con {
+                                tag: crate::arena::BOOL_TRUE_TAG,
+                                fields: vec![],
+                            },
                         },
-                        ValueInstr::ValueConstDouble { dst: 1, value: 1.0 },
-                        ValueInstr::ValueConstDouble { dst: 2, value: 0.0 },
-                        ValueInstr::ValueMove { dst: 3, src: 1 },
+                        Stmt::Let {
+                            dst: Some(1),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Double(1.0))),
+                        },
+                        Stmt::Let {
+                            dst: Some(2),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Double(0.0))),
+                        },
+                        Stmt::Let {
+                            dst: Some(3),
+                            rhs: Rhs::Prim {
+                                op: Op::Move,
+                                args: vec![Atom::Reg(1)],
+                            },
+                        },
                     ],
-                    term: ValueTerm::BranchCtor {
-                        slot: 0,
-                        ctor: crate::arena::BOOL_TRUE_TAG,
-                        then: 1,
-                        els: 2,
+                    term: Term::Case {
+                        scrut: Atom::Reg(0),
+                        alts: vec![
+                            Alt {
+                                tag: Some(crate::arena::BOOL_TRUE_TAG),
+                                target: 1,
+                            },
+                            Alt {
+                                tag: None,
+                                target: 2,
+                            },
+                        ],
                     },
                     ..Default::default()
                 },
                 ValueBlock {
-                    instrs: vec![ValueInstr::ValueMove { dst: 4, src: 2 }],
-                    term: ValueTerm::Fallthrough(3),
+                    instrs: vec![Stmt::Let {
+                        dst: Some(4),
+                        rhs: Rhs::Prim {
+                            op: Op::Move,
+                            args: vec![Atom::Reg(2)],
+                        },
+                    }],
+                    term: Term::Jump(3),
                     ..Default::default()
                 },
                 ValueBlock {
-                    instrs: vec![ValueInstr::ValueConstDouble {
-                        dst: 4,
-                        value: 999.0,
+                    instrs: vec![Stmt::Let {
+                        dst: Some(4),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(999.0))),
                     }],
-                    term: ValueTerm::Fallthrough(3),
+                    term: Term::Jump(3),
                     ..Default::default()
                 },
                 ValueBlock {
                     instrs: vec![],
-                    term: ValueTerm::Halt,
+                    term: Term::Halt,
                     ..Default::default()
                 },
                 // Sentinel: must never run.
                 ValueBlock {
-                    instrs: vec![ValueInstr::ValueConstDouble {
-                        dst: 5,
-                        value: 777.0,
+                    instrs: vec![Stmt::Let {
+                        dst: Some(5),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(777.0))),
                     }],
-                    term: ValueTerm::Halt,
+                    term: Term::Halt,
                     ..Default::default()
                 },
             ],
@@ -9664,47 +9852,65 @@ mod value_track_tests {
             vec![
                 ValueBlock {
                     instrs: vec![
-                        ValueInstr::ValueConstructSum {
-                            dst: 0,
-                            ctor: crate::arena::BOOL_FALSE_TAG,
-                            payload: vec![],
+                        Stmt::Let {
+                            dst: Some(0),
+                            rhs: Rhs::Con {
+                                tag: crate::arena::BOOL_FALSE_TAG,
+                                fields: vec![],
+                            },
                         },
-                        ValueInstr::ValueConstDouble { dst: 1, value: 1.0 },
-                        ValueInstr::ValueConstDouble { dst: 2, value: 0.0 },
+                        Stmt::Let {
+                            dst: Some(1),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Double(1.0))),
+                        },
+                        Stmt::Let {
+                            dst: Some(2),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Double(0.0))),
+                        },
                     ],
-                    term: ValueTerm::BranchCtor {
-                        slot: 0,
-                        ctor: crate::arena::BOOL_TRUE_TAG,
-                        then: 1,
-                        els: 2,
+                    term: Term::Case {
+                        scrut: Atom::Reg(0),
+                        alts: vec![
+                            Alt {
+                                tag: Some(crate::arena::BOOL_TRUE_TAG),
+                                target: 1,
+                            },
+                            Alt {
+                                tag: None,
+                                target: 2,
+                            },
+                        ],
                     },
                     ..Default::default()
                 },
                 ValueBlock {
-                    instrs: vec![ValueInstr::ValueConstDouble {
-                        dst: 3,
-                        value: 999.0,
+                    instrs: vec![Stmt::Let {
+                        dst: Some(3),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(999.0))),
                     }],
-                    term: ValueTerm::Fallthrough(3),
+                    term: Term::Jump(3),
                     ..Default::default()
                 },
                 ValueBlock {
-                    instrs: vec![ValueInstr::ValueConstDouble { dst: 3, value: 0.0 }],
-                    term: ValueTerm::Fallthrough(3),
+                    instrs: vec![Stmt::Let {
+                        dst: Some(3),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(0.0))),
+                    }],
+                    term: Term::Jump(3),
                     ..Default::default()
                 },
                 ValueBlock {
                     instrs: vec![],
-                    term: ValueTerm::Halt,
+                    term: Term::Halt,
                     ..Default::default()
                 },
                 // Sentinel: must never run.
                 ValueBlock {
-                    instrs: vec![ValueInstr::ValueConstDouble {
-                        dst: 4,
-                        value: 777.0,
+                    instrs: vec![Stmt::Let {
+                        dst: Some(4),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(777.0))),
                     }],
-                    term: ValueTerm::Halt,
+                    term: Term::Halt,
                     ..Default::default()
                 },
             ],
@@ -9867,7 +10073,9 @@ mod lazy_track_tests {
     /// id only satisfies the field's type.
     const TEST_MODULE: crate::types::ty::ModuleId = 0;
     use crate::arena::{ArenaRef, ThunkState, Value};
-    use crate::ir::{FragmentIr, Ir, StateLayout, ValueBlock, ValueInstr, ValueLayout, ValueTerm};
+    use crate::ir::{
+        Atom, FragmentIr, Ir, Lit, Op, Rhs, StateLayout, Stmt, Term, ValueBlock, ValueLayout,
+    };
     use crate::program::WorldConfig;
     use std::sync::Arc;
 
@@ -9893,10 +10101,13 @@ mod lazy_track_tests {
     fn const7_fragment() -> Arc<FragmentIr> {
         Arc::new(FragmentIr::blocks_from(
             vec![ValueBlock {
-                instrs: vec![ValueInstr::ValueConstInt { dst: 0, value: 7 }],
+                instrs: vec![Stmt::Let {
+                    dst: Some(0),
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Int(7))),
+                }],
                 // The body's result is named on its terminator; a fragment that
                 // leaves `None` here yields no value, and its callers fault.
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,
@@ -10035,15 +10246,19 @@ mod lazy_track_tests {
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueConstInt { dst: 0, value: 3 },
-                    ValueInstr::ValueAdd {
-                        dst: 2,
-                        a: 0,
-                        b: 1,
-                        target: crate::ir::ValueTyTag::Double,
+                    Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Int(3))),
+                    },
+                    Stmt::Let {
+                        dst: Some(2),
+                        rhs: Rhs::Prim {
+                            op: Op::Builtin(ValueBuiltinOp::AddDouble),
+                            args: vec![Atom::Reg(0), Atom::Reg(1)],
+                        },
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             3,
@@ -10068,26 +10283,45 @@ mod lazy_track_tests {
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueConstDouble { dst: 2, value: 1.5 },
-                    ValueInstr::ValueMakeClosure {
-                        dst: 1,
-                        env_fields: Vec::new(),
-                        fragment: 0,
-                        lazy: true,
+                    Stmt::Let {
+                        dst: Some(2),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(1.5))),
                     },
-                    ValueInstr::ValueAdd {
-                        dst: 3,
-                        a: 1,
-                        b: 2,
-                        target: crate::ir::ValueTyTag::Double,
+                    Stmt::Let {
+                        dst: Some(1),
+                        rhs: Rhs::Closure {
+                            fragment: 0 as u32,
+                            captures: vec![],
+                            lazy: true,
+                        },
+                    },
+                    Stmt::Let {
+                        dst: Some(3),
+                        rhs: Rhs::Prim {
+                            op: Op::Builtin(ValueBuiltinOp::AddDouble),
+                            args: vec![Atom::Reg(1), Atom::Reg(2)],
+                        },
                     },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             4,
             0,
-            vec![const7_fragment()],
+            vec![Arc::new(FragmentIr::blocks_from(
+                vec![ValueBlock {
+                    instrs: vec![Stmt::Let {
+                        dst: Some(0),
+                        rhs: Rhs::Atom(Atom::Lit(Lit::Double(7.0))),
+                    }],
+                    term: Term::Halt,
+                    ..Default::default()
+                }],
+                0,
+                FragmentIr::test_ty(),
+                1,
+                0,
+            ))],
         );
         let env = empty_env(&ir, &mut world);
         world.value_regs[0] = Some(env);
@@ -10103,12 +10337,14 @@ mod lazy_track_tests {
         // or a `case` over a divergent scrutinee would silently produce nothing.
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
-                instrs: vec![ValueInstr::ValueProject {
-                    dst: 1,
-                    slot: 0,
-                    field: 0,
+                instrs: vec![Stmt::Let {
+                    dst: Some(1),
+                    rhs: Rhs::Prim {
+                        op: Op::Project(0),
+                        args: vec![Atom::Reg(0)],
+                    },
                 }],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             2,
@@ -10133,15 +10369,23 @@ mod lazy_track_tests {
         let frag0 = Arc::new(FragmentIr::blocks_from(
             vec![ValueBlock {
                 instrs: vec![
-                    ValueInstr::ValueMakeClosure {
-                        dst: 1,
-                        env_fields: Vec::new(),
-                        fragment: 1,
-                        lazy: true,
+                    Stmt::Let {
+                        dst: Some(1),
+                        rhs: Rhs::Closure {
+                            fragment: 1 as u32,
+                            captures: vec![],
+                            lazy: true,
+                        },
                     },
-                    ValueInstr::ValueForce { dst: 2, src: 1 },
+                    Stmt::Let {
+                        dst: Some(2),
+                        rhs: Rhs::Prim {
+                            op: Op::Demand,
+                            args: vec![Atom::Reg(1)],
+                        },
+                    },
                 ],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,
@@ -10170,13 +10414,15 @@ mod lazy_track_tests {
         // forced to WHNF by the run-end result capture.
         let (ir, mut world) = prog_with(
             vec![ValueBlock {
-                instrs: vec![ValueInstr::ValueMakeClosure {
-                    dst: 1,
-                    env_fields: Vec::new(),
-                    fragment: 0,
-                    lazy: true,
+                instrs: vec![Stmt::Let {
+                    dst: Some(1),
+                    rhs: Rhs::Closure {
+                        fragment: 0 as u32,
+                        captures: vec![],
+                        lazy: true,
+                    },
                 }],
-                term: ValueTerm::Halt,
+                term: Term::Halt,
                 ..Default::default()
             }],
             2,
@@ -10202,8 +10448,14 @@ mod lazy_track_tests {
     fn self_ref_fragment() -> Arc<FragmentIr> {
         Arc::new(FragmentIr::blocks_from(
             vec![ValueBlock {
-                instrs: vec![ValueInstr::ValueReadCell { dst: 0, cell: 0 }],
-                term: ValueTerm::Halt,
+                instrs: vec![Stmt::Let {
+                    dst: Some(0),
+                    rhs: Rhs::Prim {
+                        op: Op::ReadCell(0),
+                        args: vec![],
+                    },
+                }],
+                term: Term::Halt,
                 ..Default::default()
             }],
             0,

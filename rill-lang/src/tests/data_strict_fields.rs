@@ -122,7 +122,18 @@ fn force_count(ir: &crate::Ir) -> usize {
         .iter()
         .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref()))
         .flat_map(|b| &b.instrs)
-        .filter(|i| matches!(i, crate::ir::ValueInstr::ValueForce { .. }))
+        .filter(|i| {
+            matches!(
+                i,
+                crate::ir::Stmt::Let {
+                    rhs: crate::ir::Rhs::Prim {
+                        op: crate::ir::Op::Demand,
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
         .count()
 }
 

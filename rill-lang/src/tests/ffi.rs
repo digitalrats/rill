@@ -443,7 +443,7 @@ fn foreign_fn_lowers_to_callblock() {
             f.blocks_ref().iter().flat_map(|b| &b.instrs)
         }))
         .any(|i| {
-            matches!(i, crate::ir::ValueInstr::ValueCreateBuiltin { recipe, .. } if *recipe == gain_idx)
+            matches!(i, crate::ir::Stmt::Let { rhs: crate::ir::Rhs::Prim { op: crate::ir::Op::CreateBuiltin(recipe), .. }, .. } if *recipe == gain_idx)
         });
     assert!(
         creates,
@@ -465,16 +465,27 @@ fn foreign_fn_lowers_to_callblock() {
         .find(|i| {
             matches!(
                 i,
-                crate::ir::ValueInstr::ValueCallForeign { arg: Some(_), .. }
+                crate::ir::Stmt::Let {
+                    rhs: crate::ir::Rhs::Prim { op: crate::ir::Op::CallForeign, args },
+                    ..
+                } if args.len() > 1
             )
         })
         .expect("the applied call carries the Buffer input");
-    let crate::ir::ValueInstr::ValueCallForeign { arg, .. } = call else {
+    let crate::ir::Stmt::Let {
+        rhs:
+            crate::ir::Rhs::Prim {
+                op: crate::ir::Op::CallForeign,
+                args,
+            },
+        ..
+    } = call
+    else {
         unreachable!()
     };
     assert_eq!(
-        *arg,
-        Some(0),
+        args.get(1),
+        Some(&crate::ir::Atom::Reg(0)),
         "one Buffer input, bound to the fragment's leading register; the scalar \
          params are folded into the instance by currying"
     );

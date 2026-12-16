@@ -3426,6 +3426,11 @@ instance Ord (FixedBuffer a) where {
 --  without special-casing surface syntax.
 otherwise = True;
 
+--  `not :: Bool -> Bool` (§9.1): an ordinary Prelude definition over the
+--  constructors, no primitive instruction. Its equations flip the constructor.
+not :: Bool -> Bool;
+not b = if b then False else True;
+
 --  ---- `Eq`/`Ord` for the LIST (Haskell 2010 §6.1.3) -------------------------
 --
 --  WRITTEN, not generated: §6.1.3 gives the list its two constructors, and the

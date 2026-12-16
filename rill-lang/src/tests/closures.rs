@@ -78,11 +78,22 @@ fn a_projection_survives_capture() {
         .map(|f| &**f)
         .collect();
     assert!(
-        capturing.iter().any(|f| f
-            .blocks_ref()
+        capturing
             .iter()
-            .flat_map(|b| b.instrs.iter())
-            .any(|i| matches!(i, crate::ir::ValueInstr::ValueProject { .. }))),
+            .any(|f| f
+                .blocks_ref()
+                .iter()
+                .flat_map(|b| b.instrs.iter())
+                .any(|i| matches!(
+                    i,
+                    crate::ir::Stmt::Let {
+                        rhs: crate::ir::Rhs::Prim {
+                            op: crate::ir::Op::Project(_),
+                            ..
+                        },
+                        ..
+                    }
+                ))),
         "the capturing fragment must project its field where it is read"
     );
     // Nothing EXTRACTS a field eagerly: `ValueMatch` is gone, so the only way a
@@ -115,7 +126,7 @@ fn ir_of(src: &str) -> crate::ir::Ir {
 }
 
 /// How many times `pred` matches across every fragment AND the entry track.
-fn ir_count(ir: &crate::ir::Ir, pred: impl Fn(&crate::ir::ValueInstr) -> bool) -> usize {
+fn ir_count(ir: &crate::ir::Ir, pred: impl Fn(&crate::ir::Stmt) -> bool) -> usize {
     let entry = ir.entry_body().map(|e| e.blocks_ref()).unwrap_or(&[]);
     entry
         .iter()
@@ -152,11 +163,11 @@ fn a_let_read_twice_computes_its_rhs_once() {
     // closure's fragment; both uses of `v` apply that one closure.
     let twos = ir_count(
         &ir,
-        |i| matches!(i, crate::ir::ValueInstr::ValueConstDouble { value, .. } if *value == 2.0),
+        |i| matches!(i, crate::ir::Stmt::Let { rhs: crate::ir::Rhs::Atom(crate::ir::Atom::Lit(crate::ir::Lit::Double(value))), .. } if *value == 2.0),
     );
     let threes = ir_count(
         &ir,
-        |i| matches!(i, crate::ir::ValueInstr::ValueConstDouble { value, .. } if *value == 3.0),
+        |i| matches!(i, crate::ir::Stmt::Let { rhs: crate::ir::Rhs::Atom(crate::ir::Atom::Lit(crate::ir::Lit::Double(value))), .. } if *value == 3.0),
     );
     assert_eq!(
         (twos, threes),
@@ -178,7 +189,16 @@ fn a_thunk_of_bottom_faults_once() {
     // on GHC 9.10.3 there is a single `error` call in the Core.
     let ir = ir_of("module Test where main = let v = error \"boom\" in v + v");
     let faults = ir_count(&ir, |i| {
-        matches!(i, crate::ir::ValueInstr::ValueFault { .. })
+        matches!(
+            i,
+            crate::ir::Stmt::Let {
+                rhs: crate::ir::Rhs::Prim {
+                    op: crate::ir::Op::Fault,
+                    ..
+                },
+                ..
+            }
+        )
     });
     assert_eq!(
         faults, 1,
@@ -234,12 +254,17 @@ fn a_parameter_binds_as_a_plain_local() {
                     b.instrs.iter().any(|i| {
                         matches!(
                             i,
-                            crate::ir::ValueInstr::ValueCreateBuiltinCallable {
-                                op: crate::arena::PrimOp::Value(
-                                    crate::ir::ValueBuiltinOp::AddInt
-                                        | crate::ir::ValueBuiltinOp::AddInteger
-                                        | crate::ir::ValueBuiltinOp::AddDouble
-                                ),
+                            crate::ir::Stmt::Let {
+                                rhs: crate::ir::Rhs::Prim {
+                                    op: crate::ir::Op::CreateBuiltinCallable(
+                                        crate::arena::PrimOp::Value(
+                                            crate::ir::ValueBuiltinOp::AddInt
+                                                | crate::ir::ValueBuiltinOp::AddInteger
+                                                | crate::ir::ValueBuiltinOp::AddDouble
+                                        )
+                                    ),
+                                    ..
+                                },
                                 ..
                             }
                         )
@@ -258,7 +283,22 @@ fn a_parameter_binds_as_a_plain_local() {
         .iter()
         .flat_map(|b| b.instrs.iter())
         .filter_map(|i| match i {
-            crate::ir::ValueInstr::ValueAdd { a, b, .. } => Some((*a, *b)),
+            crate::ir::Stmt::Let {
+                rhs:
+                    crate::ir::Rhs::Prim {
+                        op:
+                            crate::ir::Op::Builtin(
+                                crate::ir::ValueBuiltinOp::AddInt
+                                | crate::ir::ValueBuiltinOp::AddInteger
+                                | crate::ir::ValueBuiltinOp::AddDouble,
+                            ),
+                        args,
+                    },
+                ..
+            } => match (args.first(), args.get(1)) {
+                (Some(crate::ir::Atom::Reg(a)), Some(crate::ir::Atom::Reg(b))) => Some((*a, *b)),
+                _ => None,
+            },
             _ => None,
         })
         .collect();
@@ -271,7 +311,16 @@ fn a_parameter_binds_as_a_plain_local() {
             .blocks_ref()
             .iter()
             .flat_map(|b| b.instrs.iter())
-            .filter(|i| matches!(i, crate::ir::ValueInstr::ValueProject { .. }))
+            .filter(|i| matches!(
+                i,
+                crate::ir::Stmt::Let {
+                    rhs: crate::ir::Rhs::Prim {
+                        op: crate::ir::Op::Project(_),
+                        ..
+                    },
+                    ..
+                }
+            ))
             .count(),
         0,
         "a parameter is not a field: nothing may be projected out of it"
