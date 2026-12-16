@@ -5094,13 +5094,59 @@ fn is_tuple_type(name: &str) -> bool {
 /// lex, parse, desugar, adopt. `owner` is the module whose text this is —
 /// §5.5.2 resolves the body's free names there, which for a generated body is
 /// the CLASS's module (what it names are the class's methods).
+///
+/// The parsed result is cached by (text, owner): a `deriving` body depends only
+/// on the declaration's SHAPE and the class's module, so the same text parsed
+/// during one compilation must not be lexed/parsed/desugared again for the next
+/// compilation. Without the cache every compilation of a program re-parsed the
+/// whole derived-instance set (63 tuple `Show` bodies included), burning both
+/// time and native stack.
 fn parse_generated_body(
     src: &str,
     owner: ModuleId,
     method: &str,
 ) -> Option<(String, (Vec<String>, crate::ast::Expr))> {
     let text = format!("instance C a where {{ {src} }}; main = ();");
-    let toks = crate::lexer::tokenize(&text).ok()?;
+    let mut methods = cached_generated_instance(text, owner)?;
+    methods
+        .remove(method)
+        .map(|body| (method.to_string(), body))
+}
+
+/// Cache of parsed+desugared+adopted generated `instance` method bodies.
+///
+/// Keyed by the generated source TEXT and the module whose scope the text is
+/// adopted into (`class_owner`), because both determine every node of the
+/// resulting AST. The value is the instance's method map, already extracted.
+fn cached_generated_instance(
+    text: String,
+    owner: ModuleId,
+) -> Option<HashMap<String, (Vec<String>, crate::ast::Expr)>> {
+    use std::sync::{Mutex, OnceLock};
+    type MethodMap = HashMap<String, (Vec<String>, crate::ast::Expr)>;
+    static CACHE: OnceLock<Mutex<HashMap<(String, ModuleId), MethodMap>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (text, owner);
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&key)
+    {
+        return Some(hit.clone());
+    }
+    let parsed = parse_generated_instance_grown(&key.0, owner)?;
+    cache
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(key, parsed.clone());
+    Some(parsed)
+}
+
+fn parse_generated_instance_uncached(
+    text: &str,
+    owner: ModuleId,
+) -> Option<HashMap<String, (Vec<String>, crate::ast::Expr)>> {
+    let toks = crate::lexer::tokenize(text).ok()?;
     let prog = crate::parser::parse(&toks, text.as_bytes()).ok()?;
     let mut parsed = prog;
     crate::desugar::desugar_program(&mut parsed, owner).ok()?;
@@ -5112,11 +5158,34 @@ fn parse_generated_body(
     else {
         return None;
     };
-    let (params, body) = method_bodies.iter().find(|(m, _)| m == method)?;
-    Some((
-        method.to_string(),
-        (lambda_param_names(body, usize::MAX), body.clone()),
-    ))
+    let mut out = HashMap::new();
+    for (mname, body) in method_bodies {
+        let bindings = lambda_param_names(body, usize::MAX);
+        out.insert(mname.clone(), (bindings, body.clone()));
+    }
+    Some(out)
+}
+
+/// Parse an uncached generated instance body, on a dedicated stack.
+///
+/// The generated bodies are ordinary source, but a wide tuple's `show` body is
+/// a deeply nested `__concat_string` chain whose parse/lower recursion needs
+/// more native stack than a default test or worker thread provides in a debug
+/// build. The result does not depend on the calling thread, so running the
+/// first parse on a grown stack keeps the caller's stack budget out of the
+/// compiler's correctness.
+fn parse_generated_instance_grown(
+    text: &str,
+    owner: ModuleId,
+) -> Option<HashMap<String, (Vec<String>, crate::ast::Expr)>> {
+    const GENERATED_PARSE_STACK: usize = 32 * 1024 * 1024;
+    let text = text.to_string();
+    let worker = std::thread::Builder::new()
+        .stack_size(GENERATED_PARSE_STACK)
+        .name("rill-generated-body".to_string())
+        .spawn(move || parse_generated_instance_uncached(&text, owner))
+        .ok()?;
+    worker.join().ok().flatten()
 }
 
 fn tuple_show_body(arity: usize) -> String {
@@ -8026,16 +8095,6 @@ impl TypeEnv {
             format!("({}) => ", each.join(", "))
         };
         let text = format!("instance {context}{class} {head} where {{ {src} }}; main = ();");
-        let Ok(toks) = crate::lexer::tokenize(&text) else {
-            return HashMap::new();
-        };
-        let Ok(program) = crate::parser::parse(&toks, text.as_bytes()) else {
-            return HashMap::new();
-        };
-        let mut parsed = program;
-        if crate::desugar::desugar_program(&mut parsed, class_owner).is_err() {
-            return HashMap::new();
-        }
         // ADOPT THE GENERATED TEXT WITH THE CLASS's MODULE.
         //
         // What this text NAMES is the class's own vocabulary (`==`, `compare`),
@@ -8061,20 +8120,7 @@ impl TypeEnv {
         // §5.0 makes mutual recursion between modules legal, so the cycle alone
         // would be fine; what was illegal is that the fix required it. A body
         // adopted by the module that wrote the text needs no edge.
-        parsed.adopt(class_owner);
-        let Some(Decl::Instance { method_bodies, .. }) = parsed
-            .decls
-            .iter()
-            .find(|d| matches!(d, Decl::Instance { .. }))
-        else {
-            return HashMap::new();
-        };
-        let mut out: HashMap<String, (Vec<String>, crate::ast::Expr)> = HashMap::new();
-        for (mname, body) in method_bodies {
-            let bindings = lambda_param_names(&body, usize::MAX);
-            out.insert(mname.clone(), (bindings, body.clone()));
-        }
-        out
+        cached_generated_instance(text, class_owner).unwrap_or_default()
     }
 
     /// The `(module, bodies)` pairs a `deriving` clause may be read from.
@@ -14065,6 +14111,31 @@ mod eq_ord_tests {
         assert!(matches!(env.data_of("Bool", main), Some(DataInfo::Data(_))));
         assert!(env.instance_of("Eq", "EqBand", catalog).is_some());
         assert!(env.instance_of("Ord", "Bool", main).is_some());
+    }
+
+    #[test]
+    fn generated_tuple_show_body_survives_a_small_caller_stack_and_is_cached() {
+        // A wide tuple's generated `show` body is a deeply nested
+        // `__concat_string` chain. Parsing it must not depend on the caller's
+        // stack budget, and a second request for the same generated text must
+        // return the cached parsed body rather than lexing/parsing it again.
+        let (first, second) = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let text = format!(
+                    "instance C a where {{ {} }}; main = ();",
+                    tuple_show_body(crate::types::ty::TUPLE_MAX_ARITY)
+                );
+                (
+                    cached_generated_instance(text.clone(), 1),
+                    cached_generated_instance(text, 1),
+                )
+            })
+            .expect("spawn small-stack caller")
+            .join()
+            .expect("generated body parsing must not overflow the caller stack");
+        assert!(first.is_some(), "the generated tuple show body must parse");
+        assert_eq!(first, second, "a cached body must equal the first parse");
     }
 
     #[test]
