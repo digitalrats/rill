@@ -1037,6 +1037,188 @@ pub const INTEGER_MAGNITUDE_BYTES_PRIMITIVE: &str = "__integer_magnitude_bytes";
 // restated a type. Haskell 2010 has no such functions and GHC spells the pair
 // `I#` / `case n of { I# w -> w }`.
 
+// ---- STG-like core IR: one statement form plus operation data ----
+
+/// An unboxed literal atom: the existing `#`-typed representation
+/// (`Int#`, `Double#`, `Char#`, `ByteArray#`) — the same payload the runtime
+/// already carries in `Value::IntHash` / `Value::DoubleHash` /
+/// `Value::CharHash` / `Value::Bytes`. Lifted values are `Rhs::Con` over
+/// these atoms (`I#`, `D#`, `C#`, `IS`/`IP`/`IN`), so no parallel scalar
+/// representation exists.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lit {
+    /// `Int#` payload.
+    Int(i64),
+    /// `Double#` payload.
+    Double(f64),
+    /// `Char#` payload (code point).
+    Char(u32),
+    /// `ByteArray#` payload (big-endian magnitude bytes).
+    Bytes(Vec<u8>),
+}
+
+/// An atom read by an STG statement: a local register or a literal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Atom {
+    /// A value register.
+    Reg(usize),
+    /// A literal atom.
+    Lit(Lit),
+}
+
+/// The computation of one `Stmt::Let`: where every operation is DATA (`Op`
+/// plus its atoms) rather than a separate instruction variant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rhs {
+    /// A variable or literal atom.
+    Atom(Atom),
+    /// Constructor application: constructor tag plus field atoms.
+    Con {
+        /// Constructor index.
+        tag: u32,
+        /// Field atoms.
+        fields: Vec<Atom>,
+    },
+    /// First-class closure (or thunk when `lazy`) over a fragment and its
+    /// captured atoms.
+    Closure {
+        /// Fragment index into [`Ir::fragments`].
+        fragment: u32,
+        /// Captured atoms, in fragment-capture order.
+        captures: Vec<Atom>,
+        /// Whether this binding is SUSPENDED (a thunk) rather than an eager
+        /// closure awaiting application.
+        lazy: bool,
+    },
+    /// One primitive operation with its argument atoms.
+    Prim {
+        /// The operation kind.
+        op: Op,
+        /// Argument atoms in application order.
+        args: Vec<Atom>,
+    },
+}
+
+/// One alternative of a `Term::Case` pattern match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alt {
+    /// Constructor tag to match, or `None` for the wildcard/else arm.
+    pub tag: Option<u32>,
+    /// Target block of this alternative.
+    pub target: usize,
+}
+
+/// The sole statement shape of the value track: bind one RHS result to a
+/// local. `dst` is `None` for effect-only operations.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    /// `let dst = rhs`.
+    Let {
+        /// Destination value register.
+        dst: Option<usize>,
+        /// The computation bound to `dst`.
+        rhs: Rhs,
+    },
+}
+
+/// The operation of a `Rhs::Prim`. Arithmetic/comparison/conversion are NOT a
+/// separate instruction family here: they already exist as `ValueBuiltinOp`
+/// primitives (the class-method instance bodies); everything else the old
+/// `ValueInstr` variants encoded is represented as an operation kind.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    /// Apply a first-class callable, unary or niladic.
+    Apply {
+        /// Whether the application is SUSPENDED (a thunk) rather than run now.
+        lazy: bool,
+    },
+    /// Structural comparison (literal pattern tests).
+    Compare(CmpOp),
+    /// Whole-buffer foreign built-in call: callee atom, optional input atom.
+    CallForeign,
+    /// Create a built-in instance from the IR recipe at this index.
+    CreateBuiltin(usize),
+    /// Create a curried built-in VALUE for this primitive.
+    CreateBuiltinCallable(crate::arena::PrimOp),
+    /// Read a named parameter by its IR declaration index.
+    ReadParam(usize),
+    /// Read a variable cell (capture index inside a fragment, register otherwise).
+    ReadCell(usize),
+    /// Write a value atom into an existing cell.
+    WriteCell {
+        /// Value register holding the cell ref.
+        cell: usize,
+    },
+    /// Bind a fresh cell for a local variable.
+    BindCell,
+    /// Project one field of a constructor value.
+    Project(usize),
+    /// COW-mutate one field of a record.
+    UpdateField {
+        /// Field index.
+        field: usize,
+    },
+    /// Unwrap a newtype to its inner value.
+    Unwrap,
+    /// Move an arena ref between registers.
+    Move,
+    /// Drop a value (RC--).
+    Drop,
+    /// Demand an atom to WHNF (temporary shim; removed once `Case`/`Apply`/
+    /// strict primitives express forcing).
+    Demand,
+    /// `error msg` bottom: latches a fault from the message atom.
+    Fault,
+    /// `ValueSetError`: latch a runtime non-exhaustive match fault.
+    SetError,
+    /// `ValueArrayHoleFault`: latch the clean array-hole fault.
+    ArrayHoleFault,
+    /// Build a `[Char]` cons chain from host text.
+    StringLit(String),
+    /// Build an `Integer` sum from an exact `BigInt`.
+    IntegerLit(Box<BigInt>),
+    /// An opaque runtime handle constant.
+    Opaque(u32),
+    /// Allocate the empty lazy list (`Value::Nil`).
+    Nil,
+    /// Fill a whole buffer with a constant.
+    BufferConst(f64),
+    /// Unary element-wise buffer operation.
+    BufferUn(UnOp),
+    /// Binary element-wise buffer operation.
+    BufferBin(BinArith),
+    /// Fill a buffer with a scalar atom.
+    BufferFill,
+    /// One-pole buffer scan.
+    BufferScan,
+    /// A value-track built-in operation (collections, arithmetic/comparison/
+    /// conversion primitives, arrays, show, …).
+    Builtin(ValueBuiltinOp),
+    /// A primitive effect operation (ST, STM, streams, IO).
+    Effect(ValueEffectOp),
+}
+
+/// The control-flow terminator of a value block. There is NO `Return`
+/// instruction: a body's result is the value the machine holds (the last
+/// computed value, or the incoming argument for `\x -> x`), and returning is
+/// a machine transition, not IR control flow.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Term {
+    /// Run the block with the given id.
+    Jump(usize),
+    /// Force the scrutinee to WHNF and branch on its constructor tag.
+    Case {
+        /// Scrutinee atom.
+        scrut: Atom,
+        /// Alternatives in order (the wildcard arm uses `tag: None`).
+        alts: Vec<Alt>,
+    },
+    /// No successor: the body ends here.
+    Halt,
+}
+
+// ---- end STG core IR types ----
+
 /// A value instruction. Runs in the value-track phase of the program's single
 /// execution (the entry fragment body), operating on value registers and the
 /// fixed arena.
@@ -2464,6 +2646,30 @@ impl Ir {
     /// Whether `name` appears in [`Self::exports`].
     pub fn is_exported(&self, name: &str) -> bool {
         self.exports.iter().any(|e| e == name)
+    }
+}
+
+#[cfg(test)]
+mod stg_core_tests {
+    use super::*;
+
+    #[test]
+    fn stg_core_constructs() {
+        let s = Stmt::Let {
+            dst: Some(1),
+            rhs: Rhs::Prim {
+                op: Op::Builtin(ValueBuiltinOp::AddInt),
+                args: vec![Atom::Reg(0), Atom::Lit(Lit::Int(1))],
+            },
+        };
+        let t = Term::Case {
+            scrut: Atom::Reg(1),
+            alts: vec![Alt {
+                tag: Some(0),
+                target: 2,
+            }],
+        };
+        let _ = (s, t, Op::Builtin(ValueBuiltinOp::EqInt));
     }
 }
 
