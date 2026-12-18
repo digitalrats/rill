@@ -574,7 +574,7 @@ productive:
 ```haskell
 {-# MODE complete #-}
 from n = cons n (from (n + 1.0));
-headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
+headv xs = head xs;
 main = headv (tail (tail (tail (from 10.0))));
 ```
 
@@ -598,7 +598,7 @@ a value can reference itself lazily:
 ```haskell
 {-# MODE complete #-}
 zipWith f xs ys = cons (f (headv xs) (headv ys)) (zipWith f (tail xs) (tail ys));
-headv xs = case (head xs) of { Nothing -> 0.0; Just x -> x };
+headv xs = head xs;
 fibs = cons 0.0 (cons 1.0 (zipWith (\a b -> a + b) fibs (tail fibs)));
 main = headv (tail (tail (tail (tail fibs))));
 ```
@@ -1097,7 +1097,7 @@ shape; `length` needs none.
 xs  = [1.0, 2.0, 3.0];          // List Double
 e   = list;                     // empty list
 ys  = cons 10.0 e;              // prepends; the list grows
-h   = head xs;                  // Maybe Double: Just 1.0 / Nothing
+h   = head xs;                  // Double: 1.0 (Haskell 2010 §9.1; partial)
 t   = tail xs;                  // List Double
 n   = length xs;                // Int
 z   = map (\x -> x * 2.0) xs;           // List Double — function first
@@ -1118,7 +1118,7 @@ b2 = member 1 s1;              // Bool
 | Operation | Signature | Meaning |
 |---|---|---|
 | `cons x xs` | `a → List a → List a` | prepend `x` (Haskell `x : xs`) |
-| `head xs` | `List a → Maybe a` | first element, or `Nothing` for the empty list |
+| `head xs` | `[a] → a` | first element (Haskell 2010 §9.1; partial — faults on `[]`) |
 | `tail xs` | `List a → List a` | drop the first element |
 | `length xs` | `List a → Int` | element count |
 | `map f xs` | `(a → b) → List a → List b` | apply `f` to each element |

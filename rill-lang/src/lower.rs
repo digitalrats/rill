@@ -580,7 +580,6 @@ fn is_collection_op(name: &str) -> bool {
             | "bufferFromDouble"
             | "arrayFromAssocs"
             | "arraySeed"
-            | "listRange"
             | "arrayFromListChecked"
     )
 }
@@ -1674,8 +1673,8 @@ impl<'a> Lowerer<'a> {
     /// The ONE scheme fetch: `TypeEnv::value_of` walks the import chain
     /// (§5.5.2), so a name this module never imported cannot answer and its own
     /// declaration always wins. The flat `decl_schemes` map used to answer
-    /// here — with NO module in its key — which is how a program's
-    /// `__concat_string` re-pointed the Prelude's `show`.
+    /// here — with NO module in its key — which is how a program-level
+    /// re-binding of a Prelude name re-pointed the Prelude's `show`.
     ///
     /// `decl_schemes` remains as a fallback for a Lowerer built without the
     /// module-graph record (a hand-seeded unit fixture); every production path
@@ -6545,6 +6544,50 @@ impl<'a> Lowerer<'a> {
                         // turned out to have, exactly as before.
                         let mut arg_regs = Vec::with_capacity(call_args.len());
                         let mut arg_vtys: Vec<ValueTy> = Vec::with_capacity(call_args.len());
+                        // SOLVE THE SCHEME FROM THE DATA ARGUMENTS FIRST.
+                        //
+                        // Arguments are lowered in source order, and the first
+                        // one may be a polymorphic FUNCTION value (`map twice
+                        // [1.0, 2.0]` hands `twice :: Num a => a -> a` the
+                        // scheme parameter `a -> b` whose `a` is not yet
+                        // known). Lowering it against the raw variable would
+                        // default it before the second argument ever names the
+                        // type. A DATA-shaped argument (not a function) has a
+                        // type that can be read before lowering — the local's
+                        // own binding type, or inference's record — so unify
+                        // those first; the function arguments then meet the
+                        // solved arrow.
+                        let mut pre_subst = Subst::default();
+                        for (i, a) in call_args.iter().enumerate().filter(|_| !self.in_dict_slot) {
+                            let Some(pt) = arg_tys.get(i) else { continue };
+                            if matches!(pt, ValueTy::Thunk(..)) {
+                                continue;
+                            }
+                            let local_ty = match a {
+                                Expr::Ref(rname, _, _) => self
+                                    .value_locals
+                                    .iter()
+                                    .rev()
+                                    .find_map(|scope| scope.get(rname).map(|(_, t)| t.clone())),
+                                _ => None,
+                            };
+                            let known = local_ty
+                                .or_else(|| self.value_ty_at((a.span().start, a.span().end)));
+                            if let Some(ty) = known.filter(|t| sig_ty_is_concrete(t)) {
+                                if matches!(ty, ValueTy::Thunk(..)) {
+                                    continue;
+                                }
+                                let _ = crate::types::unify::unify_value(
+                                    self.env,
+                                    pt,
+                                    &ty,
+                                    &mut pre_subst,
+                                    *span,
+                                );
+                            }
+                        }
+                        let arg_tys: Vec<ValueTy> =
+                            arg_tys.iter().map(|t| pre_subst.resolve_value(t)).collect();
                         // The applications, emitted as the arguments arrive.
                         let mut cur_call = callee_reg;
                         for (i, a) in call_args.iter().enumerate() {
@@ -6553,7 +6596,10 @@ impl<'a> Lowerer<'a> {
                             // constructor-class method inside the argument
                             // (`arr f`, `compose …`) selects its instance by the
                             // container type the parameter demands
-                            // (`apply (arr f) 3.0`).
+                            // (`apply (arr f) 3.0`). The data arguments have
+                            // already solved the scheme (see the `pre_subst`
+                            // pass above), so a function argument like `twice`
+                            // meets `Double -> Double`, not the raw `a -> b`.
                             let pt = arg_tys.get(i).cloned();
                             let ar = match pt {
                                 Some(p) => self.lower_lazy_arg_expected(a, Some(&p))?,
@@ -6607,9 +6653,24 @@ impl<'a> Lowerer<'a> {
                         }
                         let arg_tys: Vec<ValueTy> =
                             arg_tys.iter().map(|t| subst.resolve_value(t)).collect();
-                        let ret_ty = subst.resolve_value(
-                            ret_tys.first().unwrap_or(&ValueTy::double_ty(&self.env)),
-                        );
+                        // THE RESULT IS PINNED TOO. `scheme_pinned_params` unifies
+                        // the scheme's result with the position, but its answer
+                        // covers the parameters only; `ret_tys` still carries the
+                        // raw scheme variable (`[b]`). Solving it from the
+                        // arguments and from the expected position keeps the
+                        // call's static type the instantiated one: inside
+                        // `assocs a == assocs b` the `map` call's result is
+                        // `[Tuple2 Integer Double]`, not `[Var]`.
+                        let ret_raw = ret_tys
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| ValueTy::double_ty(&self.env));
+                        if let Some(exp) = expected {
+                            let _ = crate::types::unify::unify_value(
+                                self.env, &ret_raw, exp, &mut subst, *span,
+                            );
+                        }
+                        let ret_ty = subst.resolve_value(&ret_raw);
                         // A curried definition (`twice = \f -> \x -> …`, after the
                         // parser's currying pass emptied its parameter list)
                         // lowers to a NEST of single-argument closures, so its
@@ -7262,7 +7323,6 @@ impl<'a> Lowerer<'a> {
             "not",
             "and",
             "or",
-            "listRange",
             "arrayFromListChecked",
         ]
         .iter()
@@ -7343,7 +7403,7 @@ impl<'a> Lowerer<'a> {
     ///
     /// A `(name, arity) -> op` table here was a SECOND authority keyed by
     /// SPELLING. It answered before resolution, so a program's own binding of
-    /// `length`, `map` or `__concat_string` — a definition §5.5.2 makes visible —
+    /// `length`, `map` or `head` — a definition §5.5.2 makes visible —
     /// was overruled by a Rust match arm that no `import` could shadow. It also
     /// kept the operation list in two places: a declaration in `Compiler` (the
     /// type) and an arm here (the op), so the two could disagree.
@@ -7663,18 +7723,6 @@ impl<'a> Lowerer<'a> {
                     vec![elem],
                 ))
             }
-            "__append_list" => match args.first().and_then(|t| self.env.list_type_args(t)) {
-                Some(inner) => Ok(ValueTy::builtin_ty(
-                    &self.env,
-                    crate::types::ty::LIST_TY,
-                    inner.clone(),
-                )),
-                _ => Err(CompileError::Type {
-                    msg: format!("__append_list expects a List, got {:?}", args.first()),
-                    span,
-                }),
-            },
-            "__concat_string" => Ok(ValueTy::string_ty(&self.env)),
             // Immutable array storage (flat, type-agnostic): the static types
             // mirror the builtin signatures. Index types fall back to the
             // builtin `Int` (never a numeric `Double`), element types to the
@@ -7767,21 +7815,6 @@ impl<'a> Lowerer<'a> {
             // argument is a scalar, so the result is the buffer type the rest of
             // the program already expects.
             "bufferFromDouble" => Ok(self.env.buffer_vty()),
-            // `listRange (l, u)`: the inclusive range as a flat list, whose
-            // ELEMENT type is the bounds pair's own index type. It is not always
-            // `Int`: `Ix Integer`'s `range` is `listRange b` over an `Integer`
-            // pair, and `default (Integer, Double)` is what makes an
-            // unconstrained bounds literal arrive there. Hardcoding `Int` here
-            // made the lowered type disagree with inference (which instantiates
-            // the signature per call) and with the interpreter (which builds the
-            // elements on the operand's own track), so a constrained definition
-            // whose body is `range (arrayBounds a)` was rejected against its own
-            // signature.
-            "listRange" => Ok(ValueTy::builtin_ty(
-                &self.env,
-                crate::types::ty::LIST_TY,
-                vec![self.env.pair_index_ty(args.first())],
-            )),
             // `arrayFromListChecked bounds rangeSize elems`: the element list is
             // the THIRD operand (the size sits between bounds and elements), so
             // the assembled type reads the index off the bounds and the element
@@ -9873,9 +9906,56 @@ impl<'a> Lowerer<'a> {
                         .cloned()
                 };
                 let exp_for_value = inferred_ref.as_ref().or(expected);
-                if let (Some(sig), Some(exp)) = (sig.as_ref(), exp_for_value) {
-                    let zz_cand = crate::types::infer::method_value_dispatch_env(self.env, exp);
-                    if let Some((ty_name, cand_ty)) = zz_cand {
+                if let Some(sig) = sig.as_ref() {
+                    // The position's type first, then the INSTANCE CONTEXT the
+                    // body is compiled under. A method value inside an instance
+                    // body whose class variable is abstract (`showList :: [a] ->
+                    // String = \ xs -> show_list_render (map show xs)`) cannot
+                    // name its instance from the position — the element type is
+                    // the dictionary parameter the instance context declares
+                    // (`instance Show a => Show [a]`, `inlining_def` = `Show ->
+                    // Double`). GHC passes that dictionary as a parameter; this
+                    // reads it from the same place a method CALL does.
+                    // Inside a dictionary slot whose body is a CLASS DEFAULT,
+                    // the class variable is the slot's OWN committed type
+                    // (`Show [Char]`'s `showList` renders a list of `[Char]`
+                    // using `Show [Char]`'s `show`, not the element's). The
+                    // instance CONTEXT (`inlining_def`/`elements`) applies to
+                    // an overriding instance equation that delegates to the
+                    // element dictionary; the slot type is the fallback that
+                    // keeps a default body's method dispatch at the dictionary
+                    // it was typed for.
+                    let context_ty = self
+                        .current_slot
+                        .as_ref()
+                        .filter(|(c, _, _, _)| c == &class_name)
+                        .map(|(_, _, ty, _)| ty.clone())
+                        .or_else(|| {
+                            self.inlining_def
+                                .as_ref()
+                                .and_then(|m| m.get(&class_name).cloned())
+                        })
+                        .or_else(|| {
+                            self.current_slot.as_ref().and_then(|(_, _, _, elements)| {
+                                elements
+                                    .iter()
+                                    .find(|(c, _, _)| c == &class_name)
+                                    .map(|(_, _, t)| t.clone())
+                            })
+                        });
+                    let cand = exp_for_value
+                        .and_then(|exp| {
+                            crate::types::infer::method_value_dispatch_env(self.env, exp)
+                        })
+                        .or_else(|| {
+                            context_ty.and_then(|ty| {
+                                crate::types::infer::method_value_dispatch_env(
+                                    self.env,
+                                    &ValueTy::thunk(ty.clone(), ty),
+                                )
+                            })
+                        });
+                    if let Some((ty_name, cand_ty)) = cand {
                         return self.lower_method_value(
                             name,
                             &class_name,
@@ -11506,9 +11586,17 @@ impl<'a> Lowerer<'a> {
                 // table entry, and a slot names it by index.
                 let reserved = reserved_all[idx];
                 let built = match {
+                    // Save and restore: a slot body may trigger `ensure_dict`,
+                    // which recursively builds another dictionary while THIS
+                    // slot is still compiling. An unconditional `= false` on
+                    // return cleared the flag for the rest of the outer slot,
+                    // and its shared body AST then lowered as if it were an
+                    // inline at a call site (measured: `a == b` in `Eq []`
+                    // refused with "argument type is not concrete").
+                    let saved_in_slot = self.in_dict_slot;
                     self.in_dict_slot = true;
                     let r = self.compile_dict_method(entry, method, reserved);
-                    self.in_dict_slot = false;
+                    self.in_dict_slot = saved_in_slot;
                     r
                 } {
                     Ok(fragment) => Some(fragment),
@@ -15503,6 +15591,23 @@ impl<'a> Lowerer<'a> {
                         usize::MAX,
                     );
                 }
+                // A NESTED constructor pattern tests a FIELD of the parent
+                // constructor, and in Complete mode that field may be a lazy
+                // thunk (`[1.0] ++ [2.0] == ...` projects the spine of the
+                // concatenation, whose tail is a suspended call). `Term::Case`
+                // inspects the register directly, so force to WHNF first; a
+                // force of an already-evaluated value is a no-op.
+                let scrutinee_reg = {
+                    let forced = self.fresh_value_reg();
+                    self.emit_value(Stmt::Let {
+                        dst: Some(forced),
+                        rhs: Rhs::Prim {
+                            op: Op::Demand,
+                            args: vec![Atom::Reg(scrutinee_reg)],
+                        },
+                    });
+                    forced
+                };
                 let (ctor_sum, ctor_idx, payload) =
                     self.sum_ctor(name).ok_or_else(|| CompileError::Type {
                         msg: format!("unknown constructor `{name}`"),
@@ -16048,7 +16153,7 @@ impl<'a> Lowerer<'a> {
     ///
     /// Both extremes are wrong. Applying it per level is exponential in the
     /// nesting of a TYPE; applying it nowhere under-budgets a list whose LENGTH
-    /// is only known at run time (`__concat_string`, `map`, `__append_list` build
+    /// is only known at run time (`(++)`, `map`, `concatMap` build
     /// their chains as the program runs, and MEASURED: dropping it made
     /// `pattern_typing::a_plain_variable_pattern_takes_the_instance_type` latch
     /// "value-track resource exhausted").

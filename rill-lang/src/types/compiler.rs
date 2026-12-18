@@ -1280,13 +1280,6 @@ impl Compiler {
                 crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(buf())),
             ),
             (
-                "listRange",
-                forall_i(crate::ast::TypeExpr::TFunc(
-                    vec![pair(vec![tv("i"), tv("i")])],
-                    Box::new(list(tv("i"))),
-                )),
-            ),
-            (
                 "arrayFromListChecked",
                 forall_ie(crate::ast::TypeExpr::TFunc(
                     vec![pair(vec![tv("i"), tv("i")]), tv("Int"), list(tv("e"))],
@@ -1475,7 +1468,7 @@ impl Compiler {
         //
         // The LIST STRUCTURE is not a primitive: `[`, `,` and `]` around
         // already-rendered elements are expressible (the prelude's own
-        // `show_list_render` is a `fold` + `__concat_string` and is measured to
+        // `show_list_render` is a `fold` + `(++)` and is measured to
         // produce `[1.0,2.0]`), so `__show_list` is dead. Only the ATOM needs a
         // primitive.
         let char_ty = crate::ast::TypeExpr::TName("Char".to_string());
@@ -1512,155 +1505,13 @@ impl Compiler {
                 span: crate::error::Span::new(0, 0),
             });
         }
-        // ---- The COLLECTION primitives, as `Decl::Builtin` declarations ----
-        //
-        // Each of these was previously a NAME in a hand-written table, and its
-        // TYPE lived somewhere else entirely:
-        //   * `length`/`head`/`tail`/`map`/`foldl`/`filter`/`cons`/`concat_*` had
-        //     NO signature at all — their types were the 444-line
-        //     `infer_collection_call` plus `ValueBuiltinOp::arity()`;
-        //   * the array primitives had a `NameKind::Signature` entry AND were
-        //     matched again by name in `ValueBuiltinOp::of_name` and
-        //     `Lowerer::value_builtin`.
-        // A declaration states both facts ONCE: `length : List a -> Int` is the
-        // whole of `length`'s typing, checked by the same rule a user definition
-        // uses, so a `Double` operand is rejected because `Double` does not
-        // unify with `List a` — not because a table compared a string.
-        //
-        // The signatures are the REPORT's (Haskell 2010 §9.1 `PreludeList`),
-        // which types every one of these over LIST and nothing else. `foldl` is
-        // the report's name for the left fold; the old spelling `fold` is not in
-        // the report and collides with `Foldable`'s `fold :: Monoid m => t m -> m`
-        // in GHC, so it is gone.
-        let a = || tv("a");
-        let b = || tv("b");
-        let list = |t: crate::ast::TypeExpr| list_of(t);
-        let int_ty2 = || crate::ast::TypeExpr::TName("Int".to_string());
-        let bool_ty2 = || crate::ast::TypeExpr::TName("Bool".to_string());
-        let mut collection_builtins: Vec<crate::ast::Decl> = Vec::new();
-        let mut push_builtin = |name: &str, sig: crate::ast::TypeExpr, op| {
-            collection_builtins.push(crate::ast::Decl::Foreign {
-                module: 0,
-                name: name.to_string(),
-                sig,
-                body: crate::ast::ForeignBody::Primitive(op),
-                span: crate::error::Span::new(0, 0),
-            });
-        };
-        // `cons`/`head`/`tail`/`map`/`fold`/`filter`/`concatMap`/
-        // `__append_list`/`__concat_string` used to live ONLY in two Rust tables
-        // (`ValueBuiltinOp::of_name` for the operation and
-        // `infer_collection_call` for the type), with NO declaration. MEASURED
-        // consequence: `TypeEnv::resolve("map", Value, prelude)` was `Unknown`,
-        // so `qualify_refs` could not attach an owner to a `map` inside an
-        // inlined body, and every such body had to fall back on whichever
-        // module happened to be compiling.
-        //
-        // A declaration states the type ONCE and puts the name under §5.2 like
-        // every other primitive. The shapes are GHC's (§9.1 `PreludeList`),
-        // which is the report's, so nothing here is invented.
-        //
-        // `foldl` IS the report's `foldl` (measured: the accumulator is the
-        // closure's first parameter and the starting value the second argument,
-        // so `foldl f z [x,y]` is `f (f z x) y`). Its §9.1 signature is
-        // `(a -> b -> a) -> a -> [b] -> a`, which is what the entry below
-        // states.
-        //
-        // `(:)` IS the list constructor (§3.7, §4.1.3), so its declared name is
-        // the operator itself — the Report gives it no other spelling. Its
-        // signature is `a -> List a -> List a`; `__append_list`/`__concat_string`
-        // are the two monomorphic spellings of `(++)` (the second over `String`).
-        for (name, sig) in [
-            // `head : List a -> Maybe a`. NOT §9.1's `[a] -> a`: this language
-            // has no partial function that faults, so an empty list is the
-            // `Nothing` case rather than an error. The interpreter's own arm
-            // states the same thing (`ValueTy::Con("Maybe", [elem])`).
-            (
-                "head",
-                crate::ast::TypeExpr::TFunc(
-                    vec![list(a())],
-                    Box::new(crate::ast::TypeExpr::TApp("Maybe".to_string(), vec![a()])),
-                ),
-            ),
-            (
-                "tail",
-                crate::ast::TypeExpr::TFunc(vec![list(a())], Box::new(list(a()))),
-            ),
-            (
-                "map",
-                crate::ast::TypeExpr::TFunc(
-                    vec![
-                        crate::ast::TypeExpr::TFunc(vec![a()], Box::new(b())),
-                        list(a()),
-                    ],
-                    Box::new(list(b())),
-                ),
-            ),
-            (
-                "filter",
-                crate::ast::TypeExpr::TFunc(
-                    vec![
-                        crate::ast::TypeExpr::TFunc(vec![a()], Box::new(bool_ty2())),
-                        list(a()),
-                    ],
-                    Box::new(list(a())),
-                ),
-            ),
-        ] {
-            let op = crate::ir::ValueBuiltinOp::of_name(name)
-                .expect("every declared collection op has a ValueBuiltinOp");
-            push_builtin(name, sig, op);
-        }
-        // `String` IS `[Char]` (§6.1.2), so the string concatenation is
-        // `[Char] -> [Char] -> [Char]`.
-        // `concatMap :: (a -> [b]) -> [a] -> [b]` (§9.1).
-        push_builtin(
-            "concatMap",
-            crate::ast::TypeExpr::TFunc(
-                vec![
-                    crate::ast::TypeExpr::TFunc(vec![a()], Box::new(list(b()))),
-                    list(a()),
-                ],
-                Box::new(list(b())),
-            ),
-            crate::ir::ValueBuiltinOp::ConcatMap,
-        );
-        // `(++) :: [a] -> [a] -> [a]` (§9.1).
-        push_builtin(
-            "__append_list",
-            crate::ast::TypeExpr::TFunc(vec![list(a()), list(a())], Box::new(list(a()))),
-            crate::ir::ValueBuiltinOp::AppendList,
-        );
-        // `__concat_string : [Char] -> [Char] -> [Char]`. `String` IS `[Char]`
-        // (§6.1.2), so this is the SAME type as `__append_list`'s at `a = Char`;
-        // it exists as its own name because the interpreter joins two strings
-        // without building a list spine.
-        push_builtin(
-            "__concat_string",
-            crate::ast::TypeExpr::TFunc(
-                vec![
-                    list(crate::ast::TypeExpr::TName("Char".to_string())),
-                    list(crate::ast::TypeExpr::TName("Char".to_string())),
-                ],
-                Box::new(list(crate::ast::TypeExpr::TName("Char".to_string()))),
-            ),
-            crate::ir::ValueBuiltinOp::ConcatString,
-        );
-        // NO `length` HERE. §9.1 gives `length :: [a] -> Int`, but the modern
-        // `Prelude` — which this project follows for the LIBRARY surface —
-        // re-exports `Data.Foldable`'s `length :: Foldable t => t a -> Int`
-        // (MEASURED: GHC 9.10.3 answers `length (Just 3)`). A list-only builtin
-        // named `length` would SHADOW the class method, so the name belongs to
-        // `Data.Foldable` and the `Length` OPERATION stays reachable through it.
-        let _ = int_ty2;
-
         // NO `__show_bool`, `__show_char`, `__show_string` or `__show_list`.
         // All four are EXPRESSIBLE, and the prelude writes them:
         //   * a `Bool` is its constructor spelling (§6.3.3's derived `show`);
         //   * a character's rendering is a `case` over the §2.6 escape table,
         //     with `e : []` for the ordinary case;
         //   * the list structure is the class default `showList`, a `fold` +
-        //     `__concat_string` that already produces `[1.0,2.0]`.
+        //     `(++)` that already produces `[1.0,2.0]`.
         // Each was measured against GHC 9.10.3 and matched. Keeping a primitive
         // here would be representation access for something the language states.
         let _ = char_ty;
@@ -2178,7 +2029,6 @@ impl Compiler {
             defs: Vec::new()
                 .into_iter()
                 .chain(show_builtins)
-                .chain(collection_builtins)
                 // THE FLAT STORAGE PRIMITIVES (`arrayFromList`, `arrayBounds`,
                 // `arrayIndexFlat`, `arrayUpdate`, `arrayAccum`,
                 // `arrayFromAssocs`, `arraySeed`, …).

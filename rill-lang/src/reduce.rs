@@ -1626,19 +1626,24 @@ fn reduce_expr(
         } => {
             // A match-arm binding shadows an outer name of the same spelling:
             // drop it from the reduction context while descending into the arm
-            // body. Reducing the scrutinee β-reduces decl calls inside it (a
+            // body. A local `let` binding (or a λ parameter) with the same
+            // spelling must not be inlined into the arm: `let xs = ... in case k
+            // of { (_ : xs) -> head xs }` has an ARM-local `xs`, and reducing it
+            // through the outer `xs` turned `head (tail xs)` into `head xs`.
+            // Reducing the scrutinee β-reduces decl calls inside it (a
             // `match (apply ...) of` scrutinee inlines `apply`), so lowering
             // never sees a λ-decl call whose params it cannot bind.
-            Expr::Match {
-                // A pattern variable is NOT a declaration, so neither the module
-                // nor a local frame answers it and the resolver is unchanged —
-                // the previous removal was a no-op for module lookups.
-                scrutinee: Box::new(reduce_expr(
-                    scrutinee, resolve, owner_of, module, cafs, reducing, cycle, mode,
-                )),
-                arms: arms
-                    .iter()
-                    .map(|arm| MatchArm {
+            let scrutinee_red = reduce_expr(
+                scrutinee, resolve, owner_of, module, cafs, reducing, cycle, mode,
+            );
+            let reduced_arms: Vec<MatchArm> = arms
+                .iter()
+                .map(|arm| {
+                    let bound: HashSet<String> = crate::reduce::pattern_vars(&arm.pattern)
+                        .into_iter()
+                        .collect();
+                    let arm_resolve = with_shadow(resolve, &bound);
+                    MatchArm {
                         pattern: arm.pattern.clone(),
                         guards: arm
                             .guards
@@ -1647,19 +1652,36 @@ fn reduce_expr(
                                 (
                                     g.as_ref().map(|g| {
                                         reduce_expr(
-                                            g, resolve, owner_of, module, cafs, reducing, cycle,
+                                            g,
+                                            &arm_resolve,
+                                            owner_of,
+                                            module,
+                                            cafs,
+                                            reducing,
+                                            cycle,
                                             mode,
                                         )
                                     }),
                                     reduce_expr(
-                                        b, resolve, owner_of, module, cafs, reducing, cycle, mode,
+                                        b,
+                                        &arm_resolve,
+                                        owner_of,
+                                        module,
+                                        cafs,
+                                        reducing,
+                                        cycle,
+                                        mode,
                                     ),
                                 )
                             })
                             .collect(),
                         span: arm.span,
-                    })
-                    .collect(),
+                    }
+                })
+                .collect();
+            Expr::Match {
+                scrutinee: Box::new(scrutinee_red),
+                arms: reduced_arms,
                 span: *span,
             }
         }

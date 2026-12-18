@@ -2427,6 +2427,7 @@ pub struct TypeEnv {
 /// `r#"` … `"#;` boundaries are invisible.
 pub(crate) const PRELUDE_BASE: &[&str] = &[
     PRELUDE_FOLDABLE_IMPORT,
+    PRELUDE_LIST,
     PRELUDE_BOOL,
     PRELUDE_ORDERING,
     PRELUDE_RATIO,
@@ -2507,11 +2508,15 @@ module Prelude (
     module RLC.Classes,
     Foldable(foldMap, foldr, foldl, foldl', foldr1, foldl1, null, length, elem, maximum, minimum, sum, product),
     --  §9.1 `PreludeList`. §5.2 makes a written export list the ONLY surface
-    --  ("values DEFINED are exported, but NOT those imported"), and these five
-    --  are `RLC.base`'s builtins -- so naming them HERE is the one mechanism
-    --  §5.2 gives. MEASURED: without them `map`/`filter`/`head`/`tail`/
-    --  `concatMap` resolved to `Unknown` from a module importing `Prelude`.
-    map, filter, head, tail, concatMap, print
+    --  ("values DEFINED are exported, but NOT those imported"), so every list
+    --  operation the Prelude declares is named here.
+    (++), map, filter, concatMap, concat, head, tail, last, init, null, length,
+    (!!), reverse, take, drop, splitAt, takeWhile, dropWhile, span, break,
+    foldr, foldr1, foldl1, and, or, any, all, elem, notElem,
+    scanl, scanr, scanl1, scanr1,
+    iterate, repeat, replicate, cycle, zip, zip3, zipWith, zipWith3, unzip, unzip3,
+    words, unwords, lines, unlines, lookup, maybe, either, curry, uncurry, until,
+    asTypeOf, (.), ($), ($!), print
 ) where
 import RLC.base;
 import RLC.Internal.ST;
@@ -2573,6 +2578,7 @@ fn prelude_tuple_exports() -> Vec<String> {
 
 const PRELUDE_COMPLETE: &[&str] = &[
     PRELUDE_FOLDABLE_IMPORT,
+    PRELUDE_LIST,
     PRELUDE_BOOL,
     PRELUDE_ORDERING,
     PRELUDE_RATIO,
@@ -2626,6 +2632,159 @@ pub(crate) const PRELUDE_BOOL: &str = r#"
 --    only through its shape, so `resolve("Just", Value)` answered `Unknown`
 --    while `data_of("Maybe")` still exposed the constructor — two mechanisms
 --    disagreeing about one name.
+"#;
+
+/// --  --- Lists (Haskell 2010 §9.1 `PreludeList`) -----------------------------
+///
+/// The standard list operations, written IN THE LANGUAGE. `[:]` / `[]` are the
+/// type's constructors (§3.7), `(++)` and friends are ordinary recursive
+/// definitions over the spine, and the higher-order ones apply their argument
+/// one constructor at a time. There is no runtime collection primitive here:
+/// every operation is expressible once recursion and closures work.
+pub(crate) const PRELUDE_LIST: &str = r#"
+--  --- Lists (Haskell 2010 §9.1 PreludeList) --------------------------------
+--  The standard list operations, written IN THE LANGUAGE. `:` and `[]` are the
+--  type's constructors (§3.7); every operation below is an ordinary recursive
+--  function over the spine, and the higher-order ones apply their argument one
+--  constructor at a time. There is no runtime collection primitive: these are
+--  expressible once recursion and closures work. `String` is `[Char]` (§6.1.2),
+--  so the string functions are list functions like any other.
+--
+--  `length`/`null`/`foldl`/`foldr`/`elem`/`sum`/`product`/`maximum`/`minimum`
+--  are `Data.Foldable`'s methods here (GHC's Prelude re-exports them), so they
+--  are not redefined in this section.
+--  `take`/`drop`/`reverse` and `from` are defined in PRELUDE_RECURSIVE below
+--  (the lazy half of the Prelude); everything else in the Report's §9.1
+--  `PreludeList` is here.
+
+--  `(++) :: [a] -> [a] -> [a]`
+(++) :: [a] -> [a] -> [a];
+(++) [] ys = ys;
+(++) (x : xs) ys = x : (xs ++ ys);
+
+--  `map :: (a -> b) -> [a] -> [b]`
+map :: (a -> b) -> [a] -> [b];
+map f xs = case xs of { [] -> []; (x : xs) -> f x : map f xs };
+
+--  `filter :: (a -> Bool) -> [a] -> [a]`
+filter :: (a -> Bool) -> [a] -> [a];
+filter p xs = case xs of { [] -> []; (x : xs) -> if p x then x : filter p xs else filter p xs };
+
+--  `concatMap :: (a -> [b]) -> [a] -> [b]`
+concatMap :: (a -> [b]) -> [a] -> [b];
+concatMap f xs = case xs of { [] -> []; (x : xs) -> f x ++ concatMap f xs };
+
+--  `concat :: [[a]] -> [a]`
+concat :: [[a]] -> [a];
+concat xs = concatMap (\x -> x) xs;
+
+--  `head :: [a] -> a` — partial: an empty list is an error (§9.1).
+head :: [a] -> a;
+head xs = case xs of { [] -> error "Prelude.head: empty list"; (x : _) -> x };
+
+--  `tail :: [a] -> [a]` — partial: an empty list is an error (§9.1).
+tail :: [a] -> [a];
+tail xs = case xs of { [] -> error "Prelude.tail: empty list"; (_ : xs) -> xs };
+
+--  `last :: [a] -> a`, `init :: [a] -> [a]`
+last :: [a] -> a;
+last xs = case xs of { [] -> error "Prelude.last: empty list"; (x : []) -> x; (_ : xs) -> last xs };
+init :: [a] -> [a];
+init xs = case xs of { [] -> error "Prelude.init: empty list"; (_ : []) -> []; (x : xs) -> x : init xs };
+
+--  `(!!) :: [a] -> Int -> a`
+(!!) :: [a] -> Int -> a;
+(!!) xs n = if n <= 0 then head xs else (!!) (tail xs) (n - 1);
+
+--  `and`, `or`, `any`, `all`, `notElem`
+and :: [Bool] -> Bool;
+and xs = case xs of { [] -> True; (x : xs) -> x && and xs };
+or :: [Bool] -> Bool;
+or xs = case xs of { [] -> False; (x : xs) -> x || or xs };
+any :: (a -> Bool) -> [a] -> Bool;
+any p xs = case xs of { [] -> False; (x : xs) -> p x || any p xs };
+all :: (a -> Bool) -> [a] -> Bool;
+all p xs = case xs of { [] -> True; (x : xs) -> p x && all p xs };
+notElem :: Eq a => a -> [a] -> Bool;
+notElem x xs = case xs of { [] -> True; (y : ys) -> if x == y then False else notElem x ys };
+
+--  `scanl`, `scanr`, `scanl1`, `scanr1`
+scanl :: (b -> a -> b) -> b -> [a] -> [b];
+scanl f z xs = z : case xs of { [] -> []; (x : xs) -> scanl f (f z x) xs };
+scanr :: (a -> b -> b) -> b -> [a] -> [b];
+scanr f z xs = case xs of { [] -> [z]; (x : xs) -> case scanr f z xs of { ys -> f x (head ys) : ys } };
+scanl1 :: (a -> a -> a) -> [a] -> [a];
+scanl1 f xs = case xs of { [] -> []; (x : xs) -> scanl f x xs };
+scanr1 :: (a -> a -> a) -> [a] -> [a];
+scanr1 f xs = case xs of { [] -> []; (x : xs) -> case scanr1 f xs of { [] -> [x]; ys -> f x (head ys) : ys } };
+
+--  `iterate`, `repeat`, `replicate`, `cycle`
+iterate :: (a -> a) -> a -> [a];
+iterate f x = x : iterate f (f x);
+repeat :: a -> [a];
+repeat x = x : repeat x;
+replicate :: Int -> a -> [a];
+replicate n x = if n <= 0 then [] else x : replicate (n - 1) x;
+cycle :: [a] -> [a];
+cycle xs = xs ++ cycle xs;
+
+--  `splitAt`, `takeWhile`, `dropWhile`, `span`, `break`
+splitAt :: Int -> [a] -> ([a], [a]);
+splitAt n xs = if n <= 0 then ([], xs) else case xs of { [] -> ([], []); (x : xs) -> case splitAt (n - 1) xs of { (ys, zs) -> (x : ys, zs) } };
+takeWhile :: (a -> Bool) -> [a] -> [a];
+takeWhile p xs = case xs of { [] -> []; (x : xs) -> if p x then x : takeWhile p xs else [] };
+dropWhile :: (a -> Bool) -> [a] -> [a];
+dropWhile p xs = case xs of { [] -> []; (x : xs) -> if p x then dropWhile p xs else xs };
+span :: (a -> Bool) -> [a] -> ([a], [a]);
+span p xs = (takeWhile p xs, dropWhile p xs);
+break :: (a -> Bool) -> [a] -> ([a], [a]);
+break p xs = span (\x -> not (p x)) xs;
+
+--  `zip`, `zip3`, `zipWith`, `zipWith3`, `unzip`, `unzip3`
+zip :: [a] -> [b] -> [(a, b)];
+zip xs ys = case xs of { [] -> []; (x : xs) -> case ys of { [] -> []; (y : ys) -> (x, y) : zip xs ys } };
+zip3 :: [a] -> [b] -> [c] -> [(a, b, c)];
+zip3 xs ys zs = case xs of { [] -> []; (x : xs) -> case ys of { [] -> []; (y : ys) -> case zs of { [] -> []; (z : zs) -> (x, y, z) : zip3 xs ys zs } } };
+zipWith :: (a -> b -> c) -> [a] -> [b] -> [c];
+zipWith f xs ys = case xs of { [] -> []; (x : xs) -> case ys of { [] -> []; (y : ys) -> f x y : zipWith f xs ys } };
+zipWith3 :: (a -> b -> c -> d) -> [a] -> [b] -> [c] -> [d];
+zipWith3 f xs ys zs = case xs of { [] -> []; (x : xs) -> case ys of { [] -> []; (y : ys) -> case zs of { [] -> []; (z : zs) -> f x y z : zipWith3 f xs ys zs } } };
+unzip :: [(a, b)] -> ([a], [b]);
+unzip xs = (map fst xs, map snd xs);
+unzip3 :: [(a, b, c)] -> ([a], [b], [c]);
+unzip3 xs = (map (\t -> case t of { (a, b, c) -> a }) xs, map (\t -> case t of { (a, b, c) -> b }) xs, map (\t -> case t of { (a, b, c) -> c }) xs);
+
+--  `words`, `unwords`, `lines`, `unlines`
+words :: String -> [String];
+words s = case s of { [] -> []; _ -> case break (\c -> c == ' ') (dropWhile (\c -> c == ' ') s) of { (w, rest) -> w : words rest } };
+unwords :: [String] -> String;
+unwords ws = case ws of { [] -> []; (w : []) -> w; (w : ws) -> w ++ (' ' : unwords ws) };
+lines :: String -> [String];
+lines s = case s of { [] -> []; _ -> case break (\c -> c == '\n') s of { (l, rest) -> l : case rest of { [] -> []; (_ : rest) -> lines rest } } };
+unlines :: [String] -> String;
+unlines ls = concatMap (\l -> l ++ "\n") ls;
+
+--  `lookup`, `maybe`, `either`, `curry`, `uncurry`, `until`, `asTypeOf`, `(.)`, `($)`, `($!)`
+lookup :: Eq a => a -> [(a, b)] -> Maybe b;
+lookup k xs = case xs of { [] -> Nothing; (p : ps) -> case p of { (x, y) -> if x == k then Just y else lookup k ps } };
+maybe :: b -> (a -> b) -> Maybe a -> b;
+maybe d f m = case m of { Nothing -> d; Just x -> f x };
+either :: (a -> c) -> (b -> c) -> Either a b -> c;
+either f g e = case e of { Left x -> f x; Right y -> g y };
+curry :: ((a, b) -> c) -> a -> b -> c;
+curry f x y = f (x, y);
+uncurry :: (a -> b -> c) -> (a, b) -> c;
+uncurry f p = case p of { (x, y) -> f x y };
+until :: (a -> Bool) -> (a -> a) -> a -> a;
+until p f x = if p x then x else until p f (f x);
+asTypeOf :: a -> a -> a;
+asTypeOf x _ = x;
+(.) :: (b -> c) -> (a -> b) -> a -> c;
+(.) f g x = f (g x);
+($) :: (a -> b) -> a -> b;
+($) f x = f x;
+($!) :: (a -> b) -> a -> b;
+($!) f x = f x;
 "#;
 
 /// --  --- Ordering -------------------------------------------------------------
@@ -2715,7 +2874,7 @@ instance Ord () where { compare u v = EQ; };
 --  `showList xs ""`, and `showList` puts the brackets and separators around the
 --  ELEMENTS rendered by the element's own dictionary. That is a fold over
 --  already-rendered text, which the language expresses directly — `fold` walks
---  the spine and `__concat_string` joins — so no kernel is needed.
+--  the spine and `(++)` joins — so no kernel is needed.
 --
 --  MEASURED end to end through the real pipeline (both modes agree) :: --  `render (map show [1.0,2.0])` = `[1.0,2.0]`, `render (map show ["ab"])` =
 --  `["ab"]`.
@@ -2725,7 +2884,7 @@ instance Ord () where { compare u v = EQ; };
 --  asking `Eq [Char]` here would make the renderer depend on an instance it has
 --  no business requiring.
 show_list_join acc s =
-    case acc of { e -> case e of { [] -> s; _ -> __concat_string e (__concat_string "," s) } };
+    case acc of { e -> case e of { [] -> s; _ -> e ++ ("," ++ s) } };
 --  OPEN DEFECT (recorded): this should be `foldl`, the `Foldable` method.
 --  MEASURED: with `foldl`, EVERY `show` of a list fails — `[Int]`, `[[Int]]`,
 --  `[(Int,Int)]`, `[String]`, `[Bool]`, `[Maybe Int]` all report `cannot
@@ -2737,7 +2896,7 @@ show_list_join acc s =
 --  in its SIGNATURE, so no instance has to be chosen; it is a workaround for
 --  that defect, not the intended spelling.
 show_list_render :: [a] -> String;
-show_list_render xs = __concat_string "[" (__concat_string (foldl show_list_join "" xs) "]");
+show_list_render xs = "[" ++ (foldl show_list_join "" xs ++ "]");
 
 --  Haskell 2010 §6.3.3 / the Prelude: `class Show a where { showsPrec, show, … }`.
 --  Only `show` is provided here: `showsPrec` and the `ShowS` type it returns
@@ -2964,12 +3123,12 @@ instance Show Bool where {
 --  must call `show` on each payload. This is the same reason `Show Bool` above
 --  is written out.
 instance (Show a) => Show (Maybe a) where {
-    show (Just x) = __concat_string "Just " (show x);
+    show (Just x) = "Just " ++ show x;
     show Nothing = "Nothing";
 }
 instance (Show a, Show b) => Show (Either a b) where {
-    show (Left x) = __concat_string "Left " (show x);
-    show (Right y) = __concat_string "Right " (show y);
+    show (Left x) = "Left " ++ show x;
+    show (Right y) = "Right " ++ show y;
 }
 --  `data Ordering = LT | EQ | GT` (Haskell 2010 §6.3.3) — the same shape as
 --  `Show Bool`: a nullary sum's rendering is a `case` over the three spellings,
@@ -3007,10 +3166,10 @@ instance Show Ordering where {
 --  `show '\n'` is `'\n'`, `show "ab"` is `"ab"`.
 show_char_atom c =
     case c of { '\n' -> "\\n"; '\t' -> "\\t"; '\r' -> "\\r"; '\\' -> "\\\\"; '\'' -> "\\'"; '"' -> "\\\""; e -> e : [] };
-show_chars_body acc c = __concat_string acc (show_char_atom c);
+show_chars_body acc c = acc ++ show_char_atom c;
 instance Show Char where {
-    show c = __concat_string "'" (__concat_string (show_char_atom c) "'");
-    showList xs = __concat_string "\"" (__concat_string (foldl show_chars_body "" xs) "\"");
+    show c = "'" ++ (show_char_atom c ++ "'");
+    showList xs = "\"" ++ (foldl show_chars_body "" xs ++ "\"");
 }
 --  `show` for a list IS `showList` — Haskell 2010 §6.1.2's own equation
 --  (`showList xs ""` in GHC; rill spells the `ShowS` result as the `String` it
@@ -3026,7 +3185,7 @@ instance Show a => Show [a] where {
 
 --  `show` for a RATIO is written IN THE LANGUAGE, like the list renderer and
 --  for the same reason (see `show_list_render`) :: the format is a folding of
---  already-rendered text, so no kernel is needed. `__concat_string` joins, the
+--  already-rendered text, so no kernel is needed. `(++)` joins, the
 --  field projections are `numerator`/`denominator` (they ARE the fields), and
 --  the element's own `show` renders each half.
 --
@@ -3040,8 +3199,7 @@ instance Show a => Show [a] where {
 --  would put `Ord a`/`Num a` into the instance context; that is a deliberate
 --  deferral, recorded here so the divergence is not mistaken for an oversight.
 instance Show a => Show (Ratio a) where {
-    show r = __concat_string (show r.__ratioNum)
-                          (__concat_string " % " (show r.__ratioDen));
+    show r = show r.__ratioNum ++ (" % " ++ show r.__ratioDen);
 };
 
 --  `Enum` instances (Report §9 lists them for `Int`, `Integer`, `Float`,
@@ -3581,7 +3739,7 @@ print x :: Show a => a -> IO () = write (Just (show x)) stdout;
 -- generalized). Defined here so `(++)` is usable as a first-class value
 -- (`foldl (++) …`, `f = (++)`), not only as a parser-level infix. The infix
 -- `a ++ b` desugars to this same name.
-(++) a b = __append_list a b;
+--  `(++)` is the recursive language definition below (PRELUDE_LIST).
 
 instance Monoid Double where { mempty = 0.0; mappend a b = a + b; }
 -- Haskell 2010's `instance Monoid [a]` delegates TO `++` (`mappend = (++)`),
@@ -4195,7 +4353,7 @@ class Ord i => Ix i where {
 --  sibling method of its own class; `range` itself is the definition of the
 --  enumeration, so counting it would be circular in spirit.
 instance Ix Int where {
-    range b = listRange b;
+    range b = case b of { (lo, hi) -> if lo > hi then [] else lo : range ((lo + 1, hi)) };
     index b i = case b of { (lo, _) -> i - lo };
     inRange b i = case b of { (lo, hi) -> (lo <= i) && (i <= hi) };
     rangeSize b = case b of { (lo, hi) -> hi - lo + 1 };
@@ -4207,7 +4365,7 @@ instance Ix Int where {
 --  instance the defaulted program could not be written. The bodies are the same
 --  equations as `Ix Int`; the element track follows the bounds operand.
 instance Ix Integer where {
-    range b = listRange b;
+    range b = case b of { (lo, hi) -> if lo > hi then [] else lo : range ((lo + 1, hi)) };
     -- `index :: Tuple2 i i -> i -> Int` and `rangeSize :: (i, i) -> Int` are `Int`s
     -- by the CLASS's own signatures, while the arithmetic here is `Integer`. GHC
     -- derives both with `fromIntegral` from `Integral Integer`; rill has no
@@ -4216,7 +4374,7 @@ instance Ix Integer where {
     --
     -- The sibling methods are NOT called :: an instance body that re-enters its own
     -- class cannot resolve the second dispatch (there is one dictionary being
-    -- built), so `range b` is written out as `listRange b` and the bound test as
+    -- built), so `range b` is written out recursively and the bound test as
     -- the field comparison it is.
     index b i = case b of { (lo, _) -> fromInteger (i - lo) };
     inRange b i = case b of { (lo, hi) -> (lo <= i) && (i <= hi) };
@@ -4227,10 +4385,10 @@ instance Ix Integer where {
 --  purpose: the per-coordinate arithmetic is inlined instead of dispatching the
 --  `Ix Int` sibling method, so an instance body never depends on instance
 --  resolution of its own class (the same class variable would have to be solved
---  twice). `range` builds the grid with `concatMap`/`map` over two inclusive
---  `listRange`s — no recursion, which strict mode bans.
+--  twice). `range` builds the grid with `concatMap`/`map` over the two
+--  coordinate ranges — ordinary recursion over the `Ix` instance's `range`.
 instance (Ix a, Ix b) => Ix (Tuple2 a b) where {
-    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concatMap (\ i1 -> map (\ i2 -> (i1, i2)) (listRange ((lo2, hi2)))) (listRange ((lo1, hi1))) };
+    range b = case b of { ((lo1, lo2), (hi1, hi2)) -> concatMap (\ i1 -> map (\ i2 -> (i1, i2)) (range ((lo2, hi2)))) (range ((lo1, hi1))) };
     index b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> index ((lo1, hi1)) i1 * rangeSize ((lo2, hi2)) + index ((lo2, hi2)) i2 } };
     inRange b i = case b of { ((lo1, lo2), (hi1, hi2)) -> case i of { (i1, i2) -> inRange ((lo1, hi1)) i1 && inRange ((lo2, hi2)) i2 } };
     rangeSize b = case b of { ((lo1, lo2), (hi1, hi2)) -> rangeSize ((lo1, hi1)) * rangeSize ((lo2, hi2)) };
@@ -4256,7 +4414,7 @@ module Data.Array (
     -- `Data.Array`'s declarations — so `arrayFromList` resolved to `Unknown`
     -- from this module and the library's own bodies could not lower.
     arrayFromList, arrayBounds, arrayElems, arrayIndexFlat, arrayUpdate,
-    arrayAccum, arrayFromAssocs, arraySeed, arrayFromListChecked, listRange,
+    arrayAccum, arrayFromAssocs, arraySeed, arrayFromListChecked,
     -- The buffer bridge: `Array Int Double` <-> `FixedBuffer Double`.
     arrayFromBuffer, bufferFromArray, bufferFromDouble,
     -- The `STArray` wrappers' primitives (`newArray b e`, `readArray`,
@@ -4931,7 +5089,7 @@ fn generated_show_body(info: &DataInfo) -> String {
             ctor.name.replace('\\', "\\\\").replace('"', "\\\"")
         );
         for v in &vars {
-            expr = format!("(__concat_string {expr} (__concat_string \" \" (show {v})))");
+            expr = format!("({expr} ++ (\" \" ++ show {v}))");
         }
         arms.push(format!("({pat}) -> {expr}"));
     }
@@ -5169,7 +5327,7 @@ fn parse_generated_instance_uncached(
 /// Parse an uncached generated instance body, on a dedicated stack.
 ///
 /// The generated bodies are ordinary source, but a wide tuple's `show` body is
-/// a deeply nested `__concat_string` chain whose parse/lower recursion needs
+/// a deeply nested `(++)` chain whose parse/lower recursion needs
 /// more native stack than a default test or worker thread provides in a debug
 /// build. The result does not depend on the calling thread, so running the
 /// first parse on a grown stack keeps the caller's stack budget out of the
@@ -5191,17 +5349,17 @@ fn parse_generated_instance_grown(
 fn tuple_show_body(arity: usize) -> String {
     let pats: Vec<String> = (0..arity).map(|i| placeholder_name(i + 1)).collect();
     let shown: Vec<String> = pats.iter().map(|p| format!("show {p}")).collect();
-    // `(__concat_string "(" (__concat_string (show $t1) (__concat_string "," (… ")"))))`
-    // Each step WRAPS its second argument in parentheses: `__concat_string` is a
-    // two-argument function, so a bare call there would apply its own result.
+    // `("(" ++ ((show $t1) ++ ("," ++ (… ")"))))`
+    // Each step WRAPS its argument in parentheses: `(++)` is a two-argument
+    // operator, so a bare application there would apply its own result.
     let mut expr = String::from("\")\"");
     for (i, p) in shown.iter().enumerate().rev() {
         if i + 1 < shown.len() {
-            expr = format!("(__concat_string \",\" {expr})");
+            expr = format!("(\",\" ++ {expr})");
         }
-        expr = format!("(__concat_string ({p}) {expr})");
+        expr = format!("(({p}) ++ {expr})");
     }
-    expr = format!("(__concat_string \"(\" {expr})");
+    expr = format!("(\"(\" ++ {expr})");
     format!("show p = case p of {{ ({}) -> {expr} }};", pats.join(", "))
 }
 
@@ -14115,8 +14273,8 @@ mod eq_ord_tests {
 
     #[test]
     fn generated_tuple_show_body_survives_a_small_caller_stack_and_is_cached() {
-        // A wide tuple's generated `show` body is a deeply nested
-        // `__concat_string` chain. Parsing it must not depend on the caller's
+        // A wide tuple's generated `show` body is a deeply nested `(++)`
+        // chain. Parsing it must not depend on the caller's
         // stack budget, and a second request for the same generated text must
         // return the cached parsed body rather than lexing/parsing it again.
         let (first, second) = std::thread::Builder::new()
