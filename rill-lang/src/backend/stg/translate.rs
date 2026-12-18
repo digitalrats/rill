@@ -141,7 +141,11 @@ fn translate_prim_stmt(
         Op::Unwrap => (StgOp::Unwrap, args.to_vec()),
         Op::BindCell => (StgOp::BindCell, args.to_vec()),
         Op::ReadCell(cell) => (StgOp::ReadCell(*cell as u32), args.to_vec()),
-        Op::WriteCell { cell } => (StgOp::WriteCell, args.to_vec()),
+        Op::WriteCell { cell } => {
+            let mut a = args.to_vec();
+            a.push(Atom::Reg(*cell));
+            (StgOp::WriteCell, a)
+        }
         Op::Demand => (StgOp::Force, args.to_vec()),
         Op::Nil => {
             let func = interner.intern("[]".to_string(), FuncKind::Ctor(CtorKind::Nil), 0);
@@ -254,6 +258,8 @@ impl CoreProgram {
             decls,
             fragments,
             array_hole_frag: ir.array_hole_frag,
+            suspends_calls: ir.suspends_calls(),
+            param_names: ir.params.iter().map(|p| p.name.clone()).collect(),
         }
     }
 }

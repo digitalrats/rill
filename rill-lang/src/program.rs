@@ -389,6 +389,12 @@ pub(crate) struct Machine {
     pub(crate) value_error: Option<ProcessError>,
     /// A `retry` was reached inside the transaction currently running.
     pub(crate) retry_pending: bool,
+    /// Explicit STG machine continuation stack (new-backend state).
+    pub(crate) frames: Vec<crate::backend::stg::machine::Frame>,
+    /// The value currently held by the new-backend machine.
+    pub(crate) held: Option<crate::arena::ArenaRef>,
+    /// Cells memoized during the current forcing chase (cycle detection).
+    pub(crate) forcing_seen: Vec<crate::arena::ArenaRef>,
 }
 
 impl Machine {
@@ -399,6 +405,9 @@ impl Machine {
         self.frag_cells_base = 0;
         self.drops_scratch = Vec::with_capacity(max_drops(ir));
         self.value_error = None;
+        self.frames.clear();
+        self.held = None;
+        self.forcing_seen.clear();
     }
 }
 

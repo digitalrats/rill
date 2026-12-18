@@ -204,6 +204,8 @@ mod smooth;
 mod st_array;
 #[path = "st_real.rs"]
 mod st_real;
+#[path = "stg_machine.rs"]
+mod stg_machine;
 #[path = "strict_policy.rs"]
 mod strict_policy;
 #[path = "string_escapes.rs"]

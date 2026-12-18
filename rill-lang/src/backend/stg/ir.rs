@@ -781,7 +781,7 @@ impl Prim {
     /// function table (`arity` of a `FuncDef`).
     pub(crate) fn arity(&self) -> usize {
         match self {
-            Prim::ListEmpty => 0,
+            Prim::ListEmpty | Prim::StringLit(_) => 0,
             Prim::Length
             | Prim::Head
             | Prim::Tail
@@ -822,7 +822,6 @@ impl Prim {
             | Prim::Fault
             | Prim::SetError
             | Prim::ArrayHoleFault
-            | Prim::StringLit(_)
             | Prim::IntegerLit(_)
             | Prim::Opaque(_)
             | Prim::BufferConst(_)
@@ -881,12 +880,13 @@ impl Prim {
             | Prim::ArrayAccum
             | Prim::ArraySeed
             | Prim::ArrayFromAssocs => 3,
-            // Effect primitives take their source operands AND the threading
-            // token as a final applied argument.
-            Prim::Retry => 0,
-            Prim::RunST
-            | Prim::RunSTArray
-            | Prim::NewStRef
+            // `runST`/`runSTArray` take the ST computation directly (the region
+            // token is supplied by the primitive itself); other effect
+            // primitives take their source operands AND the threading token as
+            // a final applied argument.
+            Prim::RunST | Prim::RunSTArray => 1,
+            Prim::Retry => 1,
+            Prim::NewStRef
             | Prim::ReadStRef
             | Prim::NewTVar
             | Prim::ReadTVar
@@ -930,6 +930,11 @@ pub(crate) struct CoreProgram {
     pub(crate) fragments: Vec<CoreFragment>,
     /// The synthetic array-hole fragment, when lowering emitted one.
     pub(crate) array_hole_frag: Option<u32>,
+    /// Whether the program was lowered under the lazy (`Mode::Complete`)
+    /// model, i.e. whether call scratch may grow.
+    pub(crate) suspends_calls: bool,
+    /// Parameter names, parallel to `Prim::ReadParam` indices.
+    pub(crate) param_names: Vec<String>,
 }
 
 impl CoreProgram {
@@ -978,6 +983,8 @@ mod stg_core_tests {
             decls: Vec::new(),
             fragments: Vec::new(),
             array_hole_frag: None,
+            suspends_calls: false,
+            param_names: Vec::new(),
         };
         assert!(prog.decl("main").is_none());
         assert!(prog.func(FuncId(0)).is_none());

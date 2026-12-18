@@ -49,6 +49,8 @@ pub mod shared_value;
 /// it was allotted. Measurement only — it changes no execution.
 /// Software transactional memory: `TVar`, the transaction log, and the store.
 pub mod stm;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_runner;
 pub mod types;
 /// Execution context: memory manager, value machine, and external world.
 pub(crate) mod vm;

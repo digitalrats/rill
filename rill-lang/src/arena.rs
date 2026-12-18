@@ -344,6 +344,18 @@ pub enum Value<T: rill_core::math::Transcendental> {
     /// be produced like any other and detected at the one point that would
     /// otherwise continue — the end of the instruction that produced it.
     Retry,
+    /// A first-class curried STG function-table entry: function id, captured
+    /// argument record (in application order), and optional memo cell.
+    StgPrim {
+        /// Index into `CoreProgram::funcs`.
+        func: u32,
+        /// Captured argument record (`Sum(0, fields)`), owned.
+        env: ArenaRef,
+        /// Suspended application argument (for a thunk), owned.
+        arg: Option<ArenaRef>,
+        /// Memo/black-hole cell for a suspended application, if any.
+        cell: Option<ArenaRef>,
+    },
     /// A live built-in algorithm instance: a handle into the world's growing
     /// instance table.
     ///
@@ -430,6 +442,7 @@ impl<T: rill_core::math::Transcendental> Value<T> {
             Value::BuiltinCallable { .. } => ValueKind::Callable,
             Value::Retry => ValueKind::Callable,
             Value::Builtin { .. } => ValueKind::Callable,
+            Value::StgPrim { .. } => ValueKind::Callable,
         }
     }
 
@@ -528,6 +541,15 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
             }
             Value::BuiltinCallable { env, cell, .. } => {
                 f(*env);
+                if let Some(c) = cell {
+                    f(*c);
+                }
+            }
+            Value::StgPrim { env, arg, cell, .. } => {
+                f(*env);
+                if let Some(a) = arg {
+                    f(*a);
+                }
                 if let Some(c) = cell {
                     f(*c);
                 }

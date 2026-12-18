@@ -1071,6 +1071,12 @@ pub enum Fault {
     },
     /// `retry`: abandon the current transaction attempt.
     Retry,
+    /// A value could not be materialized (a closure, primitive handle, or
+    /// another runtime-only structure).
+    NotMaterializable {
+        /// What kind of value could not be materialized.
+        what: &'static str,
+    },
 }
 
 impl std::fmt::Display for Fault {
@@ -1084,6 +1090,9 @@ impl std::fmt::Display for Fault {
             Fault::NoValue => write!(f, "body produced no value"),
             Fault::Exhausted { what } => write!(f, "value-track resource exhausted: {what}"),
             Fault::Retry => write!(f, "retry"),
+            Fault::NotMaterializable { what } => {
+                write!(f, "value cannot be materialized: {what}")
+            }
         }
     }
 }
