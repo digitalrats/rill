@@ -1598,6 +1598,7 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
         // previously-built values' cross-kind order stable.
         Array { .. } => 18,
         BuiltinCallable { .. } => 10,
+        StgPrim { .. } => 10,
         // A built-in handle ranks with the other callables: comparing two
         // algorithms is not a user-visible operation, and grouping it here
         // keeps every existing rank stable.

@@ -149,6 +149,7 @@ pub fn to_shared<'a, T: Transcendental>(
         Value::Buffer(_) => return Err(NotShared::Buffer),
         Value::Opaque(_) => return Err(NotShared::Opaque),
         Value::Builtin { .. } => return Err(NotShared::Builtin),
+        Value::StgPrim { .. } => return Err(NotShared::Builtin),
         Value::Callable { .. } | Value::ThunkCell(_) => return Err(NotShared::Callable),
         Value::BuiltinCallable { .. } => return Err(NotShared::Effect),
         Value::Bottom => return Err(NotShared::Bottom),
