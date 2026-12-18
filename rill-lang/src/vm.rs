@@ -31,6 +31,11 @@ pub(crate) struct Vm<T: Transcendental, const BUF: usize> {
     pub(crate) main: Option<ArenaRef>,
     /// Legacy old-path IO payload retained past the run.
     pub(crate) io_result: Option<ArenaRef>,
+    /// Test-only handle to the compiled code, so test helpers can FORCE lazy
+    /// values (strings/list spines/thunks) without threading `&Ir` through
+    /// every call site. Production paths never read it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) test_ir: Option<std::rc::Rc<Ir>>,
 }
 
 impl<T: Transcendental, const BUF: usize> std::ops::Deref for Vm<T, BUF> {
@@ -57,6 +62,8 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
             world: WorldState::new(config),
             main: None,
             io_result: None,
+            #[cfg(any(test, feature = "test-support"))]
+            test_ir: None,
         }
     }
 
@@ -69,6 +76,8 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
             world,
             main: None,
             io_result: None,
+            #[cfg(any(test, feature = "test-support"))]
+            test_ir: None,
         }
     }
 
@@ -88,6 +97,10 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
     /// needs, resolving built-ins against the world's own
     /// [`ffi`](WorldConfig::ffi) registry.
     pub(crate) fn seat(&mut self, ir: &Ir) -> Result<(), CompileError> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.test_ir = Some(std::rc::Rc::new(ir.clone()));
+        }
         self.heap.page_pool = self.alloc_page_budget(ir);
         self.world.builtins.clear();
         self.fill_layout(ir)?;
@@ -253,6 +266,89 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
             }
             _ => None,
         }
+    }
+
+    /// Test support: FORCE a lazy value to WHNF using the compiled IR the
+    /// last `seat` stored. The interpreter's own forcing runs inside the
+    /// execution loop; tests inspecting arena slots directly need the same
+    /// demand the program would make, so this is the one entry point.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn test_force(&mut self, r: ArenaRef) -> ArenaRef {
+        let Some(ir) = self.test_ir.clone() else {
+            return r;
+        };
+        let mut drops = std::mem::take(&mut self.machine.drops_scratch);
+        let head = crate::backend::interp::force(&ir, self, r, &mut drops);
+        for d in drops.drain(..) {
+            self.heap.arena.drop_ref(d);
+        }
+        self.machine.drops_scratch = drops;
+        head
+    }
+
+    /// Test support: FORCE a lazy value and copy the forced head (so the ref
+    /// stays owned and independent of any memo cell).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn test_force_owned(&mut self, r: ArenaRef) -> ArenaRef {
+        let head = self.test_force(r);
+        self.heap.arena.copy(head).unwrap_or(head)
+    }
+
+    /// Test support: read a `String` (`[Char]` cons chain) as host text,
+    /// FORCING every spine tail and character element — the demand `write` /
+    /// `show` would make. The unforced `text_of` sees only already-evaluated
+    /// chains.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn test_text_of(&mut self, r: ArenaRef) -> Option<String> {
+        let cap = self.arena().capacity().max(1);
+        let mut out = String::new();
+        let mut cur = r;
+        for _ in 0..cap {
+            let node = self.test_force(cur);
+            let pair = match self.arena().get(node) {
+                Some(Value::Nil) => return Some(out),
+                Some(Value::Cons(head, tail)) => (*head, *tail),
+                _ => return None,
+            };
+            let ch = self.test_force(pair.0);
+            let cp = match self.arena().get(ch) {
+                Some(Value::Sum(0, fields)) if !fields.is_empty() => {
+                    let p = fields[0];
+                    match self.arena().get(p) {
+                        Some(Value::IntHash(cp)) => *cp,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            out.push(char::from_u32(cp as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+            cur = pair.1;
+        }
+        None
+    }
+
+    /// Test support: the ELEMENT REFS of a lazy list, FORCING each spine tail
+    /// and each element to WHNF. Panics on a non-list or an infinite chain.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn test_list_elems(&mut self, start: ArenaRef) -> Vec<ArenaRef> {
+        let cap = self.arena().capacity().max(1);
+        let mut out = Vec::new();
+        let mut cur = start;
+        for _ in 0..cap {
+            let node = self.test_force(cur);
+            let pair = match self.arena().get(node) {
+                Some(Value::Nil) => return out,
+                Some(Value::Cons(head, tail)) => (*head, *tail),
+                other => panic!("expected a list, got {other:?}"),
+            };
+            let fh = self.test_force(pair.0);
+            out.push(fh);
+            if pair.1 == node {
+                return out;
+            }
+            cur = pair.1;
+        }
+        panic!("list is longer than the arena capacity (an infinite list)");
     }
 
     /// Access to the value arena, for inspecting output values.
