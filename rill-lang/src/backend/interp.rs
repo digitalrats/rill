@@ -3034,7 +3034,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         {
                             Some(r) => {
                                 let head = force(ir, world, r, drops);
-                                chain_to_text(world, head).unwrap_or_else(|| {
+                                chain_to_text(ir, world, head, drops).unwrap_or_else(|| {
                                     "error: the message is not a String".to_string()
                                 })
                             }
@@ -3545,41 +3545,50 @@ fn chars_to_chain<T: Transcendental, const BUF: usize>(
 ///
 /// The FFI-boundary conversion, and the mirror of [`chars_to_chain`].
 fn chain_to_text<T: Transcendental, const BUF: usize>(
-    world: &Vm<T, BUF>,
+    ir: &Ir,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
+    drops: &mut Vec<ArenaRef>,
 ) -> Option<String> {
-    match world.heap.arena.get(r) {
-        Some(Value::Nil) => Some(String::new()),
-        Some(Value::Cons(_, _)) => {
-            let mut out = String::new();
-            let mut cur = Some(r);
-            while let Some(c) = cur {
-                match world.heap.arena.get(c) {
-                    Some(Value::Nil) => break,
-                    Some(Value::Cons(head, tail)) => {
-                        match world.heap.arena.get(*head) {
-                            // A `Char` element is `C# Char#`: tag 0 over the
-                            // unlifted code point. Nothing else is a Char.
-                            Some(Value::Sum(0, fields)) if !fields.is_empty() => {
-                                match world.heap.arena.get(fields[0]) {
-                                    Some(Value::IntHash(cp)) => out.push(
-                                        char::from_u32(*cp as u32)
-                                            .unwrap_or(char::REPLACEMENT_CHARACTER),
-                                    ),
-                                    _ => return None,
-                                }
-                            }
+    // A `String` is `[Char]` (§6.1.2), and in Complete mode a concatenation
+    // `(++)` produces a LAZY spine: every tail is a suspended call until the
+    // FFI boundary demands it. Force each cons node and each character
+    // element, or `show`/`write` would see only the first already-evaluated
+    // cell.
+    let cap = world.heap.arena.capacity().max(1);
+    let first = force(ir, world, r, drops);
+    if matches!(world.heap.arena.get(first), Some(Value::Nil)) {
+        return Some(String::new());
+    }
+    let mut out = String::new();
+    let mut cur = first;
+    for _ in 0..cap {
+        let node = force(ir, world, cur, drops);
+        match world.heap.arena.get(node) {
+            Some(Value::Nil) => return Some(out),
+            Some(Value::Cons(head, tail)) => {
+                let (h, t) = (*head, *tail);
+                let ch = force(ir, world, h, drops);
+                match world.heap.arena.get(ch) {
+                    // A `Char` element is `C# Char#`: tag 0 over the
+                    // unlifted code point. Nothing else is a Char.
+                    Some(Value::Sum(0, fields)) if !fields.is_empty() => {
+                        let p = fields[0];
+                        match world.heap.arena.get(p) {
+                            Some(Value::IntHash(cp)) => out.push(
+                                char::from_u32(*cp as u32).unwrap_or(char::REPLACEMENT_CHARACTER),
+                            ),
                             _ => return None,
                         }
-                        cur = Some(*tail);
                     }
                     _ => return None,
                 }
+                cur = t;
             }
-            Some(out)
+            _ => return None,
         }
-        _ => None,
     }
+    None
 }
 
 /// Walk a lazy `Value::Cons` chain and copy its element refs into a pooled
@@ -4248,8 +4257,8 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // chain. Producing `Value::String` here was a second representation
             // of the same type, and the operations that read one form faulted on
             // the other.
-            let text = chain_to_text(world, args[0])
-                .zip(chain_to_text(world, args[1]))
+            let text = chain_to_text(ir, world, args[0], drops)
+                .zip(chain_to_text(ir, world, args[1], drops))
                 .map(|(a, b)| format!("{a}{b}"));
             return text.and_then(|t| chars_to_chain(ir, world, &t));
         }
@@ -4334,7 +4343,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // `__fault`).
             let msg = args
                 .first()
-                .and_then(|r| chain_to_text(world, *r))
+                .and_then(|r| chain_to_text(ir, world, *r, drops))
                 .unwrap_or_else(|| "__fault".to_string());
             latch_fault(ir, world, &msg);
             return None;
@@ -4899,7 +4908,8 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let mut fault: Option<String> = None;
             let mut aborted = false;
             for pair in &assocs {
-                let fields = match world.heap.arena.get(*pair) {
+                let pair = force(ir, world, *pair, drops);
+                let fields = match world.heap.arena.get(pair) {
                     Some(Value::Sum(_, fields)) if fields.len() == 2 => [fields[0], fields[1]],
                     _ => {
                         fault = Some(String::from("arrayFromAssocs: association is not a Tuple2"));
@@ -5345,7 +5355,8 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             for pair in &assocs {
                 // Read the association in a short borrow, then mutate the
                 // payload (an `accum` closure call may dispatch a fragment).
-                let (index, val) = match indexed_assoc(world, *pair) {
+                let pair = force(ir, world, *pair, drops);
+                let (index, val) = match indexed_assoc(world, pair) {
                     Ok(a) => a,
                     Err(why) => {
                         fault = Some(format!("{op_name}: {why}"));
@@ -7484,7 +7495,12 @@ fn write_console<T: Transcendental, const BUF: usize>(
     // THE FFI BOUNDARY: `String` is `[Char]` (Haskell 2010 §6.1.2), so a
     // language-side value arrives as a CONS CHAIN and the host side wants text.
     // `chain_to_text` is the one conversion.
-    let text = chain_to_text(world, r);
+    let mut drops = std::mem::take(&mut world.machine.drops_scratch);
+    let text = chain_to_text(ir, world, r, &mut drops);
+    for d in drops.drain(..) {
+        world.heap.arena.drop_ref(d);
+    }
+    world.machine.drops_scratch = drops;
     world.heap.arena.drop_ref(r);
     let Some(text) = text else {
         latch_fault(ir, world, "stdio stream expects a String element");
