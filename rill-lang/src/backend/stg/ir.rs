@@ -781,7 +781,15 @@ impl Prim {
     /// function table (`arity` of a `FuncDef`).
     pub(crate) fn arity(&self) -> usize {
         match self {
-            Prim::ListEmpty | Prim::StringLit(_) => 0,
+            Prim::ListEmpty
+            | Prim::StringLit(_)
+            | Prim::IntegerLit(_)
+            | Prim::Opaque(_)
+            | Prim::BufferConst(_)
+            | Prim::SetError
+            | Prim::ArrayHoleFault
+            | Prim::CreateBuiltin(_)
+            | Prim::ReadParam(_) => 0,
             Prim::Length
             | Prim::Head
             | Prim::Tail
@@ -820,15 +828,9 @@ impl Prim {
             | Prim::FromIntegerBuffer
             | Prim::FromRationalBuffer
             | Prim::Fault
-            | Prim::SetError
-            | Prim::ArrayHoleFault
-            | Prim::IntegerLit(_)
-            | Prim::Opaque(_)
-            | Prim::BufferConst(_)
             | Prim::BufferUn(_)
             | Prim::BufferFill
-            | Prim::CreateBuiltin(_)
-            | Prim::ReadParam(_) => 1,
+            | Prim::CallForeign => 1,
             Prim::Cons
             | Prim::LazyCons
             | Prim::Map
@@ -874,8 +876,7 @@ impl Prim {
             | Prim::BufferCompare
             | Prim::Compare(_)
             | Prim::BufferBin(_)
-            | Prim::BufferScan
-            | Prim::CallForeign => 2,
+            | Prim::BufferScan => 2,
             Prim::ArrayFromListChecked
             | Prim::ArrayAccum
             | Prim::ArraySeed

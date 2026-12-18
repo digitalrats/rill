@@ -206,6 +206,8 @@ mod st_array;
 mod st_real;
 #[path = "stg_machine.rs"]
 mod stg_machine;
+#[path = "stg_runtime.rs"]
+mod stg_runtime;
 #[path = "strict_policy.rs"]
 mod strict_policy;
 #[path = "string_escapes.rs"]

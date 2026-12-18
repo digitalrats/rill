@@ -79,6 +79,29 @@ pub(crate) fn double_payload<T: Transcendental>(v: &MaterializedValue<T>) -> Opt
     }
 }
 
+/// Decode a materialized `Integer` sum (`IS`/`IP`/`IN`) into a `BigInt`.
+pub(crate) fn integer_bigint<T: Transcendental>(
+    v: &MaterializedValue<T>,
+) -> Option<num_bigint::BigInt> {
+    match v {
+        MaterializedValue::Sum(tag, fields) => {
+            let head = fields.first()?;
+            match (tag, head) {
+                (0, MaterializedValue::IntHash(i)) => Some(num_bigint::BigInt::from(*i)),
+                (1, MaterializedValue::Bytes(b)) => {
+                    Some(num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, b))
+                }
+                (2, MaterializedValue::Bytes(b)) => Some(num_bigint::BigInt::from_bytes_be(
+                    num_bigint::Sign::Minus,
+                    b,
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The host text of a materialized `[Char]` cons chain.
 pub(crate) fn materialized_text<T: Transcendental>(v: &MaterializedValue<T>) -> Option<String> {
     match v {

@@ -158,7 +158,7 @@ fn alloc_value<T: Transcendental, const BUF: usize>(
 /// Drop a value register's current claim into the deferred-drop scratch.
 fn clear_reg<T: Transcendental, const BUF: usize>(vm: &mut Vm<T, BUF>, slot: usize) {
     if let Some(r) = vm.machine.value_regs.get_mut(slot).and_then(|s| s.take()) {
-        vm.machine.drops_scratch.push(r);
+        vm.heap.arena.drop_ref(r);
     }
 }
 
@@ -175,7 +175,7 @@ fn set_reg<T: Transcendental, const BUF: usize>(
 ) {
     if slot < vm.machine.value_regs.len() {
         if let Some(old) = vm.machine.value_regs[slot].take() {
-            vm.machine.drops_scratch.push(old);
+            vm.heap.arena.drop_ref(old);
         }
         vm.machine.value_regs[slot] = value;
     }
@@ -419,7 +419,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
 
     fn set_held(&mut self, v: Option<ArenaRef>) {
         if let Some(old) = self.held.take() {
-            self.vm.machine.drops_scratch.push(old);
+            self.vm.heap.arena.drop_ref(old);
         }
         self.held = v;
     }
@@ -506,16 +506,17 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                     };
                     match classify_force(self.vm, r) {
                         ForceOutcome::Whnf(head) => {
+                            // `head` is either `r` itself or borrowed from a
+                            // memo cell; only our own `r` claim is released.
+                            let next = self.dispatch_case(head, &alts);
                             self.vm.heap.arena.drop_ref(r);
-                            match self.dispatch_case(head, &alts) {
+                            match next {
                                 Some(next) => {
                                     self.block = next;
                                     self.stmt = 0;
-                                    self.vm.heap.arena.drop_ref(head);
                                     continue;
                                 }
                                 None => {
-                                    self.vm.heap.arena.drop_ref(head);
                                     return Step::Fault(Fault::NonExhaustive);
                                 }
                             }
@@ -1320,10 +1321,32 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
             }
             StgOp::Move => {
                 if let (Some(d), Some(Atom::Reg(s))) = (dst, args.first()) {
-                    if d != s {
-                        let v = get_reg(self.vm, s + self.base);
-                        set_reg(self.vm, s + self.base, None);
-                        set_reg(self.vm, d + self.base, v);
+                    let d_abs = d + self.base;
+                    let s_abs = s + self.base;
+                    if d_abs != s_abs {
+                        // A move transfers the claim: take the source slot
+                        // without releasing it, then release the destination's
+                        // previous occupant and install the moved ref.
+                        let moved = self
+                            .vm
+                            .machine
+                            .value_regs
+                            .get_mut(s_abs)
+                            .and_then(|slot| slot.take());
+                        if let Some(old) = self
+                            .vm
+                            .machine
+                            .value_regs
+                            .get_mut(d_abs)
+                            .and_then(|slot| slot.take())
+                        {
+                            self.vm.heap.arena.drop_ref(old);
+                        }
+                        if d_abs < self.vm.machine.value_regs.len() {
+                            self.vm.machine.value_regs[d_abs] = moved;
+                        } else if let Some(m) = moved {
+                            self.vm.heap.arena.drop_ref(m);
+                        }
                     }
                 }
                 Ok(None)
@@ -2111,6 +2134,7 @@ pub(crate) fn eval_entry<T: Transcendental, const BUF: usize>(
         "machine frame stack must be empty at entry"
     );
     // Run the body.
+    vm.machine.drops_scratch.clear();
     let base = 0usize;
     let width = frag.num_value_regs.max(1);
     if vm.machine.value_regs.is_empty() {
