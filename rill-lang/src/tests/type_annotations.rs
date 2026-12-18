@@ -67,10 +67,10 @@ fn run_text(src: &str) -> String {
         .expect("the source must bind `probe` to the evaluated expression");
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
-    let prog =
+    let mut prog =
         eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = prog.result().expect("the run must produce a single result");
-    prog.text_of(v)
+    prog.test_text_of(v)
         .unwrap_or_else(|| panic!("the result is not a String (a [Char] cons chain), src:\n{src}"))
 }
 

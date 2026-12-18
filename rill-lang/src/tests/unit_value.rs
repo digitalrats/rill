@@ -37,8 +37,8 @@ fn unit_pattern_matches() {
 /// `show u = "()"`, and `Show [a]` delegates per element.
 #[test]
 fn unit_in_a_list_shows_as_unit() {
-    let w = eval("", "show [(), ()]").unwrap();
-    assert_eq!(out_text(&w), "[(),()]");
+    let mut w = eval("", "show [(), ()]").unwrap();
+    assert_eq!(out_text(&mut w), "[(),()]");
 }
 
 /// Haskell 2010 §4.4.3.1: an equation argument is an `apat`, and `()` is a

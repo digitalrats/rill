@@ -307,10 +307,13 @@ fn if_branches_on_the_constructor_tag() {
 
 #[test]
 fn show_renders_the_constructor_spelling() {
-    assert_eq!(out_text(&eval("", "show True").unwrap()), "True");
-    assert_eq!(out_text(&eval("", "show false").unwrap()), "False");
+    assert_eq!(out_text(&mut eval("", "show True").unwrap()), "True");
+    assert_eq!(out_text(&mut eval("", "show false").unwrap()), "False");
     // A computed boolean is still the constructor the renderer names.
-    assert_eq!(out_text(&eval("", "show (1.0 > 2.0)").unwrap()), "False");
+    assert_eq!(
+        out_text(&mut eval("", "show (1.0 > 2.0)").unwrap()),
+        "False"
+    );
 }
 
 // ---------------------------------------------------------------------------

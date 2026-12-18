@@ -45,7 +45,10 @@ fn run(src: &str) -> (WorldState<f32, 256>, Value) {
 /// Nested `ixmap` calls build deep lowering chains in debug builds, so the
 /// default libtest stack can overflow. Keep the program inside the thread (it
 /// is not `Send`) and extract plain data instead.
-fn with_output<R: Send>(src: &str, f: impl FnOnce(&WorldState<f32, 256>, &Value) -> R + Send) -> R {
+fn with_output<R: Send>(
+    src: &str,
+    f: impl FnOnce(&mut WorldState<f32, 256>, &Value) -> R + Send,
+) -> R {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(16 << 20)
@@ -55,10 +58,10 @@ fn with_output<R: Send>(src: &str, f: impl FnOnce(&WorldState<f32, 256>, &Value)
                     .expect("the source must bind `main` to the evaluated expression");
                 let expr = expr.trim().trim_end_matches(';');
                 let ffi = ForeignRegistry::<f32>::new();
-                let prog = eval_importing_with(&["Data.Array"], decls, expr, ffi)
+                let mut prog = eval_importing_with(&["Data.Array"], decls, expr, ffi)
                     .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
                 let v = output(&prog);
-                f(&prog, &v)
+                f(&mut prog, &v)
             })
             .expect("the compile thread must spawn")
             .join()
@@ -125,7 +128,7 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 }
 
 fn int_pair(prog: &WorldState<f32, 256>, v: &Value) -> (i64, i64) {
-    let (lo, hi) = pair_values(prog, v);
+    let (lo, hi) = pair_values(&prog, v);
     (integral(&prog, &lo), integral(&prog, &hi))
 }
 
@@ -139,30 +142,31 @@ fn array_elems(v: &Value) -> Vec<ArenaRef> {
 
 /// `(flat elements, ((lo1, hi1), (lo2, hi2)))` of a matrix-shaped `Array`.
 #[allow(clippy::type_complexity)]
-fn matrix(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i64, i64))) {
+fn matrix(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i64, i64))) {
     let elems = array_elems(v);
     let values = elems
         .iter()
-        .map(
-            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+        .map(|r| {
+            let fr = prog.test_force(*r);
+            match un_double(prog, prog.arena().get(fr).expect("element resolves")) {
                 Some(f) => f,
                 None => panic!(
                     "expected a Double element, got : {:?}",
-                    prog.arena().get(*r)
+                    prog.arena().get(fr)
                 ),
-            },
-        )
+            }
+        })
         .collect();
     let bounds = match v {
         Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
         _ => unreachable!(),
     };
-    let (low, high) = pair_values(prog, &bounds);
-    (values, (int_pair(prog, &low), int_pair(prog, &high)))
+    let (low, high) = pair_values(&prog, &bounds);
+    (values, (int_pair(&prog, &low), int_pair(&prog, &high)))
 }
 
 /// `(flat elements, (lo, hi))` of a 1-D `Array`.
-fn vector(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
+fn vector(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
     let elems = array_elems(v);
     let values = elems
         .iter()
@@ -180,7 +184,7 @@ fn vector(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
         Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
         _ => unreachable!(),
     };
-    (values, int_pair(prog, &bounds))
+    (values, int_pair(&prog, &bounds))
 }
 
 /// A 2-D bounds expression `((r1, c1), (r2, c2))`, parenthesized so it stays
@@ -218,7 +222,7 @@ fn assoc(i: i64, j: i64, v: f64) -> String {
 
 /// Run `src` and return its `Double` value output.
 fn float_of(src: &str) -> f64 {
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     un_double(&prog, &v).unwrap_or_else(|| panic!("expected a Double, got {v:?}\nsrc:\n{src}"))
 }
 
@@ -301,10 +305,11 @@ fn an_empty_matrix_dimension_reads_as_empty_and_access_faults() {
     // `(0,0)..(1,-1)` has an empty column span: zero elements, and any cell is
     // out of range rather than a wrapped read.
     let empty = format!("(listArray {} [])", b2(0, 0, 1, -1));
-    let (prog, _elems) = run(&format!("main = elems {empty};"));
-    let refs = list_elems(&prog, prog.result().expect("no result"));
+    let (mut prog, _elems) = run(&format!("main = elems {empty};"));
+    let r0 = prog.result().expect("no result");
+    let refs = list_elems(&mut prog, r0);
     assert!(refs.is_empty(), "an empty span has no elements");
-    let (prog, bounds) = run(&format!("main = bounds {empty};"));
+    let (mut prog, bounds) = run(&format!("main = bounds {empty};"));
     let (low, high) = pair_values(&prog, &bounds);
     assert_eq!(int_pair(&prog, &low), (0, 0));
     assert_eq!(int_pair(&prog, &high), (1, -1));
@@ -322,7 +327,7 @@ fn two_dimensional_list_array_pads_or_truncates_to_the_range_size() {
     // cell is one shared lazy hole (fault-on-force, GHC-faithful); a 5-element
     // list is LONG — the extra is silently dropped, yielding 4 elements.
     let with_3 = format!("main = listArray {} [0.0, 1.0, 2.0];", b2(0, 0, 1, 1));
-    let (prog, v) = run(&with_3);
+    let (mut prog, v) = run(&with_3);
     // The padded tail is a hole (a `Callable`), not a Double — assert the flat
     // element count without forcing it.
     assert_eq!(array_elems(&v).len(), 4, "padded to the 4-cell size");
@@ -349,8 +354,8 @@ fn two_dimensional_list_array_pads_or_truncates_to_the_range_size() {
         "main = listArray {} [0.0, 1.0, 2.0, 3.0, 4.0];",
         b2(0, 0, 1, 1)
     );
-    let (prog, v) = run(&with_5);
-    let (values, _) = matrix(&prog, &v);
+    let (mut prog, v) = run(&with_5);
+    let (values, _) = matrix(&mut prog, &v);
     assert_eq!(
         values,
         vec![0.0, 1.0, 2.0, 3.0],
@@ -370,8 +375,8 @@ fn two_dimensional_list_array_pads_or_truncates_to_the_range_size() {
         "main = listArray {} [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];",
         b2(0, 0, 2, 1)
     );
-    let (prog, v) = run(&with_6);
-    let (values, _) = matrix(&prog, &v);
+    let (mut prog, v) = run(&with_6);
+    let (values, _) = matrix(&mut prog, &v);
     assert_eq!(values, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
 }
 
@@ -427,8 +432,8 @@ fn accum_rejects_out_of_range_association_cells() {
 
 #[test]
 fn matrix_bounds_and_elements_are_read_through_the_surface() {
-    let (prog, v) = run(&format!("main = {};", m3()));
-    let (values, (low, high)) = matrix(&prog, &v);
+    let (mut prog, v) = run(&format!("main = {};", m3()));
+    let (values, (low, high)) = matrix(&mut prog, &v);
     assert_eq!(low, (0, 0));
     assert_eq!(high, (2, 2));
     assert_eq!(values, (1..=9).map(f64::from).collect::<Vec<_>>());
@@ -442,8 +447,8 @@ fn update_on_a_matrix_replaces_the_selected_cells_only() {
         assoc(0, 0, 10.0),
         assoc(2, 1, 20.0)
     );
-    let (prog, v) = run(&src);
-    let (values, (low, high)) = matrix(&prog, &v);
+    let (mut prog, v) = run(&src);
+    let (values, (low, high)) = matrix(&mut prog, &v);
     assert_eq!((low, high), ((0, 0), (2, 2)), "the shape is preserved");
     assert_eq!(
         values,
@@ -460,8 +465,8 @@ fn update_keeps_the_last_association_for_a_repeated_cell() {
         assoc(1, 1, 5.0),
         assoc(1, 1, 7.0)
     );
-    let (prog, v) = run(&src);
-    let (values, _) = matrix(&prog, &v);
+    let (mut prog, v) = run(&src);
+    let (values, _) = matrix(&mut prog, &v);
     assert_eq!(values[4], 7.0, "the second association wins");
 }
 
@@ -477,7 +482,7 @@ fn update_leaves_the_source_matrix_unchanged() {
         cell(1, 1),
         m3()
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (updated, original) = pair_values(&prog, &v);
     assert_double(&prog, &updated, 99.0);
     assert_double(&prog, &original, 5.0);
@@ -493,8 +498,8 @@ fn accum_on_a_matrix_folds_the_associations_in_order() {
         assoc(1, 1, 6.0),
         assoc(2, 2, 10.0)
     );
-    let (prog, v) = run(&src);
-    let (values, (low, high)) = matrix(&prog, &v);
+    let (mut prog, v) = run(&src);
+    let (values, (low, high)) = matrix(&mut prog, &v);
     assert_eq!((low, high), ((0, 0), (2, 2)));
     assert_eq!(
         values,
@@ -513,8 +518,8 @@ fn accum_array_builds_a_matrix_from_the_initial_value() {
         assoc(0, 1, 10.0),
         assoc(1, 0, 100.0)
     );
-    let (prog, v) = run(&src);
-    let (values, (low, high)) = matrix(&prog, &v);
+    let (mut prog, v) = run(&src);
+    let (values, (low, high)) = matrix(&mut prog, &v);
     assert_eq!((low, high), ((0, 0), (2, 1)));
     assert_eq!(
         values,
@@ -540,7 +545,7 @@ fn array_builds_a_matrix_with_undefined_holes_for_unlisted_cells() {
         cell(0, 1),
         cell(1, 2)
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (bounds, cells) = pair_values(&prog, &v);
     let (low, high) = pair_values(&prog, &bounds);
     assert_eq!(int_pair(&prog, &low), (0, 0));
@@ -609,10 +614,13 @@ fn ixmap_with_shifted_bounds_reaches_the_source_cells_through_both_origins() {
 
 #[test]
 fn ixmap_faults_when_the_index_map_leaves_the_source_bounds() {
+    // In Complete mode the remapped elements are lazy, so the out-of-range
+    // source read happens when the element is demanded: read the cell.
     let msg = fault(&format!(
-        "main = ixmap {} (\\ p -> (0, 3)) {};",
+        "main = (ixmap {} (\\ p -> (0, 3)) {}) ! {};",
         b2(0, 0, 0, 0),
-        m3()
+        m3(),
+        cell(0, 0)
     ));
     assert!(
         msg.contains("out of range"),
@@ -657,11 +665,11 @@ fn vector_update_and_accum_preserve_the_declared_origin() {
     // Non-zero origin: the offsets are relative to `2`, so cell 2 is the first
     // stored element and cell 4 the last.
     let arr = "(listArray ((2, 4)) [10.0, 20.0, 30.0])";
-    let (prog, v) = run(&format!(
+    let (mut prog, v) = run(&format!(
         "main = accum (\\ a -> \\ b -> a + b) (update {arr} [(4, 1.0)]) \
            [(4, 30.0)];"
     ));
-    let (values, (low, high)) = vector(&prog, &v);
+    let (values, (low, high)) = vector(&mut prog, &v);
     assert_eq!((low, high), (2, 4), "the origin survives both operations");
     assert_eq!(values, vec![10.0, 20.0, 31.0]);
 }
@@ -782,7 +790,7 @@ fn q1_user_ix_instances_drive_both_reads_and_construction() {
 
     // Read: `listArray bounds [7.5]` demands `rangeSize bounds` == 1 element,
     // then `! index` reads flat offset `index bounds index` == 0 -> 7.5.
-    let (prog, v) = run(&format!(
+    let (mut prog, v) = run(&format!(
         "{ix}\nbounds_ref = {bounds};\nix_ref = {index};\nmain = (listArray bounds_ref [7.5]) ! ix_ref;"
     ));
     assert_double(&prog, &v, 7.5);
@@ -797,7 +805,7 @@ fn q1_user_ix_instances_drive_both_reads_and_construction() {
     // Kept as an assertion rather than deleted because it is the guarantee GHC
     // gives: what `array` stores, `!` reads back — through the SAME instance,
     // so a reader and a writer cannot disagree about the offset.
-    let (prog, v) = run(&format!(
+    let (mut prog, v) = run(&format!(
         "{ix}\nbounds_ref = {bounds};\nix_ref = {index};\nmain = (array bounds_ref [((Idx 0.0 0.0), 9.0)]) ! (Idx 0.0 0.0);"
     ));
     assert_double(&prog, &v, 9.0);

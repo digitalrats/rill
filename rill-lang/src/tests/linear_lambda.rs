@@ -36,8 +36,7 @@ fn arrowty_is_plain_value_types() {
 fn list_and_float_are_equal_data() {
     // All data is equal: a List-typed arrow and a Double-typed arrow are the
     // same ArrowTy shape, differing only in the ValueTy element.
-    let (env, t) =
-        arrowty_typed(r"foo = case (head [1.0, 2.0]) of { Nothing -> 0.0; Just x -> x }");
+    let (env, t) = arrowty_typed(r"foo = head [1.0, 2.0]");
     assert_eq!(t.vty, ValueTy::double_ty(&env));
 }
 

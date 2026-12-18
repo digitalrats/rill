@@ -48,7 +48,10 @@ use common::*;
 /// A [`WorldState`] owns `Rc`-backed arenas and is therefore not `Send`: the
 /// world cannot outlive the thread, so `f` extracts plain data (numbers,
 /// bools, vectors) instead.
-fn with_output<R: Send>(src: &str, f: impl FnOnce(&WorldState<f32, 256>, &Value) -> R + Send) -> R {
+fn with_output<R: Send>(
+    src: &str,
+    f: impl FnOnce(&mut WorldState<f32, 256>, &Value) -> R + Send,
+) -> R {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(16 << 20)
@@ -58,10 +61,10 @@ fn with_output<R: Send>(src: &str, f: impl FnOnce(&WorldState<f32, 256>, &Value)
                     .expect("the source must bind `main` to the evaluated expression");
                 let expr = expr.trim().trim_end_matches(';');
                 let ffi = ForeignRegistry::<f32>::new();
-                let prog = eval_importing_with(&["Data.Array"], decls, expr, ffi)
+                let mut prog = eval_importing_with(&["Data.Array"], decls, expr, ffi)
                     .unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
                 let v = output(&prog);
-                f(&prog, &v)
+                f(&mut prog, &v)
             })
             .expect("the compile thread must spawn")
             .join()
@@ -106,43 +109,34 @@ fn output(prog: &WorldState<f32, 256>) -> Value {
         .clone()
 }
 
-fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
-    let fields = match v {
-        Value::Sum(_, fields) if fields.len() == 2 => fields,
-        other => panic!("expected a Tuple2 record, got {other:?}"),
-    };
-    (
-        prog.arena().get(fields[0]).expect("first resolves").clone(),
-        prog.arena()
-            .get(fields[1])
-            .expect("second resolves")
-            .clone(),
-    )
+fn pair_values(prog: &mut WorldState<f32, 256>, v: &Value) -> (Value, Value) {
+    pair_values_forced(prog, v)
 }
 
-fn int_pair(prog: &WorldState<f32, 256>, v: &Value) -> (i64, i64) {
+fn int_pair(prog: &mut WorldState<f32, 256>, v: &Value) -> (i64, i64) {
     let (lo, hi) = pair_values(prog, v);
     (integral(&prog, &lo), integral(&prog, &hi))
 }
 
 /// `(flat elements, ((lo1, hi1), (lo2, hi2)))` of a matrix value.
 #[allow(clippy::type_complexity)]
-fn matrix(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i64, i64))) {
+fn matrix(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i64, i64))) {
     let (bounds, elems) = match v {
         Value::Array { bounds, elems } => (*bounds, elems.clone()),
         other => panic!("expected an Array, got {other:?}"),
     };
     let values = elems
         .iter()
-        .map(
-            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+        .map(|r| {
+            let fr = prog.test_force(*r);
+            match un_double(prog, prog.arena().get(fr).expect("element resolves")) {
                 Some(f) => f,
                 None => panic!(
                     "expected a Double element, got : {:?}",
-                    prog.arena().get(*r)
+                    prog.arena().get(fr)
                 ),
-            },
-        )
+            }
+        })
         .collect();
     let bounds = prog.arena().get(bounds).expect("bounds resolve").clone();
     let (low, high) = pair_values(prog, &bounds);
@@ -150,7 +144,7 @@ fn matrix(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i6
 }
 
 /// The `((row, col), value)` pairs of an `assocs` list.
-fn assoc_pairs(prog: &WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), f64)> {
+fn assoc_pairs(prog: &mut WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), f64)> {
     let _ = v;
     let start = prog.result().expect("the program produced no result");
     let elems: Vec<ArenaRef> = list_elems(prog, start);

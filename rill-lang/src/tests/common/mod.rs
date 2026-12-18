@@ -211,6 +211,24 @@ pub fn field_value(
     v
 }
 
+/// The two field VALUES of a `Tuple2`, FORCING each field to WHNF.
+///
+/// In Complete mode a tuple produced by a lazy list operation (`assocs`,
+/// `map`) carries suspended applications in its fields; a test that wants the
+/// field's VALUE must demand it, exactly as the program would.
+pub fn pair_values_forced(world: &mut WorldState<f32, 256>, v: &Value32) -> (Value32, Value32) {
+    let fields = match v {
+        Value::Sum(_, fields) if fields.len() == 2 => (fields[0], fields[1]),
+        other => panic!("expected a Tuple2 record, got {other:?}"),
+    };
+    let a = world.test_force(fields.0);
+    let b = world.test_force(fields.1);
+    (
+        world.arena().get(a).expect("first resolves").clone(),
+        world.arena().get(b).expect("second resolves").clone(),
+    )
+}
+
 /// The run result value of `world` (a clone of the arena slot).
 pub fn out_value(world: &WorldState<f32, 256>) -> Value32 {
     let r = world.result().expect("the program produced no result");
@@ -281,10 +299,10 @@ pub fn un_int(world: &WorldState<f32, 256>, v: &Value32) -> Option<i64> {
 /// `String` is `[Char]` (§6.1.2), so the value is a chain of `C# Char#`
 /// cells; this is the ONE conversion a test needs. Asserting the arena VARIANT
 /// instead would pin the implementation rather than the language.
-pub fn out_text(world: &WorldState<f32, 256>) -> String {
+pub fn out_text(world: &mut WorldState<f32, 256>) -> String {
     let r = world.result().expect("the program produced no result");
     world
-        .text_of(r)
+        .test_text_of(r)
         .expect("the result is not a String (a [Char] cons chain)")
 }
 
@@ -404,25 +422,8 @@ pub fn declared_ty_name(decls: &str, expr: &str) -> Option<String> {
 /// Panics on a non-list, and on a chain longer than `arena.capacity()` (an
 /// infinite list).
 pub fn list_elems(
-    world: &WorldState<f32, 256>,
+    world: &mut WorldState<f32, 256>,
     start: crate::arena::ArenaRef,
 ) -> Vec<crate::arena::ArenaRef> {
-    use crate::arena::Value32 as Value;
-    let cap = world.arena().capacity().max(1);
-    let mut out = Vec::new();
-    let mut cur = start;
-    for _ in 0..cap {
-        match world.arena().get(cur) {
-            Some(Value::Nil) => return out,
-            Some(Value::Cons(h, t)) => {
-                out.push(*h);
-                if *t == cur {
-                    return out;
-                }
-                cur = *t;
-            }
-            other => panic!("expected a list, got {other:?}"),
-        }
-    }
-    panic!("list is longer than the arena capacity (an infinite list)");
+    world.test_list_elems(start)
 }

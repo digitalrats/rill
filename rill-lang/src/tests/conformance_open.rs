@@ -292,14 +292,13 @@ fn od159_an_inlined_body_resolves_in_its_own_scope() {
     // fail for an unrelated reason and the comparison would measure the wrong
     // thing.
     //
-    // The rendered answer is `Just 1.0`, not GHC's `1.0`: rill's `head` has the
-    // documented type `[a] -> Maybe a` (see `docs/src/guides/rill-lang.md`).
-    // That divergence is separate from the scope rule this pin measures —
-    // `head`'s body resolving its free names in its OWN module (§5.5.2/§5.5.3)
-    // — so the assertion checks that the narrowed import compiles and runs.
+    // Haskell 2010 §9.1: `head :: [a] -> a`, so the rendered answer is `1.0`.
+    // The scope rule this pin measures is `head`'s body resolving its free names
+    // in its OWN module (§5.5.2/§5.5.3); the assertion checks that the narrowed
+    // import compiles and runs.
     assert_eq!(
         run("import Prelude (print, head);\nmain = print (head [1.0, 2.0]);"),
-        "Just 1.0"
+        "1.0"
     );
 }
 

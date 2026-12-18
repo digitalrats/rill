@@ -56,11 +56,11 @@ instance Sz Int where {
 
 /// Compile `decls` and evaluate `expr`, strict, returning the rendered String.
 fn run(decls: &str, expr: &str) -> String {
-    let world = crate::tests::common::eval(&format!("{PROBE}\n{decls}"), expr)
+    let mut world = crate::tests::common::eval(&format!("{PROBE}\n{decls}"), expr)
         .unwrap_or_else(|e| panic!("must compile and run: {e}\ndecls:\n{decls}"));
     let v = world.result().expect("the run produced no result");
     world
-        .text_of(v)
+        .test_text_of(v)
         .unwrap_or_else(|| panic!("the result is not a String (a [Char] cons chain)"))
 }
 
@@ -112,11 +112,11 @@ instance Sz a => Sz [a] where {
 #[test]
 fn nested_rendering_reaches_the_scalar() {
     let expr = "show ([[1, 2], [3]] :: [[Integer]])";
-    let world = crate::tests::common::eval("", expr)
+    let mut world = crate::tests::common::eval("", expr)
         .unwrap_or_else(|e| panic!("must compile and run: {e}"));
     let v = world.result().expect("the run produced no result");
     assert_eq!(
-        world.text_of(v).as_deref(),
+        world.test_text_of(v).as_deref(),
         Some("[[1,2],[3]]"),
         "`Show [[Integer]]` renders its elements through `Show [Integer]`, and \
          those through `Show Integer` — each `[a]` in a declaration strips one \
@@ -130,7 +130,7 @@ fn nested_rendering_reaches_the_scalar() {
 fn three_levels_agree_under_both_policies() {
     let expr = "show ([[[1]]] :: [[[Integer]]])";
     for mode in [Mode::RelaxedRT, Mode::Complete] {
-        let world = crate::tests::common::eval_mode::<256>(
+        let mut world = crate::tests::common::eval_mode::<256>(
             "",
             expr,
             crate::ffi::ForeignRegistry::new(),
@@ -139,7 +139,7 @@ fn three_levels_agree_under_both_policies() {
         .unwrap_or_else(|e| panic!("must compile and run under {mode:?}: {e}"));
         let v = world.result().expect("the run produced no result");
         assert_eq!(
-            world.text_of(v).as_deref(),
+            world.test_text_of(v).as_deref(),
             Some("[[[1]]]"),
             "three `[a]` patterns strip three levels (mode: {mode:?})"
         );

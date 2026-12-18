@@ -65,7 +65,7 @@ fn run_value_output(src: &str) -> Value {
 /// number is one projection down (`un_double`) — the same read the interpreter
 /// performs when it forces an element.
 fn assert_out_double(src: &str, want: f64) {
-    let prog = run(src);
+    let mut prog = run(src);
     let v = output(&prog);
     match un_double(&prog, &v) {
         Some(got) => assert_eq!(got, want, "got {v:?}"),
@@ -75,7 +75,7 @@ fn assert_out_double(src: &str, want: f64) {
 
 /// Assert `src` evaluates to the LIFTED `Int` `want` (`Sum(I#, [Int#])`).
 fn assert_out_int(src: &str, want: i64) {
-    let prog = run(src);
+    let mut prog = run(src);
     let v = output(&prog);
     match un_int(&prog, &v) {
         Some(got) => assert_eq!(got, want, "got {v:?}"),
@@ -128,7 +128,7 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 /// A list is a `Cons` chain at run time; the helper walks it via `list_elems`.
 /// A caller that holds a borrowed `&Value` passes the ref it already has
 /// (`world.result()`); a borrowed value alone cannot name its slot.
-fn list_floats_at(prog: &WorldState<f32, 256>, start: crate::arena::ArenaRef) -> Vec<f64> {
+fn list_floats_at(prog: &mut WorldState<f32, 256>, start: crate::arena::ArenaRef) -> Vec<f64> {
     list_elems(prog, start)
         .iter()
         .map(
@@ -141,6 +141,12 @@ fn list_floats_at(prog: &WorldState<f32, 256>, start: crate::arena::ArenaRef) ->
             },
         )
         .collect()
+}
+
+/// The `Double` payloads of the run result list, forcing a lazy spine.
+fn list_floats_of_result(prog: &mut WorldState<f32, 256>) -> Vec<f64> {
+    let r0 = prog.result().expect("no result");
+    list_floats_at(prog, r0)
 }
 
 /// A one-dimensional array expression with bounds `0..=2` and elements
@@ -184,7 +190,7 @@ fn array_from_list_bounds_and_elems_read_back() {
     // Build an array and read both halves back through the primitives: the
     // bounds are the stored `Tuple2 i i` value, the elems the flat `List e`.
     let src = format!("main = (\\arr -> (arrayBounds arr, arrayElems arr)) {ARR_0_TO_2};");
-    let prog = run(&src);
+    let mut prog = run(&src);
 
     let out = output(&prog);
     let (bounds_ref, elems_ref) = pair_refs(&out);
@@ -196,7 +202,7 @@ fn array_from_list_bounds_and_elems_read_back() {
     let (lo, hi) = pair_values(&prog, &bounds);
     assert_eq!(integral(&prog, &lo), 0, "lower bound reads back");
     assert_eq!(integral(&prog, &hi), 2, "upper bound reads back");
-    assert_eq!(list_floats_at(&prog, elems_ref), vec![10.0, 20.0, 30.0]);
+    assert_eq!(list_floats_at(&mut prog, elems_ref), vec![10.0, 20.0, 30.0]);
 }
 
 #[test]
@@ -231,36 +237,28 @@ fn array_seed_fills_every_position_with_the_same_value() {
     // `accumArray`: every position receives the seed. Reading the flat elems
     // back shows N copies of the seed.
     let src = "main = arrayElems (arraySeed ((0, 2)) 3 7.0);";
-    let prog = run(src);
-    assert_eq!(
-        list_floats_at(&prog, prog.result().expect("no result")),
-        vec![7.0, 7.0, 7.0]
-    );
+    let mut prog = run(src);
+    assert_eq!(list_floats_of_result(&mut prog), vec![7.0, 7.0, 7.0]);
 }
 
 #[test]
 fn array_seed_on_a_matrix_shape_seeds_every_cell() {
     // 2-D bounds `((0,0),(1,1))` — a 2x2 grid, row-major: four cells.
     let src = "main = arrayElems (arraySeed (((0, 0), (1, 1))) 4 2.5);";
-    let prog = run(src);
-    assert_eq!(
-        list_floats_at(&prog, prog.result().expect("no result")),
-        vec![2.5, 2.5, 2.5, 2.5]
-    );
+    let mut prog = run(src);
+    assert_eq!(list_floats_of_result(&mut prog), vec![2.5, 2.5, 2.5, 2.5]);
 }
 
 #[test]
 fn array_seed_on_inverted_bounds_is_a_valid_empty_array() {
     // `lo > hi` is a VALID EMPTY array (Q3): zero elements, no fault.
     let src = "main = arrayElems (arraySeed ((0, -1)) 0 1.0);";
-    let prog = run(src);
-    assert_eq!(
-        list_floats_at(&prog, prog.result().expect("no result")),
-        vec![]
-    );
+    let mut prog = run(src);
+    assert_eq!(list_floats_of_result(&mut prog), vec![]);
     let src = "main = arrayBounds (arraySeed ((0, -1)) 0 1.0);";
-    let prog = run(src);
-    let (lo, hi) = pair_values(&prog, &output(&prog));
+    let mut prog = run(src);
+    let out = output(&prog);
+    let (lo, hi) = pair_values(&prog, &out);
     assert_eq!(integral(&prog, &lo), 0);
     assert_eq!(integral(&prog, &hi), -1);
 }
@@ -271,8 +269,8 @@ fn array_seed_takes_its_extent_from_the_language() {
     // `rangeSize b` in the language, so the primitive never infers a shape from
     // the bounds' value — the same contract `Data.Array.Base` gives `newArray`.
     let src = "main = arrayElems (arraySeed ((0.5, 2.0)) 2 1.0);";
-    let prog = run(src);
-    let elems = list_floats_at(&prog, prog.result().expect("no result"));
+    let mut prog = run(src);
+    let elems = list_floats_of_result(&mut prog);
     assert_eq!(elems, vec![1.0, 1.0], "both positions hold the seed");
 }
 
@@ -304,7 +302,7 @@ fn array_from_assocs_last_association_for_a_cell_wins() {
     // The assocs are overlaid in order; a repeated index leaves the LAST value
     // (like `arrayUpdate`'s duplicate-offset rule, but index-typed).
     let src = "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems (array ((0, 1)) [(0, 1.0), (0, 7.0), (1, 5.0)]));";
-    let prog = run(src);
+    let mut prog = run(src);
     assert_out_double(src, 12.0);
     let _ = prog;
 }
@@ -341,7 +339,7 @@ fn array_from_assocs_takes_flat_offsets_from_the_language() {
     // Offset 0 is listed; offset 1 is an UNLISTED position, which is the shared
     // lazy hole (forcing it faults "array: undefined array element"), so the
     // test reads the one cell the association named.
-    let prog = run("main = arrayIndexFlat (arrayFromAssocs ((0.5, 2.0)) 2 [(0, 1.0)]) 0;");
+    let mut prog = run("main = arrayIndexFlat (arrayFromAssocs ((0.5, 2.0)) 2 [(0, 1.0)]) 0;");
     let v = output(&prog);
     match un_double(&prog, &v) {
         Some(f) => assert_eq!(f, 1.0),
@@ -357,11 +355,8 @@ fn array_from_assocs_on_inverted_bounds_is_a_valid_empty_array() {
     // and cannot unify with `List (Tuple2 Int e)`).
     let src =
         "main = arrayElems (arrayFromAssocs ((0, -1)) 0 (map (\\i -> (index ((0, -1)) i, 0.0)) (range ((1, 0)))));";
-    let prog = run(src);
-    assert_eq!(
-        list_floats_at(&prog, prog.result().expect("no result")),
-        vec![]
-    );
+    let mut prog = run(src);
+    assert_eq!(list_floats_of_result(&mut prog), vec![]);
 }
 
 #[test]
@@ -380,17 +375,17 @@ fn array_update_returns_a_new_array_and_leaves_the_original_unchanged() {
     let src = format!(
         "main = (\\arr -> (arrayElems (arrayUpdate arr [(1, 99.0)]), arrayElems arr)) {ARR_0_TO_2};"
     );
-    let prog = run(&src);
+    let mut prog = run(&src);
 
     let out = output(&prog);
     let (updated_ref, original_ref) = pair_refs(&out);
     assert_eq!(
-        list_floats_at(&prog, updated_ref),
+        list_floats_at(&mut prog, updated_ref),
         vec![10.0, 99.0, 30.0],
         "arrayUpdate must return the updated array"
     );
     assert_eq!(
-        list_floats_at(&prog, original_ref),
+        list_floats_at(&mut prog, original_ref),
         vec![10.0, 20.0, 30.0],
         "arrayUpdate must not mutate the original array"
     );
@@ -401,17 +396,17 @@ fn array_accum_returns_a_new_array_and_leaves_the_original_unchanged() {
     let src = format!(
         "main = (\\arr -> (arrayElems (arrayAccum arr (\\a -> \\b -> a + b) [(1, 5.0)]), arrayElems arr)) {ARR_0_TO_2};"
     );
-    let prog = run(&src);
+    let mut prog = run(&src);
 
     let out = output(&prog);
     let (accumulated_ref, original_ref) = pair_refs(&out);
     assert_eq!(
-        list_floats_at(&prog, accumulated_ref),
+        list_floats_at(&mut prog, accumulated_ref),
         vec![10.0, 25.0, 30.0],
         "arrayAccum applies the accumulator to the old value and the update"
     );
     assert_eq!(
-        list_floats_at(&prog, original_ref),
+        list_floats_at(&mut prog, original_ref),
         vec![10.0, 20.0, 30.0],
         "arrayAccum must not mutate the original array"
     );
@@ -442,9 +437,9 @@ fn array_accum_out_of_range_is_a_clean_fault() {
 fn array_update_keeps_the_last_association_for_a_duplicate_offset() {
     // Two associations target the same flat offset: the last one wins.
     let src = format!("main = arrayElems (arrayUpdate {ARR_0_TO_2} [(1, 99.0), (1, 77.0)]);");
-    let prog = run(&src);
+    let mut prog = run(&src);
     assert_eq!(
-        list_floats_at(&prog, prog.result().expect("no result")),
+        list_floats_of_result(&mut prog),
         vec![10.0, 77.0, 30.0],
         "the last association for a duplicate flat offset wins"
     );
@@ -459,9 +454,9 @@ fn array_update_resolves_associations_against_non_unit_lower_bounds() {
     // contract); resolving an INDEX against the stored bounds is the language's
     // `update`, which calls `checkedOffset`/`Ix.index` through the dictionary.
     let src = "main = arrayElems (update (arrayFromList ((2, 4)) [10.0, 20.0, 30.0]) [(3, 99.0)]);";
-    let prog = run(src);
+    let mut prog = run(src);
     assert_eq!(
-        list_floats_at(&prog, prog.result().expect("no result")),
+        list_floats_of_result(&mut prog),
         vec![10.0, 99.0, 30.0],
         "index 3 of (2,4) must resolve to offset 1"
     );

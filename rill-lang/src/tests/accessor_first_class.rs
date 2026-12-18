@@ -120,10 +120,9 @@ fn genuinely_unbound_params_stay_float() {
 fn signature_less_list_accessor_keeps_working() {
     // A signature-less accessor over list functions involves no class demand
     // and must keep working unchanged. `head (tail [10.0, 20.0])` is
-    // `Just 20.0` — `head` returns a `Maybe`, so the invocation is deref'd
-    // through the same `case` idiom the lazy-mode suites use.
+    // `20.0` — Haskell 2010 §9.1 gives `head :: [a] -> a`.
     let src = "nth xs k = head (tail xs);\n\
-                main = case nth [10.0, 20.0] 0 of { Nothing -> 0.0; Just x -> x };";
+                main = nth [10.0, 20.0] 0;";
     assert_eq!(run_num(src), 20.0);
 }
 

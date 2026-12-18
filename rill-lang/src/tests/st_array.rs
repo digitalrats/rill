@@ -160,7 +160,7 @@ fn starray_read_write_modify_inside_a_region() {
            runST (do {{ a <- {new}; modifyArrayFlat a 2 (\\x -> x + 1.0); readArrayFlat a 2 }}) \
          );"
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (written, modified) = pair_values(&prog, &v);
     assert_double_at(&prog, &written, 42.0);
     assert_double_at(&prog, &modified, 1.0);
@@ -215,7 +215,7 @@ fn runst_array_freezes_to_an_immutable_array() {
          }});",
         new_array_0_to_2("1.0")
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (bounds, elems) = array_parts(&v);
 
     let values: Vec<f64> = elems
@@ -282,7 +282,7 @@ fn freeze_keeps_the_element_claims_balanced() {
          }});",
         new_array_0_to_2("0.0")
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (bounds, elems) = array_parts(&v);
     assert_eq!(elems.len(), 3, "all three elements survive the freeze");
     for (i, e) in elems.iter().enumerate() {

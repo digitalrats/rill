@@ -105,13 +105,16 @@ fn with_array_import(decls: &str) -> String {
 ///
 /// A [`WorldState`] owns `Rc`-backed arenas and is therefore not `Send`: the
 /// world cannot outlive the thread, so `f` extracts plain data instead.
-fn with_output<R: Send>(src: &str, f: impl FnOnce(&WorldState<f32, 256>, &Value) -> R + Send) -> R {
+fn with_output<R: Send>(
+    src: &str,
+    f: impl FnOnce(&mut WorldState<f32, 256>, &Value) -> R + Send,
+) -> R {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(16 << 20)
             .spawn_scoped(scope, || {
-                let (prog, v) = run(src);
-                f(&prog, &v)
+                let (mut prog, v) = run(src);
+                f(&mut prog, &v)
             })
             .expect("the compile thread must spawn")
             .join()
@@ -211,7 +214,7 @@ fn assert_double(world: &WorldState<f32, 256>, v: &Value, want: f64) {
 }
 
 /// The `Double` payloads of a list given by its arena ref.
-fn list_floats_at(prog: &WorldState<f32, 256>, start: ArenaRef) -> Vec<f64> {
+fn list_floats_at(prog: &mut WorldState<f32, 256>, start: ArenaRef) -> Vec<f64> {
     list_elems(prog, start)
         .iter()
         .map(
@@ -224,7 +227,7 @@ fn list_floats_at(prog: &WorldState<f32, 256>, start: ArenaRef) -> Vec<f64> {
 }
 
 /// The Int payloads of a `List` value.
-fn list_ints(prog: &WorldState<f32, 256>, v: &Value) -> Vec<i64> {
+fn list_ints(prog: &mut WorldState<f32, 256>, v: &Value) -> Vec<i64> {
     let _ = v;
     let elems = list_elems(prog, prog.result().expect("no result"));
     // `range`'s element type follows the bounds operand, and an unconstrained
@@ -238,7 +241,7 @@ fn list_ints(prog: &WorldState<f32, 256>, v: &Value) -> Vec<i64> {
 }
 
 /// The Double payloads of a `List` value.
-fn list_floats(prog: &WorldState<f32, 256>, v: &Value) -> Vec<f64> {
+fn list_floats(prog: &mut WorldState<f32, 256>, v: &Value) -> Vec<f64> {
     let _ = v;
     let elems = list_elems(prog, prog.result().expect("no result"));
     elems
@@ -264,7 +267,7 @@ fn array_parts(v: &Value) -> (ArenaRef, Vec<ArenaRef>) {
 fn array_1d(prog: &WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
     let (bounds, elems) = array_parts(v);
     let bounds = prog.arena().get(bounds).expect("bounds resolve").clone();
-    let (lo, hi) = pair_values(prog, &bounds);
+    let (lo, hi) = pair_values(&prog, &bounds);
     let (lo, hi) = (integral(&prog, &lo), integral(&prog, &hi));
     let values = elems
         .iter()
@@ -292,15 +295,18 @@ fn bounds(lo: i64, hi: i64) -> String {
 #[test]
 fn ix_int_range_is_inclusive_and_handles_negative_bounds() {
     let src = format!("main = range {};", bounds(-3, 2));
-    let (prog, v) = run(&src);
-    assert_eq!(list_ints(&prog, &v), vec![-3, -2, -1, 0, 1, 2]);
+    let (mut prog, v) = run(&src);
+    assert_eq!(list_ints(&mut prog, &v), vec![-3, -2, -1, 0, 1, 2]);
 }
 
 #[test]
 fn ix_int_range_is_empty_when_upper_precedes_lower() {
     let src = format!("main = range {};", bounds(2, 1));
-    let (prog, v) = run(&src);
-    assert!(list_ints(&prog, &v).is_empty(), "l > u is the empty range");
+    let (mut prog, v) = run(&src);
+    assert!(
+        list_ints(&mut prog, &v).is_empty(),
+        "l > u is the empty range"
+    );
 }
 
 #[test]
@@ -308,19 +314,19 @@ fn ix_int_range_is_the_empty_list_for_the_canonical_empty_bounds() {
     // `(0, -1)` is the conventional empty range Haskell uses for 0-element
     // arrays; `listRange` must not emit the `0` element for it.
     let src = format!("main = range {};", bounds(0, -1));
-    let (prog, v) = run(&src);
-    assert!(list_ints(&prog, &v).is_empty());
+    let (mut prog, v) = run(&src);
+    assert!(list_ints(&mut prog, &v).is_empty());
 }
 
 #[test]
 fn ix_int_index_is_the_offset_from_the_lower_bound() {
     // `index (0,2) 1` is 1 by the METHOD, not the array accessor.
-    let (prog, v) = run("main = index ((0, 2)) 1;");
+    let (mut prog, v) = run("main = index ((0, 2)) 1;");
     assert_int(&prog, &v, 1);
-    let (prog, v) = run("main = index ((3, 9)) 5;");
+    let (mut prog, v) = run("main = index ((3, 9)) 5;");
     assert_int(&prog, &v, 2);
     // A negative lower bound shifts the offset by the same amount.
-    let (prog, v) = run("main = index ((-2, 3)) 1;");
+    let (mut prog, v) = run("main = index ((-2, 3)) 1;");
     assert_int(&prog, &v, 3);
 }
 
@@ -344,14 +350,14 @@ fn ix_int_in_range_includes_both_endpoints() {
 
 #[test]
 fn ix_int_range_size_is_the_inclusive_span() {
-    let (prog, v) = run(&format!("main = rangeSize {};", bounds(0, 2)));
+    let (mut prog, v) = run(&format!("main = rangeSize {};", bounds(0, 2)));
     assert_int(&prog, &v, 3);
-    let (prog, v) = run(&format!("main = rangeSize {};", bounds(-1, 2)));
+    let (mut prog, v) = run(&format!("main = rangeSize {};", bounds(-1, 2)));
     assert_int(&prog, &v, 4);
     // Zero-length: the upper bound one below the lower yields size 0.
-    let (prog, v) = run(&format!("main = rangeSize {};", bounds(2, 1)));
+    let (mut prog, v) = run(&format!("main = rangeSize {};", bounds(2, 1)));
     assert_int(&prog, &v, 0);
-    let (prog, v) = run(&format!("main = rangeSize {};", bounds(0, -1)));
+    let (mut prog, v) = run(&format!("main = rangeSize {};", bounds(0, -1)));
     assert_int(&prog, &v, 0);
 }
 
@@ -365,31 +371,32 @@ fn ix_pair_index_is_row_major() {
     // A 2x3 grid: (i1,j1) -> i1 * 3 + j1.
     for (i1, i2, want) in [(0, 0, 0), (0, 2, 2), (1, 0, 3), (1, 1, 4), (1, 2, 5)] {
         let src = format!("main = index {b} ({i1}, {i2});");
-        let (prog, v) = run(&src);
+        let (mut prog, v) = run(&src);
         assert_int(&prog, &v, want);
     }
     // A non-zero origin shifts the whole grid.
     let b = "(((1, 2), (2, 4)))";
     // A non-zero origin: `(2-1)*3 + (4-2) = 5`.
-    let (prog, v) = run(&format!("main = index {b} ((2, 4));"));
+    let (mut prog, v) = run(&format!("main = index {b} ((2, 4));"));
     assert_int(&prog, &v, 5);
 }
 
 #[test]
 fn ix_pair_range_size_is_the_product_of_the_spans() {
-    let (prog, v) = run("main = rangeSize ((((0, 0), (1, 2))));");
+    let (mut prog, v) = run("main = rangeSize ((((0, 0), (1, 2))));");
     assert_int(&prog, &v, 6);
     // An empty dimension makes the whole range empty.
-    let (prog, v) = run("main = rangeSize ((((0, 0), (1, -1))));");
+    let (mut prog, v) = run("main = rangeSize ((((0, 0), (1, -1))));");
     assert_int(&prog, &v, 0);
 }
 
 #[test]
 fn ix_pair_range_is_row_major_and_empty_for_an_empty_dimension() {
     let src = "main = range ((((0, 0), (1, 1))));";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     let _ = &v;
-    let cells: Vec<(i64, i64)> = list_elems(&prog, prog.result().expect("no result"))
+    let r0 = prog.result().expect("no result");
+    let cells: Vec<(i64, i64)> = list_elems(&mut prog, r0)
         .iter()
         .map(|r| {
             let cell = prog.arena().get(*r).expect("cell resolves").clone();
@@ -400,9 +407,9 @@ fn ix_pair_range_is_row_major_and_empty_for_an_empty_dimension() {
     assert_eq!(cells, vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
 
     let empty = "main = range ((((0, 0), (0, -1))));";
-    let (prog, v) = run(empty);
+    let (mut prog, v) = run(empty);
     assert!(
-        list_ints(&prog, &v).is_empty(),
+        list_ints(&mut prog, &v).is_empty(),
         "an empty dimension yields no cells"
     );
 }
@@ -429,7 +436,7 @@ fn ix_pair_in_range_checks_both_dimensions() {
 #[test]
 fn index_is_the_ix_offset_method_only() {
     // `index` is `Ix`'s offset method. A `Tuple2` bounds value yields an offset.
-    let (prog, v) = run("main = index ((0, 2)) 1;");
+    let (mut prog, v) = run("main = index ((0, 2)) 1;");
     assert_int(&prog, &v, 1);
     // An ARRAY is not an `Ix` index type: `index` applied to one is a type
     // error. The two roles are separate names now, so nothing guesses.
@@ -460,11 +467,11 @@ fn bang_is_the_array_accessor() {
     // The accessor is `!` — an ELEMENT, whose body reaches the `Ix` METHOD
     // through `checkedOffset` for its offset.
     let src = "main = (arrayFromList ((0, 2)) [10.0, 20.0, 30.0]) ! 1;";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     assert_double(&prog, &v, 20.0);
     // The prefix spelling is the same function.
     let src = "main = (!) (arrayFromList ((0, 2)) [10.0, 20.0, 30.0]) 1;";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     assert_double(&prog, &v, 20.0);
 }
 
@@ -475,7 +482,7 @@ fn bang_reaches_the_array_accessor_through_an_ix_computed_offset() {
     // element is the middle one — and `arrayIndexFlat` requires a real
     // `Value::Int` offset, so a Double offset would fault instead.
     let src = "main = (arrayFromList ((-1, 1)) [10.0, 20.0, 30.0]) ! 0;";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     assert_double(&prog, &v, 20.0);
 }
 
@@ -484,7 +491,7 @@ fn two_dimensional_bang_indexes_row_major() {
     let src = "main = (listArray \
                  (((0, 0), (1, 2))) \
                  [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) ! (1, 2);";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     assert_double(&prog, &v, 6.0);
 }
 
@@ -495,7 +502,7 @@ fn two_dimensional_bang_indexes_row_major() {
 #[test]
 fn list_array_stores_bounds_and_elements() {
     let src = format!("main = listArray {} [1.0, 2.0, 3.0];", bounds(0, 2));
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, 2), "the bounds are stored verbatim");
     assert_eq!(values, vec![1.0, 2.0, 3.0]);
@@ -507,7 +514,7 @@ fn list_array_truncates_extras_past_an_empty_range() {
     // an extra and is silently dropped, yielding an empty array (GHC-faithful
     // — GHC's `newArray# 0# arrEleBottom` writes nothing).
     let src = "main = listArray ((0, -1)) [0.0];";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, -1));
     assert!(values.is_empty(), "the single element is dropped");
@@ -522,7 +529,7 @@ fn list_array_pads_a_short_list_with_faulting_holes() {
     // faults.
     let arr = format!("listArray {} [1.0, 2.0]", bounds(0, 2));
     let src = format!("main = (\\a -> (a ! 0, a ! 1)) ({arr});");
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (c0, c1) = pair_values(&prog, &v);
     assert_double(&prog, &c0, 1.0);
     assert_double(&prog, &c1, 2.0);
@@ -544,7 +551,7 @@ fn list_array_truncates_a_long_list() {
     // has rangeSize 3 — the extra element is silently dropped, never a length
     // fault and never a mis-indexed array.
     let src = format!("main = listArray {} [0.0, 1.0, 2.0, 9.0];", bounds(0, 2));
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, 2));
     assert_eq!(values, vec![0.0, 1.0, 2.0], "the extra element is dropped");
@@ -559,7 +566,7 @@ fn array_leaves_unlisted_positions_as_faulting_holes() {
     let arr = format!("array {} [(0, 1.5), (2, 3.5)]", bounds(0, 3));
     // Listed positions read their values through `!`; the bounds read back.
     let src = format!("main = (\\a -> (arrayBounds a, (a ! 0, a ! 2))) ({arr});");
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (b, cells) = pair_values(&prog, &v);
     let (lo, hi) = pair_values(&prog, &b);
     assert_eq!(integral(&prog, &lo), 0);
@@ -586,7 +593,7 @@ fn accum_array_folds_the_assocs_over_the_initial_value() {
            [(0, 1.0), (0, 2.0), (2, 5.0)];",
         bounds(0, 2)
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, 2));
     assert_eq!(values, vec![3.0, 0.0, 5.0], "position 0 accumulates twice");
@@ -609,7 +616,7 @@ fn bounds_and_elems_are_direct_reads_of_a_list_array() {
     assert_eq!(integral(&prog, &hi), 0);
     // The list field is the demand the second component makes.
     let es = common::field_ref(&mut prog, &ir, es_ref);
-    assert_eq!(list_floats_at(&prog, es), vec![7.0, 8.0]);
+    assert_eq!(list_floats_at(&mut prog, es), vec![7.0, 8.0]);
 }
 
 #[test]
@@ -618,8 +625,8 @@ fn indices_is_the_range_of_the_bounds() {
         "main = indices (listArray {} [9.0, 8.0, 7.0]);",
         bounds(-1, 1)
     );
-    let (prog, v) = run(&src);
-    assert_eq!(list_ints(&prog, &v), vec![-1, 0, 1]);
+    let (mut prog, v) = run(&src);
+    assert_eq!(list_ints(&mut prog, &v), vec![-1, 0, 1]);
 }
 
 #[test]
@@ -628,9 +635,10 @@ fn assocs_pairs_each_index_with_its_element() {
         "main = assocs (listArray {} [10.0, 20.0, 30.0]);",
         bounds(0, 2)
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let _ = &v;
-    let elems = list_elems(&prog, prog.result().expect("no result"));
+    let r0 = prog.result().expect("no result");
+    let elems = list_elems(&mut prog, r0);
     let observed: Vec<(i64, f64)> = elems
         .iter()
         .map(|r| {
@@ -646,14 +654,14 @@ fn assocs_pairs_each_index_with_its_element() {
 }
 
 /// The cell indices of a `List (Tuple2 Int Int)` value.
-fn list_cells(prog: &WorldState<f32, 256>, v: &Value) -> Vec<(i64, i64)> {
+fn list_cells(prog: &mut WorldState<f32, 256>, v: &Value) -> Vec<(i64, i64)> {
     let _ = v;
     let elems = list_elems(prog, prog.result().expect("no result"));
     elems
         .iter()
         .map(|r| {
             let cell = prog.arena().get(*r).expect("cell resolves").clone();
-            let (i, j) = pair_values(prog, &cell);
+            let (i, j) = pair_values_forced(prog, &cell);
             (integral(&prog, &i), integral(&prog, &j))
         })
         .collect()
@@ -661,15 +669,15 @@ fn list_cells(prog: &WorldState<f32, 256>, v: &Value) -> Vec<(i64, i64)> {
 
 /// The cell indices of a `List (Tuple2 (Tuple2 Int Int) e)` value, with their `e`
 /// payloads resolved through the arena.
-fn list_cell_assocs(prog: &WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), f64)> {
+fn list_cell_assocs(prog: &mut WorldState<f32, 256>, v: &Value) -> Vec<((i64, i64), f64)> {
     let _ = v;
     let elems = list_elems(prog, prog.result().expect("no result"));
     elems
         .iter()
         .map(|r| {
             let pair = prog.arena().get(*r).expect("pair resolves").clone();
-            let (ix, e) = pair_values(prog, &pair);
-            let (i, j) = pair_values(prog, &ix);
+            let (ix, e) = pair_values_forced(prog, &pair);
+            let (i, j) = pair_values_forced(prog, &ix);
             match un_double(prog, &e) {
                 Some(e) => ((integral(&prog, &i), integral(&prog, &j)), e),
                 None => {
@@ -688,9 +696,9 @@ fn two_dimensional_indices_are_the_row_major_grid() {
     let src = "main = indices (listArray \
                  (((0, 0), (1, 2))) \
                  [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     assert_eq!(
-        list_cells(&prog, &v),
+        list_cells(&mut prog, &v),
         vec![(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)],
         "the 2-D indices are the row-major grid of the stored bounds"
     );
@@ -699,9 +707,9 @@ fn two_dimensional_indices_are_the_row_major_grid() {
     let shifted = "main = indices (listArray \
                      (((1, 2), (2, 4))) \
                      [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);";
-    let (prog, v) = run(shifted);
+    let (mut prog, v) = run(shifted);
     assert_eq!(
-        list_cells(&prog, &v),
+        list_cells(&mut prog, &v),
         vec![(1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (2, 4)],
         "the stored origin is the first cell"
     );
@@ -715,9 +723,9 @@ fn two_dimensional_assocs_pairs_each_cell_with_its_row_major_element() {
     let src = "main = assocs (listArray \
                  (((0, 0), (1, 2))) \
                  [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     assert_eq!(
-        list_cell_assocs(&prog, &v),
+        list_cell_assocs(&mut prog, &v),
         vec![
             ((0, 0), 10.0),
             ((0, 1), 20.0),
@@ -734,9 +742,9 @@ fn two_dimensional_assocs_pairs_each_cell_with_its_row_major_element() {
     let shifted = "main = assocs (listArray \
                      (((1, 2), (2, 4))) \
                      [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);";
-    let (prog, v) = run(shifted);
+    let (mut prog, v) = run(shifted);
     assert_eq!(
-        list_cell_assocs(&prog, &v),
+        list_cell_assocs(&mut prog, &v),
         vec![
             ((1, 2), 10.0),
             ((1, 3), 20.0),
@@ -755,7 +763,7 @@ fn update_replaces_the_selected_positions_only() {
            [(0, 9.0), (2, 7.0)];",
         bounds(0, 2)
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, 2));
     assert_eq!(values, vec![9.0, 2.0, 7.0]);
@@ -768,7 +776,7 @@ fn accum_folds_into_an_existing_array() {
            [(1, 5.0), (1, 6.0)];",
         bounds(0, 2)
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (values, _) = array_1d(&prog, &v);
     assert_eq!(values, vec![1.0, 13.0, 3.0], "2 + 5 + 6");
 }
@@ -801,17 +809,18 @@ fn ixmap_transposes_a_two_by_three_matrix() {
             .get(bounds_ref)
             .expect("bounds resolve")
             .clone();
-        let (l, u) = pair_values(prog, &bounds);
-        let (l1, l2) = pair_values(prog, &l);
-        let (u1, u2) = pair_values(prog, &u);
+        let (l, u) = pair_values(&prog, &bounds);
+        let (l1, l2) = pair_values(&prog, &l);
+        let (u1, u2) = pair_values(&prog, &u);
         let values: Vec<f64> = elems
             .iter()
-            .map(
-                |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+            .map(|r| {
+                let fr = prog.test_force(*r);
+                match un_double(prog, prog.arena().get(fr).expect("element resolves")) {
                     Some(f) => f,
-                    None => panic!("expected a Double element, got {:?}", prog.arena().get(*r)),
-                },
-            )
+                    None => panic!("expected a Double element, got {:?}", prog.arena().get(fr)),
+                }
+            })
             .collect();
         (
             integral(prog, &l1),
@@ -842,7 +851,7 @@ fn st_new_array_read_write_modify_through_ix_offsets() {
             writeArray a 1 5.0; \
             modifyArray a 2 (\\ x -> x + 10.0); \
             return a });";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, 2));
     assert_eq!(values, vec![1.0, 5.0, 11.0]);
@@ -856,7 +865,7 @@ fn st_read_array_reaches_the_written_element() {
             a <- newArray ((-1, 1)) 0.0; \
             writeArray a 0 42.0; \
             readArray a 0 });";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     assert_double(&prog, &v, 42.0);
 }
 
@@ -866,7 +875,7 @@ fn st_new_list_array_seeds_every_element() {
         "{{-# MODE complete #-}}\nmain = runSTArray (newListArray {} [4.0, 5.0, 6.0]);",
         bounds(0, 2)
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (values, _) = array_1d(&prog, &v);
     assert_eq!(values, vec![4.0, 5.0, 6.0]);
 }
@@ -879,7 +888,7 @@ fn st_new_list_array_pads_a_short_list_with_faulting_holes() {
     // it faults (a fold over `arrayElems` forces every element).
     let arr = format!("runSTArray (newListArray {} [1.0, 2.0])", bounds(0, 2));
     let src = format!("{{-# MODE complete #-}}\nmain = (\\a -> (a ! 0, a ! 1)) ({arr});");
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (c0, c1) = pair_values(&prog, &v);
     assert_double(&prog, &c0, 1.0);
     assert_double(&prog, &c1, 2.0);
@@ -902,7 +911,7 @@ fn st_new_list_array_truncates_a_long_list() {
         "{{-# MODE complete #-}}\nmain = runSTArray (newListArray {} [1.0, 2.0, 3.0, 4.0]);",
         bounds(0, 2)
     );
-    let (prog, v) = run(&src);
+    let (mut prog, v) = run(&src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, 2));
     assert_eq!(values, vec![1.0, 2.0, 3.0], "the extra element is dropped");
@@ -915,7 +924,7 @@ fn st_new_list_array_truncates_extras_past_an_empty_range() {
     // (GHC-faithful — GHC's `newArray# 0# arrEleBottom` writes nothing).
     let src = "{-# MODE complete #-}\n\
         main = runSTArray (newListArray ((0, -1)) [0.0]);";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     let (values, (lo, hi)) = array_1d(&prog, &v);
     assert_eq!((lo, hi), (0, -1));
     assert!(values.is_empty(), "the single element is dropped");
@@ -931,7 +940,7 @@ fn frozen_array_is_immutable_after_the_region_closes() {
                 a <- newListArray ((0, 2)) [1.0, 2.0, 3.0]; \
                 writeArray a 1 99.0; \
                 return a }));";
-    let (prog, v) = run(src);
+    let (mut prog, v) = run(src);
     let (a, b) = pair_values(&prog, &v);
     assert_double(&prog, &a, 99.0);
     assert_double(&prog, &b, 99.0);

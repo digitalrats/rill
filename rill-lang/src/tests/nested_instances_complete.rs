@@ -39,11 +39,11 @@ use common::*;
 /// means a case cannot pass by only being measured in one policy.
 fn both(expr: &str) -> (String, String) {
     let run = |mode: Mode| {
-        let world = eval_mode::<256>("", expr, crate::ffi::ForeignRegistry::new(), mode)
+        let mut world = eval_mode::<256>("", expr, crate::ffi::ForeignRegistry::new(), mode)
             .unwrap_or_else(|e| panic!("run failed under {mode:?}: {e}\nexpr: {expr}"));
         let v = world.result().expect("the run produced no result");
         world
-            .text_of(v)
+            .test_text_of(v)
             .unwrap_or_else(|| panic!("the result is not a String\nmode: {mode:?}\nexpr: {expr}"))
     };
     (run(Mode::RelaxedRT), run(Mode::Complete))

@@ -100,7 +100,7 @@ fn user_recursive_from_still_shadows_prelude_from_in_complete_mode() {
 import Prelude
 import Prelude hiding (from)
 from n = (n + 100.0) : (from (n + 1.0));
-first_two xs = (case (head xs) of { Nothing -> 0.0; Just x -> x }) : ((case (head (tail xs)) of { Nothing -> 0.0; Just x -> x }) : []);
+first_two xs = head xs : (head (tail xs) : []);
 main = do { xs <- fromList (first_two (from 10.0));
     ys <- readAll xs;
     write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" ys)) stdout;
@@ -126,7 +126,7 @@ fn strict_mode_does_not_expose_recursive_prelude_definitions() {
     // of an unbounded lowering recursion (which overflowed the compiler stack
     // when the def was merged in unconditionally).
     let src = r#"{-# MODE realtime #-}
-main = case head (from 1.0) of { Nothing -> 0.0; Just x -> x };"#;
+main = head (from 1.0);"#;
     let err = compile(src, crate::mode::Mode::Complete)
         .err()
         .expect("strict mode must not expose the recursive Prelude `from`");
@@ -142,7 +142,7 @@ fn complete_mode_still_exposes_the_recursive_prelude_from() {
     // Prelude `from` must stay usable there. `head (from 1.0)` forces only the
     // first element of an infinite list.
     let src = r#"{-# MODE complete #-}
-main = do { write (Just (show ((case head (from 1.0) of { Nothing -> 0.0; Just x -> x }) :: Double))) stdout; return () };"#;
+main = do { write (Just (show ((head (from 1.0)) :: Double))) stdout; return () };"#;
     let mut r = crate::ProgramRunner::<f32, 256>::from_source(
         src,
         crate::WorldConfig {
@@ -169,7 +169,7 @@ fn capacity_bound_does_not_count_prelude_definition_bodies() {
 -- program redefines. A second `import Prelude` would replace this edge rather
 -- than add to it, putting `take` back and making the redefinition ambiguous
 -- (§5.6.2 requires the hiding).
-take k xs = if k == 0 then [] else (case (head xs) of {{ Nothing -> 0.0; Just x -> x }}) : (take (k - 1) (tail xs));
+take k xs = if k == 0 then [] else head xs : (take (k - 1) (tail xs));
 main = do {{ xs <- fromList (take {n} (from 1.0)); ys <- readAll xs; write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout; return () }};"#
         );
         let ir = crate::compile_eval::<f32, 256>(&src, "main", crate::mode::Mode::Complete)
@@ -188,7 +188,7 @@ main = do {{ xs <- fromList (take {n} (from 1.0)); ys <- readAll xs; write (Just
         // Same two rules as above: the user `take` needs §5.6.2's `hiding`, and
         // §9 makes `take`'s count an `Int`, so the argument is `{n}` — not
         // `{n}.0`, which GHC rejects with `No instance for Fractional Int`.
-        let decls = r#"import Prelude hiding (take); take k xs = if k == 0 then [] else (case (head xs) of { Nothing -> 0.0; Just x -> x }) : (take (k - 1) (tail xs));"#;
+        let decls = r#"import Prelude hiding (take); take k xs = if k == 0 then [] else head xs : (take (k - 1) (tail xs));"#;
         let expr = format!("length (take {n} (from 1.0))");
         let ir = crate::compile_eval::<f32, 256>(decls, &expr, crate::mode::Mode::Complete)
             .expect("program must compile");

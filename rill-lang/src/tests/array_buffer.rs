@@ -87,9 +87,9 @@ fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
 
 /// The `Double` payloads of the single `List` value output of `src`.
 fn run_elems(src: &str) -> Vec<f64> {
-    let prog = run(src);
+    let mut prog = run(src);
     let start = prog.result().expect("the program produced no result");
-    list_elems(&prog, start)
+    list_elems(&mut prog, start)
         .iter()
         .map(
             |r| match un_double(&prog, prog.arena().get(*r).expect("element resolves")) {
@@ -107,8 +107,9 @@ fn run_elems(src: &str) -> Vec<f64> {
 #[test]
 fn array_from_buffer_is_zero_indexed_over_the_live_block() {
     // The bounds are `(0, len - 1)`: the whole block, no offset.
-    let prog = run("main = bounds (arrayFromBuffer (sine 440.0 0.5 0.0));");
-    let (lo, hi) = pair_values(&prog, &output(&prog));
+    let mut prog = run("main = bounds (arrayFromBuffer (sine 440.0 0.5 0.0));");
+    let out = output(&prog);
+    let (lo, hi) = pair_values(&prog, &out);
     assert_eq!(integral(&prog, &lo), 0, "the first sample is index 0");
     assert_int(&prog, &hi, BLOCK as i64 - 1);
 }
@@ -151,7 +152,8 @@ fn array_from_buffer_indexes_both_bounds_through_the_accessor() {
     let direct = run_buffer("main = sine 440.0 0.5 0.0;");
     let prog = run("main = (\\ b -> ((arrayFromBuffer b) ! 0, \
           (arrayFromBuffer b) ! 255)) (sine 440.0 0.5 0.0);");
-    let (first, last) = pair_values(&prog, &output(&prog));
+    let out = output(&prog);
+    let (first, last) = pair_values(&prog, &out);
     assert_eq!(un_double(&prog, &first), Some(f64::from(direct[0])));
     assert_eq!(un_double(&prog, &last), Some(f64::from(direct[BLOCK - 1])));
 }

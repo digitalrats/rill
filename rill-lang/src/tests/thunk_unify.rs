@@ -44,7 +44,7 @@ fn eager_and_lazy_calls_still_work() {
     // eager: a named function applied to args; lazy: a thunk over a closure.
     let src = r"{-# MODE complete #-}
 id2 = \x -> x;
-main = case (head (id2 [1.0, 2.0])) of { Nothing -> 0.0; Just x -> x };";
+main = head (id2 [1.0, 2.0]);";
     assert_eq!(complete_double(src), 1.0);
 }
 
@@ -55,7 +55,7 @@ fn closure_and_thunk_are_one_variant() {
     // (Compile a program using a lambda + a lazy let to exercise both.)
     let src = r"{-# MODE complete #-}
 id2 = \x -> x;
-main = case (head (let y = id2 [1.0, 2.0] in y)) of { Nothing -> 0.0; Just x -> x };";
+main = head (let y = id2 [1.0, 2.0] in y);";
     assert_eq!(complete_double(src), 1.0);
 }
 
@@ -65,6 +65,6 @@ fn fragment_call_with_record_construction_still_works() {
     // the instruction must not be mis-remapped when base is threaded.
     let src = r"{-# MODE complete #-}
 mk = \x -> (x, x);
-main = case (head (fst (mk [1.0, 2.0]))) of { Nothing -> 0.0; Just x -> x };";
+main = head (fst (mk [1.0, 2.0]));";
     assert_eq!(complete_double(src), 1.0);
 }

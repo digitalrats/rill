@@ -40,9 +40,7 @@ fn runtime_match_on_head_of_filter() {
     // `head (filter ...)` is not statically analyzable; the runtime dispatch
     // must select `Just` and expose its payload.
     assert_eq!(
-        run_float(
-            r"probe = case (head (filter (\x -> x > 1.0) [1.0, 2.0, 3.0])) of { Nothing -> 0.0; Just x -> x; };"
-        ),
+        run_float(r"probe = head (filter (\x -> x > 1.0) [1.0, 2.0, 3.0]);"),
         2.0
     );
 }

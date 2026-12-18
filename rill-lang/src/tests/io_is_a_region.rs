@@ -135,7 +135,16 @@ fn only_the_returned_result_crosses_the_region_boundary() {
                     stack.push(*h);
                     stack.push(*t);
                 }
-                Some(Value::Callable { env, .. }) => stack.push(*env),
+                Some(Value::Callable { env, arg, cell, .. }) => {
+                    stack.push(*env);
+                    if let Some(a) = arg {
+                        stack.push(*a);
+                    }
+                    if let Some(c) = cell {
+                        stack.push(*c);
+                    }
+                }
+                Some(Value::ThunkCell(crate::arena::ThunkState::Forced(r))) => stack.push(*r),
                 Some(Value::Map { pairs }) => {
                     for (k, v) in pairs.clone() {
                         stack.push(k);

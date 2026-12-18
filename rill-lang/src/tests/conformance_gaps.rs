@@ -74,17 +74,17 @@ fn int_of(decls: &str, expr: &str) -> i64 {
 /// `String` is `[Char]` (§6.1.2), so the result is a cons chain — read through
 /// the one conversion rather than by matching an arena variant.
 fn string_of(decls: &str, expr: &str) -> String {
-    let world =
+    let mut world =
         eval_importing(&["Data.Array"], decls, expr).expect("the source must compile and run");
-    out_text(&world)
+    out_text(&mut world)
 }
 
 /// The `Double` payloads of a `List` result — ORDER-sensitive.
 fn list_of(decls: &str, expr: &str) -> Vec<f64> {
-    let world =
+    let mut world =
         eval_importing(&["Data.Array"], decls, expr).expect("the source must compile and run");
     let start = world.result().expect("the program produced no result");
-    list_elems(&world, start)
+    list_elems(&mut world, start)
         .iter()
         .map(|r| {
             let v = world.arena().get(*r).expect("element resolves");
@@ -162,13 +162,13 @@ mod fold_takes_an_operator {
 
     #[test]
     fn fold_with_operator_over_a_generated_range() {
-        // `listRange (0, 3)` = 0,1,2,3 and folding `+` sums them. The seed `0`
+        // `range (0, 3)` = 0,1,2,3 and folding `+` sums them. The seed `0`
         // and the elements are INTEGRAL literals with no context fixing them, so
         // `default (Integer, Double)` takes its FIRST entry. GHC 9.10.3 measures
         // exactly that — the Core is `foldl … (+ $dNum) (IS 0#) …`, an `Integer`.
         // The assertion therefore reads the value integrally instead of pinning
         // the `Int` track.
-        let world = eval_importing(&["Data.Array"], "", "foldl (+) 0 (listRange ((0, 3)))")
+        let world = eval_importing(&["Data.Array"], "", "foldl (+) 0 (range (0, 3))")
             .expect("the source must compile and run");
         assert_eq!(integral(&world, &out_value(&world)), 6);
     }

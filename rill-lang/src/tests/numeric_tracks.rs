@@ -46,8 +46,8 @@ fn int_add_wraps_and_integer_add_is_exact() {
 /// working unchanged after its siblings stop being compiler kernels.
 #[test]
 fn ratio_arithmetic_still_works() {
-    let w = eval("", "show ((1 % 2) + (1 % 3) :: Rational)").unwrap();
-    assert_eq!(out_text(&w), "5 % 6");
+    let mut w = eval("", "show ((1 % 2) + (1 % 3) :: Rational)").unwrap();
+    assert_eq!(out_text(&mut w), "5 % 6");
 }
 
 /// No instance slot is a compiler kernel any more: every method has a body.
@@ -77,15 +77,15 @@ fn every_instance_method_has_a_body() {
 /// uses the post-reduction one.
 #[test]
 fn an_inlined_call_keeps_its_first_argument() {
-    let w = eval("f a b = a;\ng = f \"X\" \"Y\";", "g").unwrap();
-    assert_eq!(out_text(&w), "X");
+    let mut w = eval("f a b = a;\ng = f \"X\" \"Y\";", "g").unwrap();
+    assert_eq!(out_text(&mut w), "X");
 }
 
 /// The same, one arity up — the defect is not specific to two parameters.
 #[test]
 fn an_inlined_call_of_three_keeps_its_first_argument() {
-    let w = eval("f a b c = a;\nh = f \"X\" \"Y\" \"Z\";", "h").unwrap();
-    assert_eq!(out_text(&w), "X");
+    let mut w = eval("f a b c = a;\nh = f \"X\" \"Y\" \"Z\";", "h").unwrap();
+    assert_eq!(out_text(&mut w), "X");
 }
 
 /// The COMPILED body lives beside the source, never in place of it.

@@ -41,9 +41,9 @@ fn error_of(decls: &str, expr: &str) -> CompileError {
 /// `length`/sum are invariant under regrouping and would pass under both the
 /// correct and the incorrect reading.
 fn list_of(decls: &str, expr: &str) -> Vec<f64> {
-    let world = eval(decls, expr).expect("the source must compile and run");
+    let mut world = eval(decls, expr).expect("the source must compile and run");
     let start = world.result().expect("the program produced no result");
-    list_elems(&world, start)
+    list_elems(&mut world, start)
         .iter()
         .map(|r| {
             let v = world.arena().get(*r).expect("element resolves");

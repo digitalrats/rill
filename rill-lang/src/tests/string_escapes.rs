@@ -24,14 +24,14 @@ fn a_string_escape_is_one_character() {
         (r#""a\"b""#, "a\"b"),
         (r#""abc""#, "abc"),
     ] {
-        let world = eval("", src).unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
+        let mut world = eval("", src).unwrap_or_else(|e| panic!("`{src}` must compile: {e}"));
         assert_eq!(
-            out_text(&world),
+            out_text(&mut world),
             want,
             "`{src}` must render {:?} ({} char(s)), got {:?}",
             want,
             want.chars().count(),
-            out_text(&world)
+            out_text(&mut world)
         );
     }
 }
@@ -45,17 +45,17 @@ fn a_string_escape_is_one_character() {
 #[test]
 fn a_string_escape_matches_its_char_literal() {
     // `"\n"` is ONE character, so two of them concatenate to TWO.
-    let world = eval("", r#""\n" ++ "\t""#).unwrap();
-    let escaped = out_text(&world);
+    let mut world = eval("", r#""\n" ++ "\t""#).unwrap();
+    let escaped = out_text(&mut world);
     assert_eq!(
         escaped.chars().count(),
         2,
         "two one-character escapes concatenate to two characters, got {escaped:?}"
     );
     // And a Char-typed escape builds the same one-character string.
-    let world = eval("", r#"('\n' : []) ++ ('\t' : [])"#).unwrap();
+    let mut world = eval("", r#"('\n' : []) ++ ('\t' : [])"#).unwrap();
     assert_eq!(
-        out_text(&world),
+        out_text(&mut world),
         escaped,
         "`'\\n' : []` and `\"\\n\"` are the same one-character string"
     );

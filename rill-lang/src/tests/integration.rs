@@ -19,11 +19,11 @@ fn run_values(src: &str) -> Vec<f64> {
         _ => (src.trim().trim_end_matches(';'), "probe"),
     };
     let ffi = ForeignRegistry::<f32>::new();
-    let prog =
+    let mut prog =
         eval_with(decls, expr, ffi).unwrap_or_else(|e| panic!("run failed: {e}\nsrc:\n{src}"));
     let v = prog.result().expect("the run must produce a single result");
     match prog.arena().get(v).unwrap() {
-        _ => list_elems(&prog, v)
+        _ => list_elems(&mut prog, v)
             .iter()
             .map(|r| {
                 let v = prog.arena().get(*r).unwrap();

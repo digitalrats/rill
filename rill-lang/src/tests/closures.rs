@@ -99,10 +99,10 @@ fn a_projection_survives_capture() {
     // Nothing EXTRACTS a field eagerly: `ValueMatch` is gone, so the only way a
     // field reaches a register is the projection asserted above.
 
-    let prog =
+    let mut prog =
         run(r"g p = map (\_ -> case p of { (a, _) -> a }) [1.0, 2.0]; main = g ((4.0, 5.0))");
     let start = prog.result().expect("the program produced no result");
-    let elems: Vec<f64> = list_elems(&prog, start)
+    let elems: Vec<f64> = list_elems(&mut prog, start)
         .iter()
         .map(|r| match prog.arena().get(*r) {
             other => {
@@ -326,9 +326,9 @@ fn a_parameter_binds_as_a_plain_local() {
         "a parameter is not a field: nothing may be projected out of it"
     );
     // And it still behaves: `map twice [1,2]` is `[2,4]`.
-    let prog = run(r"twice x = x + x; main = map twice [1.0, 2.0]");
+    let mut prog = run(r"twice x = x + x; main = map twice [1.0, 2.0]");
     let start = prog.result().expect("a result");
-    let elems: Vec<f64> = list_elems(&prog, start)
+    let elems: Vec<f64> = list_elems(&mut prog, start)
         .iter()
         .map(|r| match prog.arena().get(*r) {
             other => {

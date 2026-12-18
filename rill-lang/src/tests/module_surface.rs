@@ -84,9 +84,9 @@ fn a_representation_constructor_is_not_visible_to_a_program() {
 /// working across the same chain.
 #[test]
 fn an_instance_stays_transitive_over_the_import_chain() {
-    let world = eval("", r#"show (1 :: Int)"#).expect("`show (1 :: Int)` must compile");
+    let mut world = eval("", r#"show (1 :: Int)"#).expect("`show (1 :: Int)` must compile");
     assert_eq!(
-        out_text(&world),
+        out_text(&mut world),
         "1",
         "§5.4 keeps instances transitive: the body of `Show Int` lives in the \
          prelude and calls a `Compiler` primitive"

@@ -18,8 +18,8 @@ mod common;
 use common::*;
 
 fn shown(src: &str) -> String {
-    let world = eval("", src).expect("must compile and run");
-    out_text(&world)
+    let mut world = eval("", src).expect("must compile and run");
+    out_text(&mut world)
 }
 
 /// The transformer works on a ratio the user BUILT, not on a literal payload.

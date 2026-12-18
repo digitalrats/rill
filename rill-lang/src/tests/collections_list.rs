@@ -29,7 +29,7 @@ fn list_literal_length_and_head() {
 
 #[test]
 fn cons_builds_list_and_head_is_maybe() {
-    let prog = run(r"probe = case (head (1.0 : [])) of { Nothing -> 0.0; Just x -> x; };");
+    let prog = run(r"probe = head (1.0 : []);");
     let v = prog.result().unwrap();
     let value = prog.arena().get(v).unwrap().clone();
     assert_double(&prog, &value, 1.0);
@@ -70,14 +70,9 @@ fn cons_prepends_new_head() {
     // leave the old head 1.0 first.
     let prog = run("probe = head (9.0 : (1.0 : []));");
     let v = prog.result().unwrap();
-    // `Just` is tag 1: §6.1.8 declares `data Maybe a = Nothing | Just a`, and
-    // the tag is the declaration index (§4.2.1).
-    match prog.arena().get(v).unwrap() {
-        crate::arena::Value::Sum(1, payload) => {
-            assert_double(&prog, &prog.arena().get(payload[0]).unwrap(), 9.0);
-        }
-        other => panic!("expected Just 9.0, got {other:?}"),
-    }
+    // Haskell 2010 §9.1: `head :: [a] -> a` — the element itself, not a Maybe.
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 9.0);
 }
 
 #[test]
@@ -102,17 +97,8 @@ fn colon_cons_chains_right_associatively() {
     // list)). Head must be the first element.
     let prog = run("probe = head (1.0 : 2.0 : 3.0 : []);");
     let v = prog.result().unwrap();
-    // `Just` is tag 1 (§6.1.8 declaration order).
-    match prog.arena().get(v).unwrap() {
-        crate::arena::Value::Sum(1, payload) => {
-            assert_eq!(
-                un_double(&prog, prog.arena().get(payload[0]).unwrap()),
-                Some(1.0),
-                "head of a chain : must be the first element"
-            );
-        }
-        other => panic!("expected Just 1.0, got {other:?}"),
-    }
+    let value = prog.arena().get(v).unwrap().clone();
+    assert_double(&prog, &value, 1.0);
 }
 
 #[test]
@@ -298,9 +284,7 @@ fn match_over_non_analyzable_scrutinee_dispatches_at_runtime() {
     // `head (filter ...)` is not statically analyzable — the runtime dispatch
     // must select `Just` and expose its payload (regression for the old
     // static-only behavior which rejected it).
-    let prog = run(
-        r"probe = case (head (filter (\x -> x > 1.0) [1.0, 2.0, 3.0])) of { Nothing -> 0.0; Just x -> x; };",
-    );
+    let prog = run(r"probe = head (filter (\x -> x > 1.0) [1.0, 2.0, 3.0]);");
     let v = prog.result().unwrap();
     let value = prog.arena().get(v).unwrap().clone();
     assert_double(&prog, &value, 2.0);
