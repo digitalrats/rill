@@ -11,7 +11,7 @@ use rill_core::math::Transcendental;
 
 use crate::arena::{ArenaRef, ThunkState, Value};
 use crate::backend::stg::ir::{CoreProgram, CtorKind, FuncId, Prim};
-use crate::backend::stg::runtime::{PrimResult, PrimState};
+use crate::backend::stg::runtime::PrimResult;
 use crate::ir::Fault;
 use crate::vm::Vm;
 
@@ -19,6 +19,15 @@ use crate::vm::Vm;
 pub(crate) enum CallbackState {
     /// A primitive whose callback needs no extra state.
     Simple,
+}
+
+impl CallbackState {
+    /// Release any arena claims owned by this continuation payload.
+    pub(crate) fn release<T: Transcendental, const BUF: usize>(&mut self, _vm: &mut Vm<T, BUF>) {
+        match self {
+            CallbackState::Simple => {}
+        }
+    }
 }
 
 /// The result of allocating a constructor value.
@@ -796,6 +805,7 @@ pub(crate) fn run<T: Transcendental, const BUF: usize>(
 ) -> PrimResult {
     let _ = prog;
     match prim {
+        Prim::LazyCons => run_ctor(prog, vm, CtorKind::LazyCons, args),
         Prim::AddInt | Prim::SubInt | Prim::MulInt => {
             let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
                 return PrimResult::Fault(Fault::User {

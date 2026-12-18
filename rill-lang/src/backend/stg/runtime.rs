@@ -25,60 +25,24 @@ pub(crate) enum PrimResult {
     /// machine performs the application and delivers the result back to the
     /// resumable state.
     Callback {
-        /// The callable to apply.
+        /// The callable to apply (owned claim).
         callee: ArenaRef,
-        /// The argument to apply it to, if any.
+        /// The argument to apply it to, if any (owned claim).
         arg: Option<ArenaRef>,
+        /// Continuation state, or `None` to reuse the current one.
+        state: Option<prim::CallbackState>,
+    },
+    /// The operation needs an arena value forced to WHNF before it can
+    /// continue; the machine forces it through its explicit frames and delivers
+    /// the result back to the resumable state.
+    Force {
+        /// The value to force (owned claim).
+        value: ArenaRef,
+        /// Continuation state, or `None` to reuse the current one.
+        state: Option<prim::CallbackState>,
     },
     /// The operation failed with a language fault.
     Fault(Fault),
-}
-
-/// The resumable state of a primitive that invoked a language callback.
-///
-/// `Ready` holds the primitive and its already-evaluated arguments. A callback
-/// primitive replaces it with an iteration state that knows where it is in its
-/// loop; when the callback result arrives, [`Self::resume`] continues the loop
-/// and may return another `Callback` or the final `Value`.
-pub(crate) enum PrimState {
-    /// The operation has not started or has no pending callback.
-    Ready {
-        /// The primitive to run.
-        prim: Prim,
-        /// Its argument values (borrowed for the duration of the call).
-        args: Vec<ArenaRef>,
-    },
-    /// A primitive waiting for one callback result.
-    Waiting {
-        /// The primitive kind that is waiting.
-        prim: Prim,
-        /// Opaque continuation payload owned by the primitive's implementation.
-        payload: prim::CallbackState,
-    },
-}
-
-impl PrimState {
-    /// Start a primitive call.
-    pub(crate) fn begin(prim: Prim, args: Vec<ArenaRef>) -> Self {
-        PrimState::Ready { prim, args }
-    }
-
-    /// Resume the primitive with the result of its pending callback.
-    pub(crate) fn resume<T: Transcendental, const BUF: usize>(
-        &mut self,
-        prog: &CoreProgram,
-        vm: &mut Vm<T, BUF>,
-        result: ArenaRef,
-    ) -> PrimResult {
-        match self {
-            PrimState::Waiting { prim, payload } => {
-                prim::resume_callback(prog, vm, prim, payload, result)
-            }
-            PrimState::Ready { prim, .. } => PrimResult::Fault(Fault::User {
-                message: format!("primitive {:?} resumed without a pending callback", prim),
-            }),
-        }
-    }
 }
 
 /// Run one primitive operation with its evaluated argument values.
@@ -107,6 +71,8 @@ pub(crate) fn demand_mask(func: &FuncDef) -> Vec<bool> {
         }
         FuncKind::Ctor(CtorKind::Sum(_)) => vec![false; func.arity],
         FuncKind::Closure { .. } => vec![false; func.arity],
+        // `:` is a constructor: it must not force its tail (or its head).
+        FuncKind::Prim(Prim::LazyCons) => vec![false; func.arity],
         FuncKind::Prim(_) | FuncKind::Host { .. } => vec![true; func.arity],
     }
 }
@@ -207,7 +173,11 @@ pub(crate) fn apply_callable<T: Transcendental, const BUF: usize>(
                         };
                     }
                     let _ = fragment;
-                    PrimResult::Callback { callee, arg }
+                    PrimResult::Callback {
+                        callee,
+                        arg,
+                        state: None,
+                    }
                 }
                 FuncKind::Prim(p) => {
                     if fields.len() < def.arity {

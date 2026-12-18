@@ -130,15 +130,17 @@ pub(crate) fn materialize<T: Transcendental, const BUF: usize>(
     r: ArenaRef,
 ) -> Result<MaterializedValue<T>, crate::ir::Fault> {
     let head = crate::backend::stg::machine::force_for_materialize(prog, vm, r)?;
-    let out = materialize_ref(vm, head)?;
+    let out = materialize_ref(prog, vm, head)?;
     if head != r {
         vm.heap.arena.drop_ref(head);
     }
     Ok(out)
 }
 
-/// Materialize an already-WHNF live arena ref into an owned value.
+/// Materialize a live arena ref into an owned value, forcing every visited
+/// node (including lazy cons tails) to WHNF through the machine.
 pub(crate) fn materialize_ref<T: Transcendental, const BUF: usize>(
+    prog: &crate::backend::stg::ir::CoreProgram,
     vm: &mut crate::vm::Vm<T, BUF>,
     r: ArenaRef,
 ) -> Result<MaterializedValue<T>, crate::ir::Fault> {
@@ -181,11 +183,20 @@ pub(crate) fn materialize_ref<T: Transcendental, const BUF: usize>(
         slots.len() - 1
     };
     let root_slot = alloc_slot(&mut slots);
+    let mut extra_drops: Vec<ArenaRef> = Vec::new();
     let mut tasks: Vec<Task> = vec![Task::Visit { r, slot: root_slot }];
     while let Some(task) = tasks.pop() {
         match task {
             Task::Visit { r, slot } => {
-                let v = vm.heap.arena.get(r).cloned();
+                // Force the node to WHNF: a lazy cons tail (or suspended
+                // field) is a thunk whose body builds the next constructor.
+                let head = crate::backend::stg::machine::force_for_materialize(prog, vm, r)?;
+                let v = vm.heap.arena.get(head).cloned();
+                if head != r {
+                    // The forced head is owned by the thunk memo cell as well
+                    // as this claim; release our claim when the visit ends.
+                    extra_drops.push(head);
+                }
                 match v {
                     Some(Value::IntHash(i)) => {
                         slots[slot] = Some(MaterializedValue::IntHash(i));
@@ -395,6 +406,9 @@ pub(crate) fn materialize_ref<T: Transcendental, const BUF: usize>(
                 slots[slot] = Some(MaterializedValue::Set(elems));
             }
         }
+    }
+    for r in extra_drops {
+        vm.heap.arena.drop_ref(r);
     }
     Ok(slots[root_slot].take().expect("root materialized"))
 }
