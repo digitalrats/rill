@@ -189,9 +189,9 @@ pub fn field_ref(
     ir: &crate::ir::Ir,
     r: crate::arena::ArenaRef,
 ) -> crate::arena::ArenaRef {
-    let mut drops = std::mem::take(&mut world.drops_scratch);
+    let mut drops = std::mem::take(&mut world.machine.drops_scratch);
     let head = crate::backend::interp::force(ir, world, r, &mut drops);
-    world.drops_scratch = drops;
+    world.machine.drops_scratch = drops;
     head
 }
 
@@ -200,14 +200,14 @@ pub fn field_value(
     ir: &crate::ir::Ir,
     r: crate::arena::ArenaRef,
 ) -> crate::arena::Value32 {
-    let mut drops = std::mem::take(&mut world.drops_scratch);
+    let mut drops = std::mem::take(&mut world.machine.drops_scratch);
     let head = crate::backend::interp::force(ir, world, r, &mut drops);
     let v = world
         .arena()
         .get(head)
         .cloned()
         .expect("forced field is live");
-    world.drops_scratch = drops;
+    world.machine.drops_scratch = drops;
     v
 }
 

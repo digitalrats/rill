@@ -274,6 +274,134 @@ impl<T: Transcendental> Default for WorldConfig<T> {
     }
 }
 
+/// The memory manager of one world: arena, page source, sample buffer pool,
+/// ST regions and their cell tables.
+///
+/// Kept SEPARATE from [`WorldState`]: allocation is an ambient side effect of
+/// execution (like a heap), not part of the external-world state threaded by
+/// `IO`. `WorldState` embeds one as `heap`.
+pub(crate) struct Heap<T: Transcendental, const BUF: usize> {
+    /// The world's ONE byte source. Every paged consumer carves from it: the
+    /// value arena's slot pages now, the sample buffers and the payload pool as
+    /// they are converted. A world that carves nothing owns an empty source.
+    pub(crate) pages: std::rc::Rc<std::cell::UnsafeCell<rill_core::memory::PageSource>>,
+    /// Value arena (fixed capacity from IR), carved from [`Self::pages`].
+    pub(crate) arena: Arena<Value<T>>,
+    /// One `RegionHandle<T>` per buffer value, each carved at length `BUF` from
+    /// the page pool. Mutation is in-place via `with_data_mut`.
+    pub(crate) page_pool: rill_core::memory::PagePool<T>,
+    /// Current tick's processing length (the external output slice length),
+    /// stored so whole-buffer value ops operate on exactly `n` samples.
+    pub(crate) block_len: usize,
+    /// Runtime ST regions, one per `runST` currently executing.
+    pub(crate) regions: Vec<RegionState>,
+    /// The id of each open region, parallel to [`Self::regions`].
+    pub(crate) region_ids: Vec<u32>,
+    /// The ONE `World` token this world owns, allocated on first use.
+    pub(crate) world_token: Option<crate::arena::ArenaRef>,
+    /// The next region id to hand out. Only grows.
+    pub(crate) next_region: u32,
+    /// The ST cell table.
+    pub(crate) st_cells: Vec<Option<StCell>>,
+}
+
+impl<T: Transcendental, const BUF: usize> Heap<T, BUF> {
+    fn new(page_limit_bytes: usize) -> Self {
+        Self {
+            pages: std::rc::Rc::new(std::cell::UnsafeCell::new(
+                rill_core::memory::PageSource::with_limit(page_limit_bytes),
+            )),
+            arena: Arena::with_capacity(0),
+            page_pool: rill_core::memory::PagePool::new(
+                std::rc::Rc::new(std::cell::UnsafeCell::new(
+                    rill_core::memory::PageSource::new(),
+                )),
+                0,
+            ),
+            block_len: 0,
+            regions: Vec::new(),
+            region_ids: Vec::new(),
+            world_token: None,
+            next_region: 0,
+            st_cells: Vec::new(),
+        }
+    }
+
+    /// Access to the value arena, for inspecting output values.
+    pub fn arena(&self) -> &Arena<Value<T>> {
+        &self.arena
+    }
+
+    /// Mutable access to the value arena.
+    pub fn arena_mut(&mut self) -> &mut Arena<Value<T>> {
+        &mut self.arena
+    }
+
+    /// `(next_region, open_regions)` — diagnostics for per-region tests.
+    pub fn region_counters(&self) -> (u32, usize) {
+        (self.next_region, self.regions.len())
+    }
+
+    /// The region with this id, if it is still open.
+    pub(crate) fn region_mut(&mut self, id: u32) -> Option<&mut RegionState> {
+        self.region_ids
+            .iter()
+            .position(|&r| r == id)
+            .and_then(|i| self.regions.get_mut(i))
+    }
+
+    /// Copy the samples of a whole-buffer value into `dst`.
+    pub fn copy_buffer(&self, r: crate::arena::ArenaRef, dst: &mut [T]) -> bool {
+        let Some(Value::Buffer(handle)) = self.arena.get(r) else {
+            return false;
+        };
+        let n = dst.len().min(self.block_len);
+        handle.with_data(|b| dst[..n].copy_from_slice(&b[..n]));
+        true
+    }
+
+    /// Release one arena claim.
+    pub fn drop_ref(&mut self, r: crate::arena::ArenaRef) {
+        self.arena.drop_ref(r);
+    }
+}
+
+/// The execution state of the value-track machine: registers, capture cells,
+/// deferred drops, the latched fault, and the explicit frame stack.
+///
+/// This is NOT part of [`WorldState`]'s external-world state — it belongs to a
+/// single evaluation of `main` as a value. It is kept as a separate struct so
+/// the machine can be driven without touching the world's I/O state.
+#[derive(Default)]
+pub(crate) struct Machine {
+    /// Per-run value registers: the program's own registers followed by the
+    /// pre-allocated call scratch (see [`Self::value_regs_top`]).
+    pub(crate) value_regs: Vec<Option<crate::arena::ArenaRef>>,
+    /// Watermark for the pre-allocated call scratch.
+    pub(crate) value_regs_top: usize,
+    /// Shared capture-cell store for function fragments.
+    pub(crate) frag_cells: Vec<crate::arena::ArenaRef>,
+    /// Base index of the currently-executing fragment's capture cells.
+    pub(crate) frag_cells_base: usize,
+    /// Shared deferred-drop scratch.
+    pub(crate) drops_scratch: Vec<crate::arena::ArenaRef>,
+    /// Runtime value-track error (capacity overflow / latched fault).
+    pub(crate) value_error: Option<ProcessError>,
+    /// A `retry` was reached inside the transaction currently running.
+    pub(crate) retry_pending: bool,
+}
+
+impl Machine {
+    pub(crate) fn layout(&mut self, ir: &Ir) {
+        self.value_regs = vec![None; ir.num_value_regs + ir.max_call_regs];
+        self.value_regs_top = 0;
+        self.frag_cells = Vec::with_capacity(max_frag_cells(ir));
+        self.frag_cells_base = 0;
+        self.drops_scratch = Vec::with_capacity(max_drops(ir));
+        self.value_error = None;
+    }
+}
+
 /// The runtime realization of `realWorld`: **all** mutable runtime state.
 ///
 /// `main : IO ()` threads the opaque `World` token for ordering only; the state
@@ -297,25 +425,9 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     pub stdout: Vec<String>,
     /// Lines written to `stderr`, in program order.
     pub stderr: Vec<String>,
-    /// Delay lines: region-backed ring buffers, one per `@` site.
-    /// Module-level buffer table: one
-    /// One `RegionHandle<T>` per buffer value, each carved at length `BUF`
-    /// from the world's page pool. Mutation is in-place via `with_data_mut`.
-    pub(crate) page_pool: rill_core::memory::PagePool<T>,
-    /// Current tick's processing length (the external output slice length),
-    /// stored so whole-buffer value ops operate on exactly `n` samples.
-    pub(crate) block_len: usize,
     /// Live built-in instances, GROWING as the program executes.
-    ///
-    /// A `Value::Builtin { instance }` handle indexes this table. Nothing is
-    /// built at seat: an algorithm comes into existence where the program
-    /// needs it, so an unreached call site constructs nothing.
     pub(crate) builtins: Vec<Option<BuiltinInst<T>>>,
-    /// The world's parameter store: `sample_rate` (the field owns `?sample_rate`)
-    /// plus the named parameter map. Addressed **by name** only —
-    /// [`set_param`](Self::set_param) writes here, [`param`](Self::param) reads
-    /// here, and the value track resolves its IR parameter declarations to
-    /// these names at run time.
+    /// The world's parameter store: `sample_rate` plus the named parameter map.
     pub params: rill_core::Params,
     /// Dirty flags: true when a parameter was changed since the last push to
     /// the bound built-in. Parallel to [`Ir::params`](crate::ir::Ir::params).
@@ -324,66 +436,17 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// seat.
     pub(crate) params_meta: Vec<ParamDef>,
     /// Name → index into [`Self::params_meta`] / [`Self::params_dirty`], built
-    /// at seat. The runtime store is the name-keyed [`Self::params`]; this only
-    /// maps a declared name back to its IR declaration (for the range clamp and
-    /// the built-in push dirt).
+    /// at seat.
     pub(crate) param_names: HashMap<String, usize>,
-    /// The world's ONE byte source. Every paged consumer carves from it: the
-    /// value arena's slot pages now, the sample buffers and the payload pool as
-    /// they are converted. A world that carves nothing owns an empty source.
-    pub(crate) pages: std::rc::Rc<std::cell::UnsafeCell<rill_core::memory::PageSource>>,
-    /// Value arena (fixed capacity from IR), carved from [`Self::pages`].
-    pub(crate) arena: Arena<Value<T>>,
-    /// Per-tick value registers. The store is pre-sized to
-    /// `ir.num_value_regs + ir.max_call_regs`: the leading `num_value_regs`
-    /// slots are the program's own registers, the tail is the pre-allocated
-    /// function-call scratch that [`run_call`](crate::backend::interp::run_call)
-    /// borrows per dispatch (see [`Self::value_regs_top`]). No reallocation on
-    /// the RT path.
-    pub(crate) value_regs: Vec<Option<crate::arena::ArenaRef>>,
-    /// Watermark for the pre-allocated call scratch: the index one past the
-    /// last occupied value register. Equals `ir.num_value_regs` outside a
-    /// fragment dispatch and grows into the pre-allocated tail for the
-    /// duration of each (possibly nested) call.
-    pub(crate) value_regs_top: usize,
-    /// Shared capture-cell store for function fragments (see
-    /// [`run_call`](crate::backend::interp::run_call)). Each dispatch
-    /// appends its env-field capture cells at the current top; the fragment's
-    /// `ValueReadCell { cell: i }` capture reads resolve to
-    /// `frag_cells[frag_cells_base + i]` while a frame is active. Pre-sized at
-    /// construction to the build-time cell bound so the RT path never
-    /// reallocates.
-    pub(crate) frag_cells: Vec<crate::arena::ArenaRef>,
-    /// Base index of the currently-executing fragment's capture cells in
-    /// [`Self::frag_cells`]; equals `frag_cells.len()` outside a dispatch.
-    pub(crate) frag_cells_base: usize,
-    /// Shared deferred-drop scratch: arena refs queued by value instructions
-    /// and released at a well-defined point (end of the value track, end of a
-    /// fragment dispatch). Pre-sized at construction; used as a stack (nested
-    /// dispatches append above the caller's mark and drain on return).
-    pub(crate) drops_scratch: Vec<crate::arena::ArenaRef>,
+    /// The memory manager: arena, page source, buffer pool, ST regions.
+    pub(crate) heap: Heap<T, BUF>,
+    /// The execution state of the value-track machine.
+    pub(crate) machine: Machine,
     /// The run's terminal register: the result of executing the program's
-    /// entry fragment once. Set at run end by
-    /// [`exec_entry`](crate::backend::interp::exec_entry) (see
-    /// [`result`](Self::result)); released at the start of the next run and by
-    /// [`reset`](Self::reset).
+    /// entry fragment once.
     pub(crate) main: Option<crate::arena::ArenaRef>,
-    /// The `IO` action's PAYLOAD, owned past the run (Haskell 2010 §5.1
-    /// discards it; an embedded host may want it). Taken while the payload was
-    /// alive inside the IO region, so it is a real owner and not a recycled
-    /// slot.
+    /// The `IO` action's PAYLOAD, owned past the run.
     pub(crate) io_result: Option<crate::arena::ArenaRef>,
-    /// Runtime value-track error (capacity overflow), set by a collection op
-    /// and consumed at the end of the value phase. Cleared each tick.
-    pub(crate) value_error: Option<ProcessError>,
-    /// A `retry` was reached inside the transaction currently running.
-    ///
-    /// `retry` cannot return normally: GHC makes it a PRIMITIVE that never
-    /// returns to its continuation (`retry#`), so `retry >> m` never runs `m`.
-    /// An interpreter has no such primitive, so the flag is the equivalent: the
-    /// producing instruction raises it, and the block walker stops at the end of
-    /// that instruction, which is exactly "the continuation is not run".
-    pub(crate) retry_pending: bool,
     /// The transaction attempt in progress, if any.
     ///
     /// `atomically` installs a log before running the body and takes it back on
@@ -398,30 +461,6 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// queue holds its OWN claim on the action's arena ref, so the region that
     /// forked cannot release it when it exits — the fork outlives its parent.
     pub(crate) forked: Vec<crate::arena::ArenaRef>,
-    /// Runtime ST regions, one per `runST` currently executing. `runST` pushes
-    /// a region on entry and pops it on exit (regions nest LIFO); the region
-    /// token threaded through the region's `ST` computation is
-    /// `Value::Opaque(region id)`.
-    pub(crate) regions: Vec<RegionState>,
-    /// The id of each open region, parallel to [`Self::regions`].
-    pub(crate) region_ids: Vec<u32>,
-    /// The ONE `World` token this world owns, allocated on first use.
-    ///
-    /// `World` is the ARENA ITSELF — GHC measures `State# RealWorld ::
-    /// ZeroBitType` (zero bits, and nothing at the value level accepts one) —
-    /// so a token must not be a per-action heap node. Every `IO` application
-    /// nevertheless threads a value through the erased newtype body, so the
-    /// world keeps exactly ONE slot and every action borrows it. Measured
-    /// before: one `Opaque` slot per run; after: one per world.
-    pub(crate) world_token: Option<crate::arena::ArenaRef>,
-    /// The next region id to hand out. Only grows, so a released region's id is
-    /// never reused and a stale token cannot alias a later region.
-    pub(crate) next_region: u32,
-    /// The ST cell table. An `STRef`/`STArray` handle is a `Value::Opaque`
-    /// whose payload is an index into this table; a region owns the ids it
-    /// allocated and releases them on exit, so the table is truncated back
-    /// after each region and never grows across ticks.
-    pub(crate) st_cells: Vec<Option<StCell>>,
 }
 
 impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
@@ -454,40 +493,17 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             ],
             stdout: Vec::new(),
             stderr: Vec::new(),
-            // Rebuilt by `seat` at the IR's buffer count; this zero-length
-            // pool only serves the degenerate zero-program world.
-            page_pool: rill_core::memory::PagePool::new(
-                std::rc::Rc::new(std::cell::UnsafeCell::new(
-                    rill_core::memory::PageSource::new(),
-                )),
-                0,
-            ),
-            block_len: 0,
             builtins: Vec::new(),
             params,
             params_dirty: Vec::new(),
             params_meta: Vec::new(),
             param_names: HashMap::new(),
-            pages: std::rc::Rc::new(std::cell::UnsafeCell::new(
-                rill_core::memory::PageSource::with_limit(page_limit_bytes),
-            )),
-            arena: Arena::with_capacity(0),
-            value_regs: Vec::new(),
-            value_regs_top: 0,
-            frag_cells: Vec::new(),
-            frag_cells_base: 0,
-            drops_scratch: Vec::new(),
+            heap: Heap::new(page_limit_bytes),
+            machine: Machine::default(),
             main: None,
             io_result: None,
-            value_error: None,
-            retry_pending: false,
             tx: None,
             forked: Vec::new(),
-            regions: Vec::new(),
-            region_ids: Vec::new(),
-            world_token: None,
-            next_region: 0,
-            st_cells: Vec::new(),
         }
     }
 
@@ -500,12 +516,12 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// (`ir.num_value_regs`) plus the function-call scratch
     /// (`ir.max_call_regs`). Exposed for layout inspection (tests, tooling).
     pub fn value_regs_len(&self) -> usize {
-        self.value_regs.len()
+        self.machine.value_regs.len()
     }
 
     /// Number of program-level signal buffers (`ir.num_buffers`).
     pub fn buffer_pages(&self) -> usize {
-        self.page_pool.capacity()
+        self.heap.page_pool.capacity()
     }
 
     /// Seat this world for `ir`: assemble every structural table the program
@@ -544,7 +560,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // EMPTY: a page is taken by the constructor that builds a buffer. It is
         // installed before the factories run because a factory may want a page
         // of its own; a failed seat then leaves an empty pool, not a broken one.
-        self.page_pool = self.alloc_page_budget(ir);
+        self.heap.page_pool = self.alloc_page_budget(ir);
         // Built-in instances are NOT built here: an instance is created by
         // execution (`ValueCreateBuiltin`), where the program needs it. A re-seat
         // starts from an EMPTY table so the coming run builds its own.
@@ -560,28 +576,15 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // seat/run belong to the arena replaced below, so the bookkeeping is
         // cleared wholesale instead of ref-by-ref.
         self.main = None;
-        self.value_error = None;
-        self.value_regs = vec![None; ir.num_value_regs + ir.max_call_regs];
-        // The watermark outside a run belongs to no body, so it sits at 0: a
-        // nested call frame starts at the BOTTOM until a track claims its own
-        // slots. Parking it at `ir.num_value_regs` described a frame nobody was
-        // executing.
-        self.value_regs_top = 0;
-        self.frag_cells = Vec::with_capacity(max_frag_cells(ir));
-        self.frag_cells_base = 0;
-        // Spill slots are frame-local, so a re-seat starts with none. Sized
-        // like `frag_cells`: the sum over fragments is a strict bound on how
-        // many can be live at once (one frame per fragment, recursion is
-        // rejected), so the RT path never reallocates here either.
-        self.drops_scratch = Vec::with_capacity(max_drops(ir));
-        self.regions.clear();
-        self.region_ids.clear();
+        self.machine.layout(ir);
+        self.heap.regions.clear();
+        self.heap.region_ids.clear();
         // The ONE world token is this world's, not a run's: it survives a
         // re-seat. Dropping it here would re-allocate (and leak) on the next
         // run; the run-end cleanup already frees everything it allocated.
-        self.next_region = 0;
-        self.st_cells.clear();
-        self.block_len = 0;
+        self.heap.next_region = 0;
+        self.heap.st_cells.clear();
+        self.heap.block_len = 0;
         // Parameter declarations come from the IR; the VALUES live in the
         // world's name-addressed bag and are seeded **absent-only**, so a
         // caller's pre-seed (world creation or `set_param` before seat) is the
@@ -637,10 +640,12 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // returns a page (logical slot indices map to pages by shift); an `ST`
         // region's `drop_ref` recycles SLOTS, which is unaffected.
         let growable = self.config.growable || ir.suspends_calls();
-        let mut arena =
-            Arena::with_source(ir.value_state.capacity, std::rc::Rc::clone(&self.pages));
+        let mut arena = Arena::with_source(
+            ir.value_state.capacity,
+            std::rc::Rc::clone(&self.heap.pages),
+        );
         arena.pool = BufferPool::new(ir.value_state.buffer_budget, growable);
-        self.arena = arena;
+        self.heap.arena = arena;
         Ok(())
     }
 
@@ -653,7 +658,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // A buffer page is taken by the CONSTRUCTOR that builds the buffer, so
         // seating pre-carves nothing. The pool shares the world's ONE page
         // source, which is also what the arena carves from.
-        PagePool::new(std::rc::Rc::clone(&self.pages), BUF)
+        PagePool::new(std::rc::Rc::clone(&self.heap.pages), BUF)
     }
 }
 
@@ -847,20 +852,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// `next_region` only grows, so a released region's id is never handed out
     /// again; `open_regions` must be 0 after a run.
     pub fn region_counters(&self) -> (u32, usize) {
-        (self.next_region, self.regions.len())
-    }
-
-    /// The region with this id, if it is still open.
-    ///
-    /// Lookup is by ID, not by stack depth: two regions may be live at once, so
-    /// "the innermost" is not the answer to "the region holding this token".
-    pub(crate) fn region_mut(&mut self, id: u32) -> Option<&mut RegionState> {
-        // Regions are few and shallow; a linear scan keeps the order readable
-        // and avoids a second index to keep in step.
-        self.region_ids
-            .iter()
-            .position(|&r| r == id)
-            .and_then(|i| self.regions.get_mut(i))
+        self.heap.region_counters()
     }
 
     /// Create the built-in described by `recipe` and return its table index.
@@ -881,14 +873,14 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             recipe,
             self.config.ffi.as_ref(),
             sample_rate,
-            Some(&mut self.page_pool),
+            Some(&mut self.heap.page_pool),
         )?;
         let id = self.builtins.len() as u32;
         self.builtins.push(Some(BuiltinInst {
             algo,
             refs: crate::arena::BuiltinRefCount::fresh(),
         }));
-        if let Some(region) = self.regions.last_mut() {
+        if let Some(region) = self.heap.regions.last_mut() {
             region.builtins.push(id);
         }
         Ok(id)
@@ -960,12 +952,12 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// what it claimed.
     pub(crate) fn clear_value_regs(&mut self, num_value_regs: usize) {
         debug_assert!(
-            self.value_regs_top == num_value_regs,
+            self.machine.value_regs_top == num_value_regs,
             "call scratch watermark not unwound at run end"
         );
-        for r in self.value_regs.iter_mut().take(num_value_regs) {
+        for r in self.machine.value_regs.iter_mut().take(num_value_regs) {
             if let Some(r) = r.take() {
-                self.arena.drop_ref(r);
+                self.heap.arena.drop_ref(r);
             }
         }
         self.recycle_pages();
@@ -1051,7 +1043,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             stale.append(pushback);
         }
         for r in stale {
-            self.arena.drop_ref(r);
+            self.heap.arena.drop_ref(r);
         }
     }
 
@@ -1161,7 +1153,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
 
     /// Access to the value arena, for inspecting output values (tests, tooling).
     pub fn arena(&self) -> &Arena<Value<T>> {
-        &self.arena
+        self.heap.arena()
     }
 
     /// Access to the value arena for WRITING, for a host that rebuilds a value
@@ -1170,12 +1162,12 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// The caller owns the ref count discipline: every value it allocates here
     /// is its own claim and must be released with [`Self::drop_arena_ref`].
     pub fn arena_mut(&mut self) -> &mut Arena<Value<T>> {
-        &mut self.arena
+        self.heap.arena_mut()
     }
 
     /// Release one arena claim (the counterpart of [`Self::arena_mut`]).
     pub fn drop_arena_ref(&mut self, r: crate::arena::ArenaRef) {
-        self.arena.drop_ref(r);
+        self.heap.arena.drop_ref(r);
     }
 
     /// Forward initialisation to all single-channel block built-in instances
@@ -1198,12 +1190,7 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// (a scalar/list/record value) or its buffer is gone. Intended for tests
     /// and tooling that inspect the retained buffer path.
     pub fn copy_buffer(&self, r: crate::arena::ArenaRef, dst: &mut [T]) -> bool {
-        let Some(Value::Buffer(handle)) = self.arena.get(r) else {
-            return false;
-        };
-        let n = dst.len().min(self.block_len);
-        handle.with_data(|b| dst[..n].copy_from_slice(&b[..n]));
-        true
+        self.heap.copy_buffer(r, dst)
     }
 
     /// Reset the world to its initial state.
@@ -1229,30 +1216,27 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // ref; dropping it (rather than just clearing the `Option`) keeps the
         // arena's fixed capacity consistent across mid-lifetime resets, so a
         // reset cannot exhaust the arena on a later tick.
-        for r in &mut self.value_regs {
+        for r in &mut self.machine.value_regs {
             if let Some(r) = r {
-                self.arena.drop_ref(*r);
+                self.heap.arena.drop_ref(*r);
             }
             *r = None;
         }
         if let Some(r) = self.main.take() {
-            self.arena.drop_ref(r);
+            self.heap.arena.drop_ref(r);
         }
         if let Some(r) = self.io_result.take() {
-            self.arena.drop_ref(r);
+            self.heap.arena.drop_ref(r);
         }
-        self.value_regs_top = num_value_regs;
+        self.machine.value_regs_top = num_value_regs;
         // The shared fragment-capture cells and deferred-drop scratch are
-        // drained by every dispatch, but reset must still empty them (a reset
-        // mid-dispatch is impossible — a single dispatcher runs the track — yet
-        // a defensive clear keeps the RC accounting sound if a future
-        // control-path dispatch ever appears).
-        for c in self.frag_cells.drain(..) {
-            self.arena.drop_ref(c);
+        // drained by every dispatch, but reset must still empty them.
+        for c in self.machine.frag_cells.drain(..) {
+            self.heap.arena.drop_ref(c);
         }
-        self.frag_cells_base = 0;
-        for r in self.drops_scratch.drain(..) {
-            self.arena.drop_ref(r);
+        self.machine.frag_cells_base = 0;
+        for r in self.machine.drops_scratch.drain(..) {
+            self.heap.arena.drop_ref(r);
         }
     }
 }
@@ -1286,7 +1270,7 @@ mod program_value_tests {
         };
         let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).expect("seat");
-        assert_eq!(world.arena.capacity(), 4);
+        assert_eq!(world.arena().capacity(), 4);
     }
 
     #[test]
@@ -1478,10 +1462,14 @@ mod program_value_tests {
         // ONE counted ref, held by a value register. (There is no second
         // store: per-tick value-state slots are gone with the legacy tick
         // model, and the cell-stack frames went with `ValuePushScope`.)
-        let r = world.arena.alloc(crate::arena::Value::IntHash(1)).unwrap();
-        world.value_regs.push(Some(r));
+        let r = world
+            .heap
+            .arena
+            .alloc(crate::arena::Value::IntHash(1))
+            .unwrap();
+        world.machine.value_regs.push(Some(r));
         world.reset(ir.num_value_regs);
-        assert_eq!(world.value_regs[0], None);
-        assert_eq!(world.arena.rc(r), 0, "all refs dropped, slot freed");
+        assert_eq!(world.machine.value_regs[0], None);
+        assert_eq!(world.heap.arena.rc(r), 0, "all refs dropped, slot freed");
     }
 }

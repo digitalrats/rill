@@ -140,7 +140,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     entry: &str,
 ) -> Result<(), ProcessError> {
     let track = ir.runnable(entry).map(|(_, t)| t);
-    world.block_len = BUF;
+    world.heap.block_len = BUF;
 
     // Release the previous run's captured `world.main` BEFORE this run
     // allocates. The captured terminal pins its whole subtree across runs (the
@@ -150,14 +150,14 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // at most one run's live set at a time). The new terminal is captured at
     // run end.
     if let Some(r) = world.main.take() {
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
     }
     // The previous run's retained PAYLOAD is this run's to replace, so release
     // it first for the same reason: it pins its whole subtree, and holding it
     // across runs would grow the live set without bound (the capacity bound
     // assumes at most one run's retained values).
     if let Some(r) = world.io_result.take() {
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
     }
 
     // Value-track phase (this run): walk the program's own top-level blocks at
@@ -173,7 +173,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // cleanup below — the registers, block-state swap and terminal release all
     // still run, so a repeatedly erroring program cannot leak the fixed arena
     // or desync its feedback state.
-    let mut drops = std::mem::take(&mut world.drops_scratch);
+    let mut drops = std::mem::take(&mut world.machine.drops_scratch);
     let drops_mark = drops.len();
     let track = match track {
         Some(t) => t,
@@ -206,7 +206,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     // `max` against the store's own size is not needed: `seat` sizes the store
     // to the WIDEST track plus the call scratch, so this track's frame always
     // fits.
-    world.value_regs_top = track.num_value_regs;
+    world.machine.value_regs_top = track.num_value_regs;
     let entry_block = track.entry();
     // The walk RETURNS the body's value, or the fault that stopped it. This is
     // the tick boundary: a `Fault` becomes the run's `ProcessError` here and
@@ -221,7 +221,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
         None,
     );
     let value_res = match &walk {
-        Ok(_) => match world.value_error.take() {
+        Ok(_) => match world.machine.value_error.take() {
             Some(err) => Err(err),
             None => Ok(()),
         },
@@ -239,22 +239,22 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     };
     if let Some(r) = result {
         let head = force(ir, world, r, &mut drops);
-        if let Ok(c) = world.arena.copy(head) {
+        if let Ok(c) = world.heap.arena.copy(head) {
             world.main = Some(c);
         }
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
     }
     for r in drops.drain(drops_mark..) {
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
     }
-    world.drops_scratch = drops;
+    world.machine.drops_scratch = drops;
 
     // A resource exhaustion can be latched DURING terminal forcing (a lazy
     // terminal register recurses past `max_call_regs` / the arena pool while
     // its head is materialized here, after the fragment already returned).
     // Surface it as the run's error instead of a silent `Bottom`.
     let latched: Option<Result<(), ProcessError>> = match &value_res {
-        Ok(()) => world.value_error.take().map(Err),
+        Ok(()) => world.machine.value_error.take().map(Err),
         Err(_) => None,
     };
 
@@ -285,7 +285,7 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
 ) -> Result<(), ProcessError> {
-    let mut drops = std::mem::take(&mut world.drops_scratch);
+    let mut drops = std::mem::take(&mut world.machine.drops_scratch);
     let mark = drops.len();
     let t = ir.runnable("main").map(|(_, t)| t);
     // The result is unused here: `run_main_io` drives the IO action, whose
@@ -305,17 +305,17 @@ fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
     );
     let fault = walk.err();
     for r in drops.drain(mark..) {
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
     }
-    world.drops_scratch = drops;
+    world.machine.drops_scratch = drops;
     // A fault reaches the driver the same way a latched one did, so the tests
     // that pin "this body faults" do not care which channel carried it.
     if let Some(f) = fault {
-        if world.value_error.is_none() {
+        if world.machine.value_error.is_none() {
             return Err(ProcessError::processing(format!("value-track fault: {f}")));
         }
     }
-    if let Some(err) = world.value_error.take() {
+    if let Some(err) = world.machine.value_error.take() {
         return Err(err);
     }
     Ok(())
@@ -412,7 +412,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
             // exactly what a unary track means: the value between instructions
             // is the argument of the next application.
             if let Some(r) = result_register(i)
-                .and_then(|dst| world.value_regs.get(dst + base).copied().flatten())
+                .and_then(|dst| world.machine.value_regs.get(dst + base).copied().flatten())
             {
                 value = Some(r);
             }
@@ -421,7 +421,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
             // the ones that cannot (a `bool` already meaning "wrote?", a slot
             // behind `&mut RegionState`) latch, and this is where that becomes a
             // value.
-            if let Some(err) = world.value_error.take() {
+            if let Some(err) = world.machine.value_error.take() {
                 return Err(fault_from_process_error(err));
             }
             // `retry` abandons the attempt (GHC's `retry#` never returns to its
@@ -429,7 +429,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
             // transaction driver (`exec_atomically`) is the ONE addressee, and it
             // reads the flag rather than the return — clearing it here made the
             // driver see `false` and swallow the signal.
-            if world.retry_pending {
+            if world.machine.retry_pending {
                 return Err(Fault::Retry);
             }
         }
@@ -494,21 +494,24 @@ fn world_token_ref<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
 ) -> Option<crate::arena::ArenaRef> {
-    if let Some(t) = world.world_token {
-        return world.arena.copy(t).ok();
+    if let Some(t) = world.heap.world_token {
+        return world.heap.arena.copy(t).ok();
     }
     // The token belongs to the WORLD, not to the region whose boundary happens
     // to be open when the first action runs. Allocating it under the region's
     // tag would let that region destroy it, and every later run would copy a
     // dangling slot — MEASURED as "`main` is not an executable `IO ()` action"
     // on the SECOND run of an otherwise fine program.
-    let saved = world.arena.current_region();
-    world.arena.set_region(rill_core::memory::arena::NO_REGION);
+    let saved = world.heap.arena.current_region();
+    world
+        .heap
+        .arena
+        .set_region(rill_core::memory::arena::NO_REGION);
     let t = alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN));
-    world.arena.set_region(saved);
+    world.heap.arena.set_region(saved);
     let t = t?;
-    world.world_token = Some(t);
-    world.arena.copy(t).ok()
+    world.heap.world_token = Some(t);
+    world.heap.arena.copy(t).ok()
 }
 
 /// A program whose `main` is not an executable `IO` value, or whose effects
@@ -526,14 +529,14 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
     // the region opened only at the application: 13 slots of `main = do { write
     // (Just "a") stdout; return () }` were tagged NO_REGION and survived the
     // close, so the region released 2 slots and `live` never moved.
-    let io_region = world.next_region;
-    world.next_region += 1;
-    world.region_ids.push(io_region);
-    world.regions.push(crate::program::RegionState {
+    let io_region = world.heap.next_region;
+    world.heap.next_region += 1;
+    world.heap.region_ids.push(io_region);
+    world.heap.regions.push(crate::program::RegionState {
         id: io_region,
         ..Default::default()
     });
-    world.arena.set_region(io_region);
+    world.heap.arena.set_region(io_region);
 
     // Run the entry once: `main`'s value (the IO action) lands in `world.main`.
     if let Err(e) = exec_entry(ir, world, "main") {
@@ -541,7 +544,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
         return Err(e);
     }
 
-    let mut drops = std::mem::take(&mut world.drops_scratch);
+    let mut drops = std::mem::take(&mut world.machine.drops_scratch);
     let mark = drops.len();
     let mut applied = false;
     if let Some(action) = world.main {
@@ -552,7 +555,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
         // there is no record, no field, no tag to project. `apply_callable`
         // accepts either the raw closure or (for compatibility with a value
         // that reached here inside a `Sum`) its sole field.
-        let un_io = match world.arena.get(action) {
+        let un_io = match world.heap.arena.get(action) {
             Some(Value::Sum(_, fields)) => fields.first().copied(),
             _ => Some(action),
         };
@@ -574,7 +577,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
             if let Some(token_ref) = world_token_ref(ir, world) {
                 let pair = apply_callable(ir, world, un_io, token_ref, &mut drops);
                 // The action only borrowed the world's token.
-                world.arena.drop_ref(token_ref);
+                world.heap.arena.drop_ref(token_ref);
                 // The region stays open until the WHOLE run finishes: a `do`
                 // chain's continuation lives inside this same call, and later
                 // statements' allocations belong to this region too. Closing as
@@ -586,7 +589,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
                     // alive: leaving the run is a strict boundary, so the
                     // final effect must be materialized before the pair (and
                     // the closure environment it pins) is released.
-                    let payload = match world.arena.get(pair) {
+                    let payload = match world.heap.arena.get(pair) {
                         Some(Value::Sum(_, fields)) => fields.get(1).copied(),
                         _ => None,
                     };
@@ -608,7 +611,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
                         // slot, because `Arena::drop_ref` returns a slot to the
                         // freelist without clearing it.
                         let res = force(ir, world, payload, &mut drops);
-                        if let Ok(owned) = world.arena.copy(res) {
+                        if let Ok(owned) = world.heap.arena.copy(res) {
                             // THE RESULT MUST LEAVE THE REGION, exactly as a
                             // `runST` result does (`exec_runst` calls
                             // `escape_region` before `finish_region`). `copy`
@@ -618,32 +621,32 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
                             world.io_result = escape_region(world, Some(owned));
                         }
                     }
-                    world.arena.drop_ref(pair);
+                    world.heap.arena.drop_ref(pair);
                 }
             }
         }
     }
     for r in drops.drain(mark..) {
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
     }
-    world.drops_scratch = drops;
+    world.machine.drops_scratch = drops;
 
     // Run whatever `forkIO` queued: each fork is its own region, and a fork may
     // fork again. The scratch is taken out of the world for the duration so the
     // walker can borrow it mutably (same discipline as the entry walk above).
-    let mut fork_drops = std::mem::take(&mut world.drops_scratch);
+    let mut fork_drops = std::mem::take(&mut world.machine.drops_scratch);
     run_forked(ir, world, &mut fork_drops);
     for r in fork_drops.drain(..) {
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
     }
-    world.drops_scratch = fork_drops;
+    world.machine.drops_scratch = fork_drops;
 
     // The run is one IO REGION: close it now, after the whole action (and every
     // continuation it built) has executed. Everything the action allocated —
     // cells, built-in instances, program-owned streams — is released here.
     finish_region(ir, world);
 
-    if let Some(err) = world.value_error.take() {
+    if let Some(err) = world.machine.value_error.take() {
         return Err(err);
     }
     if applied {
@@ -664,8 +667,8 @@ fn latch_exhaustion<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     what: &'static str,
 ) {
-    if world.value_error.is_none() {
-        world.value_error = Some(ProcessError::processing(format!(
+    if world.machine.value_error.is_none() {
+        world.machine.value_error = Some(ProcessError::processing(format!(
             "value-track resource exhausted: {what}"
         )));
     }
@@ -679,8 +682,8 @@ fn latch_fault<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     what: &str,
 ) {
-    if world.value_error.is_none() {
-        world.value_error = Some(ProcessError::processing(format!(
+    if world.machine.value_error.is_none() {
+        world.machine.value_error = Some(ProcessError::processing(format!(
             "value-track fault: {what}"
         )));
     }
@@ -754,7 +757,7 @@ fn alloc_int<T: Transcendental, const BUF: usize>(
     match alloc_owned(ir, world, Value::Sum(INT_I_HASH, vec![payload])) {
         Some(s) => Some(s),
         None => {
-            world.arena.drop_ref(payload);
+            world.heap.arena.drop_ref(payload);
             None
         }
     }
@@ -770,7 +773,7 @@ fn alloc_double<T: Transcendental, const BUF: usize>(
     match alloc_owned(ir, world, Value::Sum(DOUBLE_D_HASH, vec![payload])) {
         Some(s) => Some(s),
         None => {
-            world.arena.drop_ref(payload);
+            world.heap.arena.drop_ref(payload);
             None
         }
     }
@@ -909,7 +912,7 @@ fn scalar_bin_bool<T: Transcendental, const BUF: usize>(
         return None;
     };
     let (x, y) = (force(ir, world, a, drops), force(ir, world, b, drops));
-    match f(&world.arena, x, y) {
+    match f(&world.heap.arena, x, y) {
         Ok(b) => alloc_owned(ir, world, Value::bool(b)),
         Err(reason) => {
             latch_fault(ir, world, reason);
@@ -925,11 +928,12 @@ fn value_reg_ctor<T: Transcendental, const BUF: usize>(
     reg: usize,
 ) -> Option<u32> {
     match world
+        .machine
         .value_regs
         .get(reg)
         .copied()
         .flatten()
-        .and_then(|r| world.arena.get(r))
+        .and_then(|r| world.heap.arena.get(r))
     {
         Some(Value::Sum(c, _)) => Some(*c),
         // `List` keeps a LAZY spine in its own arena variants rather than a
@@ -961,7 +965,7 @@ fn alloc_owned<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     v: Value<T>,
 ) -> Option<ArenaRef> {
-    match world.arena.alloc(v) {
+    match world.heap.arena.alloc(v) {
         Ok(r) => Some(r),
         Err((_, v)) => {
             drop_value_children(ir, world, &v);
@@ -993,7 +997,7 @@ fn buffer_operand<T: Transcendental, const BUF: usize>(
     world: &WorldState<T, BUF>,
     reg: usize,
 ) -> Option<ArenaRef> {
-    world.value_regs.get(reg).copied().flatten()
+    world.machine.value_regs.get(reg).copied().flatten()
 }
 
 fn buffer_page<T: Transcendental, const BUF: usize>(
@@ -1024,12 +1028,12 @@ fn buffer_page<T: Transcendental, const BUF: usize>(
     // policy, exactly as GHC's translation does — the strictness of an
     // operation is a property of the operation.
     let forced = r.map(|r| {
-        let mut drops = std::mem::take(&mut world.drops_scratch);
+        let mut drops = std::mem::take(&mut world.machine.drops_scratch);
         let head = force(ir, world, r, &mut drops);
-        world.drops_scratch = drops;
+        world.machine.drops_scratch = drops;
         head
     });
-    let found = match forced.and_then(|r| world.arena.get(r)) {
+    let found = match forced.and_then(|r| world.heap.arena.get(r)) {
         Some(Value::Buffer(handle)) => Some(handle.clone()),
         _ => None,
     };
@@ -1057,8 +1061,8 @@ fn buffer_len<T: Transcendental, const BUF: usize>(
     reg: usize,
     base: usize,
 ) -> usize {
-    match world.value_regs.get(reg + base).copied().flatten() {
-        Some(r) => match world.arena.get(r) {
+    match world.machine.value_regs.get(reg + base).copied().flatten() {
+        Some(r) => match world.heap.arena.get(r) {
             Some(Value::Buffer(h)) => h.len(),
             _ => 0,
         },
@@ -1078,11 +1082,11 @@ fn recount_children<T: Transcendental, const BUF: usize>(
     match v {
         Value::Sum(_, fields) => {
             for f in fields {
-                _ = world.arena.copy(*f);
+                _ = world.heap.arena.copy(*f);
             }
         }
         Value::Callable { env, arg, cell, .. } => {
-            _ = world.arena.copy(*env);
+            _ = world.heap.arena.copy(*env);
             // `arg` MUST be recounted, because `visit_refs` RELEASES it. The two
             // places describe one ownership edge, and only counting it on the
             // release side made it a weak reference: every clone of a suspended
@@ -1093,14 +1097,14 @@ fn recount_children<T: Transcendental, const BUF: usize>(
             // through ordinary `run_call` unwinds, and the next `copy_owned`
             // reported "copy of a DANGLING arena ref 2".
             if let Some(a) = arg {
-                _ = world.arena.copy(*a);
+                _ = world.heap.arena.copy(*a);
             }
             if let Some(c) = cell {
-                _ = world.arena.copy(*c);
+                _ = world.heap.arena.copy(*c);
             }
         }
         Value::BuiltinCallable { env, .. } => {
-            _ = world.arena.copy(*env);
+            _ = world.heap.arena.copy(*env);
         }
         // A built-in handle needs no bookkeeping here: the count lives in the
         // value itself, so `Value`'s `Clone` already acquired and its `Drop`
@@ -1109,31 +1113,31 @@ fn recount_children<T: Transcendental, const BUF: usize>(
         Value::Builtin { .. } => {}
         Value::Map { pairs, .. } => {
             for (k, v) in pairs {
-                _ = world.arena.copy(*k);
-                _ = world.arena.copy(*v);
+                _ = world.heap.arena.copy(*k);
+                _ = world.heap.arena.copy(*v);
             }
         }
         Value::Set { elems } => {
             for e in elems {
-                _ = world.arena.copy(*e);
+                _ = world.heap.arena.copy(*e);
             }
         }
         Value::Array { bounds, elems } => {
-            _ = world.arena.copy(*bounds);
+            _ = world.heap.arena.copy(*bounds);
             for e in elems {
-                _ = world.arena.copy(*e);
+                _ = world.heap.arena.copy(*e);
             }
         }
         // A lazy callable owns its memo cell; a forced cell owns its result.
         // Mirroring `visit_refs` keeps the recount accounting balanced when a
         // callable/cell value is copied into a fresh slot.
         Value::ThunkCell(ThunkState::Forced(r)) => {
-            _ = world.arena.copy(*r);
+            _ = world.heap.arena.copy(*r);
         }
         // A cons cell owns its head and (lazy) tail.
         Value::Cons(h, t) => {
-            _ = world.arena.copy(*h);
-            _ = world.arena.copy(*t);
+            _ = world.heap.arena.copy(*h);
+            _ = world.heap.arena.copy(*t);
         }
         // A buffer clone shares the page through the handle's `Rc`. Cloning a
         // value must not free or release the page: `PagePool::take` reclaims a
@@ -1158,7 +1162,7 @@ fn alloc_copy_slot<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     r: ArenaRef,
 ) -> Option<ArenaRef> {
-    let cloned = match world.arena.clone_pooled(r) {
+    let cloned = match world.heap.arena.clone_pooled(r) {
         Ok(v) => v,
         Err(_) => return None,
     };
@@ -1179,7 +1183,7 @@ fn alloc_copy<T: Transcendental, const BUF: usize>(
 ) -> Option<ArenaRef> {
     let cloned = pool_clone_value(ir, world, v);
     recount_children(ir, world, &cloned);
-    match world.arena.alloc(cloned) {
+    match world.heap.arena.alloc(cloned) {
         Ok(r) => Some(r),
         Err((_, cloned)) => {
             // No slot was created; undo the recounts above so the original
@@ -1208,7 +1212,7 @@ fn copy_owned<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     r: ArenaRef,
 ) -> Option<ArenaRef> {
-    match world.arena.copy(r) {
+    match world.heap.arena.copy(r) {
         Ok(c) => Some(c),
         Err(e) => {
             use rill_core::memory::arena::ArenaError;
@@ -1242,7 +1246,7 @@ fn pool_clone_value<T: Transcendental, const BUF: usize>(
 ) -> Value<T> {
     match v {
         Value::Sum(_, fields) => {
-            let mut out = match world.arena.take_buf(fields.len()) {
+            let mut out = match world.heap.arena.take_buf(fields.len()) {
                 Ok(b) => b,
                 Err(_) => return v.clone(),
             };
@@ -1253,7 +1257,7 @@ fn pool_clone_value<T: Transcendental, const BUF: usize>(
             }
         }
         Value::Set { elems } => {
-            let mut out = match world.arena.take_buf(elems.len()) {
+            let mut out = match world.heap.arena.take_buf(elems.len()) {
                 Ok(b) => b,
                 Err(_) => return v.clone(),
             };
@@ -1261,7 +1265,7 @@ fn pool_clone_value<T: Transcendental, const BUF: usize>(
             Value::Set { elems: out }
         }
         Value::Array { bounds, elems } => {
-            let mut out = match world.arena.take_buf(elems.len()) {
+            let mut out = match world.heap.arena.take_buf(elems.len()) {
                 Ok(b) => b,
                 Err(_) => return v.clone(),
             };
@@ -1296,7 +1300,7 @@ fn read_field_refs<T: Transcendental, const BUF: usize>(
     regs: &[usize],
     base: usize,
 ) -> Option<Vec<ArenaRef>> {
-    let mut refs: Vec<ArenaRef> = match world.arena.take_buf(regs.len()) {
+    let mut refs: Vec<ArenaRef> = match world.heap.arena.take_buf(regs.len()) {
         Ok(b) => b,
         Err(_) => {
             latch_exhaustion(ir, world, "value buffer pool");
@@ -1304,19 +1308,19 @@ fn read_field_refs<T: Transcendental, const BUF: usize>(
         }
     };
     for r in regs {
-        match world.value_regs[*r + base] {
-            Some(src) => match world.arena.copy(src) {
+        match world.machine.value_regs[*r + base] {
+            Some(src) => match world.heap.arena.copy(src) {
                 Ok(c) => refs.push(c),
                 Err(_) => {
                     for x in &refs {
-                        world.arena.drop_ref(*x);
+                        world.heap.arena.drop_ref(*x);
                     }
                     return None;
                 }
             },
             None => {
                 for x in &refs {
-                    world.arena.drop_ref(*x);
+                    world.heap.arena.drop_ref(*x);
                 }
                 return None;
             }
@@ -1335,46 +1339,46 @@ fn drop_value_children<T: Transcendental, const BUF: usize>(
     match v {
         Value::Sum(_, fields) => {
             for f in fields {
-                world.arena.drop_ref(*f);
+                world.heap.arena.drop_ref(*f);
             }
         }
         Value::Callable { env, cell, .. } => {
-            world.arena.drop_ref(*env);
+            world.heap.arena.drop_ref(*env);
             if let Some(c) = cell {
-                world.arena.drop_ref(*c);
+                world.heap.arena.drop_ref(*c);
             }
         }
         Value::BuiltinCallable { env, cell, .. } => {
-            world.arena.drop_ref(*env);
+            world.heap.arena.drop_ref(*env);
             if let Some(c) = cell {
-                world.arena.drop_ref(*c);
+                world.heap.arena.drop_ref(*c);
             }
         }
         Value::Map { pairs, .. } => {
             for (k, v) in pairs {
-                world.arena.drop_ref(*k);
-                world.arena.drop_ref(*v);
+                world.heap.arena.drop_ref(*k);
+                world.heap.arena.drop_ref(*v);
             }
         }
         Value::Set { elems, .. } => {
             for e in elems {
-                world.arena.drop_ref(*e);
+                world.heap.arena.drop_ref(*e);
             }
         }
         Value::Array { bounds, elems } => {
-            world.arena.drop_ref(*bounds);
+            world.heap.arena.drop_ref(*bounds);
             for e in elems {
-                world.arena.drop_ref(*e);
+                world.heap.arena.drop_ref(*e);
             }
         }
         // A lazy callable releases its memo cell; a forced cell releases its
         // result. Mirroring `visit_refs` keeps the raw-value drop (an alloc
         // failure) balanced with the arena's own recursive drop.
-        Value::ThunkCell(ThunkState::Forced(r)) => world.arena.drop_ref(*r),
+        Value::ThunkCell(ThunkState::Forced(r)) => world.heap.arena.drop_ref(*r),
         // A cons cell releases its head and (lazy) tail.
         Value::Cons(h, t) => {
-            world.arena.drop_ref(*h);
-            world.arena.drop_ref(*t);
+            world.heap.arena.drop_ref(*h);
+            world.heap.arena.drop_ref(*t);
         }
         // An unforced/forcing/bottom cell and bottom itself own nothing.
         Value::ThunkCell(_) | Value::Bottom | Value::Nil => {}
@@ -1665,7 +1669,7 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
         return ArithmeticOperand::Absent;
     };
     let head = force(ir, world, r, drops);
-    match world.arena.get(head) {
+    match world.heap.arena.get(head) {
         Some(Value::Bottom) => ArithmeticOperand::Bottom,
         Some(Value::IntHash(i)) => ArithmeticOperand::Int(*i),
         // A `Sum` is a LIFTED value, and which declared type it is cannot be
@@ -1686,7 +1690,7 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
         // old order (`integer_of`, then `ratio_operand`) answered `Absent` for
         // every `Double` and arithmetic faulted out.
         Some(Value::Sum(_tag, fields)) => {
-            match fields.first().and_then(|p| world.arena.get(*p)) {
+            match fields.first().and_then(|p| world.heap.arena.get(*p)) {
                 // `D# Double#` — one constructor, tag 0, over an unboxed double.
                 Some(Value::DoubleHash(f)) => ArithmeticOperand::Double(*f),
                 // `I# Int#`, `IS Int#` and the `IP`/`IN` bignums all decode
@@ -1698,12 +1702,14 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
                 // Measured why `Double` had to move FIRST: `1.0 :: Double` is
                 // `Sum(0, [D# …])`, so the old order answered `Absent` for every
                 // `Double` and arithmetic faulted out.
-                _ => match integer_of(&world.arena, head) {
+                _ => match integer_of(&world.heap.arena, head) {
                     Some(i) => ArithmeticOperand::Integer(i),
                     // A declared `data` whose fields are not an `Integer`
                     // payload: the two-field `Ratio` case (`data Ratio a =
                     // a :% a`, tag 0).
-                    None => ratio_operand(&world.arena, head).unwrap_or(ArithmeticOperand::Absent),
+                    None => {
+                        ratio_operand(&world.heap.arena, head).unwrap_or(ArithmeticOperand::Absent)
+                    }
                 },
             }
         }
@@ -1718,7 +1724,7 @@ fn alloc_buffer_filled<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     f: f64,
 ) -> Option<ArenaRef> {
-    let n = world.block_len;
+    let n = world.heap.block_len;
     let value = T::from_f64(f);
     let page = take_buffer_page(ir, world)?;
     page.with_data_mut(|b| b[..n].fill(value));
@@ -1745,7 +1751,7 @@ fn buffer_bin_op<T: Transcendental, const BUF: usize>(
     // unreachable (`(+) :: fb -> fb -> fb`).
     let a = buffer_page(ir, world, Some(ar));
     let b = buffer_page(ir, world, Some(br));
-    let n = world.block_len;
+    let n = world.heap.block_len;
     let di = take_buffer_page(ir, world)?;
     let mut sa = [T::ZERO; BUF];
     let mut sb = [T::ZERO; BUF];
@@ -1792,15 +1798,15 @@ fn alloc_from_integer<T: Transcendental, const BUF: usize>(
 ) -> Option<ArenaRef> {
     match target {
         crate::ir::ValueTyTag::Int => {
-            let v = integer_of(&world.arena, arg)?;
+            let v = integer_of(&world.heap.arena, arg)?;
             alloc_int(ir, world, crate::lower::literal_to_i64(&v))
         }
         crate::ir::ValueTyTag::Integer => {
-            let v = integer_of(&world.arena, arg)?;
+            let v = integer_of(&world.heap.arena, arg)?;
             alloc_integer(ir, world, v)
         }
         crate::ir::ValueTyTag::Double => {
-            let v = integer_of(&world.arena, arg)?;
+            let v = integer_of(&world.heap.arena, arg)?;
             alloc_double(ir, world, integer_to_f64(&v))
         }
         crate::ir::ValueTyTag::Buffer => None,
@@ -1818,7 +1824,7 @@ fn alloc_from_rational<T: Transcendental, const BUF: usize>(
     if !matches!(target, crate::ir::ValueTyTag::Double) {
         return None;
     }
-    let Some(ArithmeticOperand::Rational(r)) = ratio_operand(&world.arena, arg) else {
+    let Some(ArithmeticOperand::Rational(r)) = ratio_operand(&world.heap.arena, arg) else {
         // A zero denominator is BOTTOM, not a value: the `Ratio` smart
         // constructor refuses it, so reaching here means the value could not
         // have been built.
@@ -1857,7 +1863,10 @@ fn scalar_bin_int<T: Transcendental, const BUF: usize>(
         latch_fault(ir, world, "a binary operation needs two operands");
         return None;
     };
-    let (x, y) = (un_int_hash(&world.arena, a), un_int_hash(&world.arena, b));
+    let (x, y) = (
+        un_int_hash(&world.heap.arena, a),
+        un_int_hash(&world.heap.arena, b),
+    );
     match (x, y) {
         (Some(x), Some(y)) => alloc_int(ir, world, f(x, y)),
         _ => {
@@ -1880,7 +1889,10 @@ fn scalar_bin_int_checked<T: Transcendental, const BUF: usize>(
         latch_fault(ir, world, "a binary operation needs two operands");
         return None;
     };
-    let (x, y) = (un_int_hash(&world.arena, a), un_int_hash(&world.arena, b));
+    let (x, y) = (
+        un_int_hash(&world.heap.arena, a),
+        un_int_hash(&world.heap.arena, b),
+    );
     match (x, y) {
         (Some(x), Some(y)) => match f(x, y) {
             Some(v) => alloc_int(ir, world, v),
@@ -1908,7 +1920,10 @@ fn scalar_bin_integer_checked<T: Transcendental, const BUF: usize>(
         latch_fault(ir, world, "a binary operation needs two operands");
         return None;
     };
-    let (x, y) = (integer_of(&world.arena, a), integer_of(&world.arena, b));
+    let (x, y) = (
+        integer_of(&world.heap.arena, a),
+        integer_of(&world.heap.arena, b),
+    );
     match (x, y) {
         (Some(x), Some(y)) => match f(x, y) {
             Some(v) => alloc_integer(ir, world, v),
@@ -1980,7 +1995,10 @@ fn scalar_bin_integer<T: Transcendental, const BUF: usize>(
         latch_fault(ir, world, "a binary operation needs two operands");
         return None;
     };
-    match (integer_of(&world.arena, a), integer_of(&world.arena, b)) {
+    match (
+        integer_of(&world.heap.arena, a),
+        integer_of(&world.heap.arena, b),
+    ) {
         (Some(x), Some(y)) => alloc_integer(ir, world, f(x, y)),
         _ => {
             latch_fault(ir, world, "`Integer` arithmetic needs `Integer` operands");
@@ -2072,7 +2090,7 @@ fn buffer_unary_page<T: Transcendental, const BUF: usize>(
     op: ValueUnOp,
     src_idx: rill_core::memory::RegionHandle<T>,
 ) -> Option<rill_core::memory::RegionHandle<T>> {
-    let n = world.block_len;
+    let n = world.heap.block_len;
     let di = take_buffer_page(ir, world)?;
     let mut scratch = [T::ZERO; BUF];
     src_idx.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
@@ -2104,7 +2122,7 @@ fn take_buffer_page<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
 ) -> Option<rill_core::memory::RegionHandle<T>> {
-    match world.page_pool.take() {
+    match world.heap.page_pool.take() {
         Some(id) => Some(id),
         None => {
             latch_fault(ir, world, "buffer page pool exhausted");
@@ -2133,7 +2151,7 @@ fn try_alloc_bottom<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut WorldState<T, BUF>,
 ) -> Option<ArenaRef> {
-    match world.arena.alloc(Value::Bottom) {
+    match world.heap.arena.alloc(Value::Bottom) {
         Ok(b) => Some(b),
         Err(_) => {
             latch_exhaustion(ir, world, "value arena capacity");
@@ -2149,10 +2167,10 @@ fn write_bottom<T: Transcendental, const BUF: usize>(
     dst: usize,
     drops: &mut Vec<ArenaRef>,
 ) {
-    if let Some(old) = world.value_regs.get_mut(dst).and_then(|r| r.take()) {
+    if let Some(old) = world.machine.value_regs.get_mut(dst).and_then(|r| r.take()) {
         drops.push(old);
     }
-    world.value_regs[dst] = try_alloc_bottom(ir, world);
+    world.machine.value_regs[dst] = try_alloc_bottom(ir, world);
 }
 
 /// A BOTTOM value as a return value, for the paths that used to `write_bottom`
@@ -2177,7 +2195,7 @@ fn forced_operand<T: Transcendental, const BUF: usize>(
     reg: usize,
     drops: &mut Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
-    let r = world.value_regs.get(reg).copied().flatten()?;
+    let r = world.machine.value_regs.get(reg).copied().flatten()?;
     Some(force(ir, world, r, drops))
 }
 
@@ -2198,13 +2216,14 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                 Lit::Bytes(b) => alloc_owned(ir, world, Value::Bytes(Box::new(b.clone()))),
             };
             if let Some(d) = *dst {
-                world.value_regs[d + base] = v;
+                world.machine.value_regs[d + base] = v;
             }
         }
         Rhs::Atom(Atom::Reg(r)) => {
             if let Some(d) = *dst {
-                let old = world.value_regs.get(d + base).copied().flatten();
+                let old = world.machine.value_regs.get(d + base).copied().flatten();
                 let copied = world
+                    .machine
                     .value_regs
                     .get(*r + base)
                     .copied()
@@ -2213,7 +2232,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                 if let Some(o) = old {
                     drops.push(o);
                 }
-                world.value_regs[d + base] = copied;
+                world.machine.value_regs[d + base] = copied;
             }
         }
         Rhs::Con { tag, fields } => {
@@ -2223,7 +2242,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
             let dst_val = dst.expect("Con statement must bind a register");
             let dst = &dst_val;
             {
-                world.value_regs[*dst + base] =
+                world.machine.value_regs[*dst + base] =
                     if let Some(refs) = read_field_refs(ir, world, payload, base) {
                         alloc_owned(ir, world, Value::Sum(*ctor, refs))
                     } else {
@@ -2264,7 +2283,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     match alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced)) {
                         Some(c) => Some(c),
                         None => {
-                            world.value_regs[*dst + base] = None;
+                            world.machine.value_regs[*dst + base] = None;
                             return;
                         }
                     }
@@ -2282,8 +2301,8 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     Vec::with_capacity(env_fields.len());
                 let mut faulted = false;
                 for reg in env_fields {
-                    match world.value_regs.get(*reg + base).copied().flatten() {
-                        Some(r) => match world.arena.copy(r) {
+                    match world.machine.value_regs.get(*reg + base).copied().flatten() {
+                        Some(r) => match world.heap.arena.copy(r) {
                             Ok(c) => captures.push(c),
                             Err(_) => {
                                 faulted = true;
@@ -2298,18 +2317,19 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                 }
                 if faulted {
                     for c in captures {
-                        world.arena.drop_ref(c);
+                        world.heap.arena.drop_ref(c);
                     }
                     if let Some(m) = memo {
-                        world.arena.drop_ref(m);
+                        world.heap.arena.drop_ref(m);
                     }
                     if ir.fragments[*fragment].num_capture_cells != 0 {
-                        world.value_regs[*dst + base] = None;
+                        world.machine.value_regs[*dst + base] = None;
                     } else {
-                        world.value_regs[*dst + base] = match world.arena.alloc(Value::Void) {
-                            Ok(v) => Some(v),
-                            Err(_) => None,
-                        };
+                        world.machine.value_regs[*dst + base] =
+                            match world.heap.arena.alloc(Value::Void) {
+                                Ok(v) => Some(v),
+                                Err(_) => None,
+                            };
                     }
                     return;
                 }
@@ -2317,13 +2337,13 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     Some(r) => r,
                     None => {
                         if let Some(m) = memo {
-                            world.arena.drop_ref(m);
+                            world.heap.arena.drop_ref(m);
                         }
-                        world.value_regs[*dst + base] = None;
+                        world.machine.value_regs[*dst + base] = None;
                         return;
                     }
                 };
-                world.value_regs[*dst + base] = alloc_owned(
+                world.machine.value_regs[*dst + base] = alloc_owned(
                     ir,
                     world,
                     Value::Callable {
@@ -2347,7 +2367,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // register owns the cell ref. The CELL sentinel: an unwritten cell,
                         // NOT the unit value — `ValueReadCell` maps it to `0.0`, and `()`
                         // is the declared constructor `Sum(0, [])` built by `alloc_unit`.
-                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Void);
+                        world.machine.value_regs[*dst + base] = alloc_owned(ir, world, Value::Void);
                     }
                 }
                 Op::ReadCell(cell) => {
@@ -2361,12 +2381,16 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // Otherwise `cell` is a value register holding a cell ref
                         // (main-track reads). `cell` is never a fragment-local register, so
                         // it is NOT offset by `base`.
-                        let capture = if world.frag_cells_base < world.frag_cells.len() {
-                            Some(world.frag_cells[world.frag_cells_base + *cell])
+                        let capture = if world.machine.frag_cells_base
+                            < world.machine.frag_cells.len()
+                        {
+                            Some(world.machine.frag_cells[world.machine.frag_cells_base + *cell])
                         } else {
                             None
                         };
-                        match capture.or_else(|| world.value_regs.get(*cell).copied().flatten()) {
+                        match capture
+                            .or_else(|| world.machine.value_regs.get(*cell).copied().flatten())
+                        {
                             Some(cr) => {
                                 // Copy the value OUT of the cell into a fresh slot: a
                                 // read result is a new owner, it does not share. An
@@ -2377,14 +2401,14 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                 // same path. (An absent OPERAND is a different case and is
                                 // faulted at the arithmetic/list/state-write points.)
                                 // Payloads are pooled (no per-tick heap allocation).
-                                world.value_regs[*dst + base] =
-                                    if matches!(world.arena.get(cr), Some(&Value::Void)) {
+                                world.machine.value_regs[*dst + base] =
+                                    if matches!(world.heap.arena.get(cr), Some(&Value::Void)) {
                                         alloc_owned(ir, world, Value::DoubleHash(0.0))
                                     } else {
                                         alloc_copy_slot(ir, world, cr)
                                     };
                             }
-                            None => world.value_regs[*dst + base] = None,
+                            None => world.machine.value_regs[*dst + base] = None,
                         }
                     }
                 }
@@ -2401,25 +2425,26 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // read the freed slot as Void. Both `cell` and `src` are
                         // fragment-local registers — offset both.
                         if let (Some(cr), Some(sr)) = (
-                            world.value_regs[*cell + base],
-                            world.value_regs[*src + base],
+                            world.machine.value_regs[*cell + base],
+                            world.machine.value_regs[*src + base],
                         ) {
                             // A safe copy: recount (RC++) the children so the cell owns
                             // them independently of src.
-                            let new_value: Option<Value<T>> = match world.arena.get(sr).cloned() {
-                                Some(v) => {
-                                    recount_children(ir, world, &v);
-                                    Some(v.clone())
-                                }
-                                None => None,
-                            };
+                            let new_value: Option<Value<T>> =
+                                match world.heap.arena.get(sr).cloned() {
+                                    Some(v) => {
+                                        recount_children(ir, world, &v);
+                                        Some(v.clone())
+                                    }
+                                    None => None,
+                                };
                             if let Some(nv) = new_value {
                                 // Release the old cell value's children, then write the
                                 // new value into the same slot.
-                                if let Some(old) = world.arena.get(cr).cloned() {
+                                if let Some(old) = world.heap.arena.get(cr).cloned() {
                                     drop_value_children(ir, world, &old);
                                 }
-                                let _ = world.arena.mutate_slot(cr, |slot| {
+                                let _ = world.heap.arena.mutate_slot(cr, |slot| {
                                     *slot = nv;
                                 });
                             }
@@ -2435,10 +2460,11 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // `BigInt`, so a re-assigned register must not leak it. (Registers
                         // are SSA in lowering, so this is the defensive hand-written-IR
                         // case, exactly like `ValueMove`.)
-                        if let Some(old) = world.value_regs[*dst + base].take() {
+                        if let Some(old) = world.machine.value_regs[*dst + base].take() {
                             drops.push(old);
                         }
-                        world.value_regs[*dst + base] = alloc_integer(ir, world, (**value).clone());
+                        world.machine.value_regs[*dst + base] =
+                            alloc_integer(ir, world, (**value).clone());
                     }
                 }
                 Op::Builtin(ValueBuiltinOp::IntegerTag) => {
@@ -2455,6 +2481,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // Int#", i.e. exactly the value a real `42` has (the argument check
                         // is defeated today for anything that is not a bare literal — OD-63).
                         match world
+                            .machine
                             .value_regs
                             .get(*src + base)
                             .copied()
@@ -2472,7 +2499,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                 // `__integer_tag` is declared `Integer -> Int`, so its
                                 // result is a LIFTED `Int` (`I# tag#`) — a value carries
                                 // its constructor.
-                                world.value_regs[*dst + base] = alloc_int(ir, world, tag);
+                                world.machine.value_regs[*dst + base] = alloc_int(ir, world, tag);
                             }
                             None => latch_fault(ir, world, "`integerTag` needs an Integer operand"),
                         }
@@ -2488,6 +2515,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // is the magnitude's bit length, and GHC's `IP` rounds it up to the
                         // word boundary (measured: 2^64 -> 16, not 9).
                         match world
+                            .machine
                             .value_regs
                             .get(*src + base)
                             .copied()
@@ -2496,7 +2524,8 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         {
                             Some(big) => {
                                 let bytes = big.bits().div_ceil(64) * 8;
-                                world.value_regs[*dst + base] = alloc_int(ir, world, bytes as i64);
+                                world.machine.value_regs[*dst + base] =
+                                    alloc_int(ir, world, bytes as i64);
                             }
                             None => latch_fault(
                                 ir,
@@ -2512,7 +2541,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let mut fields: Vec<crate::arena::ArenaRef> = Vec::with_capacity(args.len());
                     let mut ok = true;
                     for a in args.iter() {
-                        match world.value_regs.get(*a + base).copied().flatten() {
+                        match world.machine.value_regs.get(*a + base).copied().flatten() {
                             Some(r) => match copy_owned(ir, world, r) {
                                 Some(c) => fields.push(c),
                                 None => {
@@ -2528,23 +2557,23 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     }
                     if !ok {
                         for f in &fields {
-                            world.arena.drop_ref(*f);
+                            world.heap.arena.drop_ref(*f);
                         }
-                        world.value_regs[*dst + base] = None;
+                        world.machine.value_regs[*dst + base] = None;
                     } else {
                         let env = match alloc_owned(ir, world, Value::Sum(0, fields)) {
                             Some(e) => e,
                             None => {
-                                world.value_regs[*dst + base] = None;
+                                world.machine.value_regs[*dst + base] = None;
                                 return;
                             }
                         };
                         let out = exec_value_call_builtin(ir, world, *bop, env, drops);
-                        world.arena.drop_ref(env);
-                        if let Some(old) = world.value_regs[*dst + base].take() {
+                        world.heap.arena.drop_ref(env);
+                        if let Some(old) = world.machine.value_regs[*dst + base].take() {
                             drops.push(old);
                         }
-                        world.value_regs[*dst + base] = out;
+                        world.machine.value_regs[*dst + base] = out;
                     }
                 }
                 Op::StringLit(value) => {
@@ -2552,7 +2581,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let dst = &dst_val;
                     let value = value;
                     {
-                        world.value_regs[*dst + base] = chars_to_chain(ir, world, value);
+                        world.machine.value_regs[*dst + base] = chars_to_chain(ir, world, value);
                     }
                 }
                 Op::Opaque(handle) => {
@@ -2560,7 +2589,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let dst = &dst_val;
                     let handle = handle;
                     {
-                        world.value_regs[*dst + base] =
+                        world.machine.value_regs[*dst + base] =
                             alloc_owned(ir, world, Value::Opaque(*handle));
                     }
                 }
@@ -2568,7 +2597,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let dst_val = dst.expect("statement must bind a register");
                     let dst = &dst_val;
                     {
-                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Nil);
+                        world.machine.value_regs[*dst + base] = alloc_owned(ir, world, Value::Nil);
                     }
                     // `I# payload` / `D# payload`: the LIFTING constructor. Measured on GHC
                     // 9.10.3, it has NO runtime cost — `h n = I# (unbox n)` is a register
@@ -2582,7 +2611,8 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                 Op::ReadParam(idx) => {
                     let dst_val = dst.expect("statement must bind a register");
                     let v = param_at(ir, world, *idx);
-                    world.value_regs[dst_val + base] = alloc_owned(ir, world, Value::DoubleHash(v));
+                    world.machine.value_regs[dst_val + base] =
+                        alloc_owned(ir, world, Value::DoubleHash(v));
                 }
                 Op::Project(field) => {
                     let dst_val = dst.expect("statement must bind a register");
@@ -2593,7 +2623,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     {
                         match forced_operand(ir, world, *slot + base, drops) {
                             Some(rec) => {
-                                let fref: Option<ArenaRef> = match world.arena.get(rec) {
+                                let fref: Option<ArenaRef> = match world.heap.arena.get(rec) {
                                     Some(Value::Bottom) => {
                                         // Projecting bottom is bottom.
                                         write_bottom(ir, world, *dst + base, drops);
@@ -2618,12 +2648,13 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                 // A project result is a new owner: share the field ref.
                                 match fref {
                                     Some(fr) => {
-                                        world.value_regs[*dst + base] = copy_owned(ir, world, fr)
+                                        world.machine.value_regs[*dst + base] =
+                                            copy_owned(ir, world, fr)
                                     }
-                                    None => world.value_regs[*dst + base] = None,
+                                    None => world.machine.value_regs[*dst + base] = None,
                                 }
                             }
-                            None => world.value_regs[*dst + base] = None,
+                            None => world.machine.value_regs[*dst + base] = None,
                         }
                     }
                 }
@@ -2635,29 +2666,30 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let field = field;
                     {
                         match (
-                            world.value_regs[*slot + base],
-                            world.value_regs[*src + base],
+                            world.machine.value_regs[*slot + base],
+                            world.machine.value_regs[*src + base],
                         ) {
                             (Some(rec), Some(sr)) => {
                                 // COW: if the record is shared, mutate gives us a private
                                 // copy; the slot register takes the (possibly new) ref.
-                                let new_rec = match world.arena.mutate(rec) {
+                                let new_rec = match world.heap.arena.mutate(rec) {
                                     Ok(r) => r,
                                     Err(_) => {
-                                        world.value_regs[*slot + base] = None;
+                                        world.machine.value_regs[*slot + base] = None;
                                         return;
                                     }
                                 };
                                 // Snapshot the old field ref and count the source ref
                                 // before touching the record, so the field write below is
                                 // a clean replacement.
-                                let old_field: Option<ArenaRef> = match world.arena.get(new_rec) {
-                                    Some(Value::Sum(_, fields)) => fields.get(*field).cloned(),
-                                    _ => None,
-                                };
+                                let old_field: Option<ArenaRef> =
+                                    match world.heap.arena.get(new_rec) {
+                                        Some(Value::Sum(_, fields)) => fields.get(*field).cloned(),
+                                        _ => None,
+                                    };
                                 let new_field = copy_owned(ir, world, sr);
                                 let wrote = match new_field {
-                                    Some(nf) => match world.arena.get_mut(new_rec) {
+                                    Some(nf) => match world.heap.arena.get_mut(new_rec) {
                                         Some(Value::Sum(_, fields)) => {
                                             fields[*field] = nf;
                                             true
@@ -2665,7 +2697,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                         _ => {
                                             // The slot held no record after all: release
                                             // the counted ref and fail the update.
-                                            world.arena.drop_ref(nf);
+                                            world.heap.arena.drop_ref(nf);
                                             false
                                         }
                                     },
@@ -2676,14 +2708,14 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                 // COW-copied) record ref to the slot register.
                                 if wrote {
                                     if let Some(of) = old_field {
-                                        world.arena.drop_ref(of);
+                                        world.heap.arena.drop_ref(of);
                                     }
-                                    world.value_regs[*slot + base] = Some(new_rec);
+                                    world.machine.value_regs[*slot + base] = Some(new_rec);
                                 } else {
-                                    world.value_regs[*slot + base] = None;
+                                    world.machine.value_regs[*slot + base] = None;
                                 }
                             }
-                            _ => world.value_regs[*slot + base] = None,
+                            _ => world.machine.value_regs[*slot + base] = None,
                         }
                     }
                 }
@@ -2693,10 +2725,11 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let src_val = args[0];
                     let src = &src_val;
                     {
-                        world.value_regs[*dst + base] = match world.value_regs[*src + base] {
-                            Some(sr) => copy_owned(ir, world, sr),
-                            None => None,
-                        };
+                        world.machine.value_regs[*dst + base] =
+                            match world.machine.value_regs[*src + base] {
+                                Some(sr) => copy_owned(ir, world, sr),
+                                None => None,
+                            };
                     }
                 }
                 Op::Move => {
@@ -2709,10 +2742,11 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // regs are SSA in lowering, but re-assignment must not leak) — and
                         // a self-move (`dst == src`) is a no-op, never a clear.
                         if *dst != *src {
-                            if let Some(old) = world.value_regs[*dst + base].take() {
+                            if let Some(old) = world.machine.value_regs[*dst + base].take() {
                                 drops.push(old);
                             }
-                            world.value_regs[*dst + base] = world.value_regs[*src + base].take();
+                            world.machine.value_regs[*dst + base] =
+                                world.machine.value_regs[*src + base].take();
                         }
                     }
                 }
@@ -2720,7 +2754,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let src_val = args[0];
                     let src = &src_val;
                     {
-                        if let Some(r) = world.value_regs[*src + base].take() {
+                        if let Some(r) = world.machine.value_regs[*src + base].take() {
                             drops.push(r);
                         }
                     }
@@ -2744,12 +2778,13 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // were separate instructions, a lazy niladic call fell through to
                         // the eager one and RAN an effect that was supposed to suspend.
                         let Some(cr) = world
+                            .machine
                             .value_regs
                             .get(*closure_slot + base)
                             .copied()
                             .flatten()
                         else {
-                            world.value_regs[*dst + base] = None;
+                            world.machine.value_regs[*dst + base] = None;
                             return;
                         };
                         // The argument is read ONCE, here, and travels by value: `run_call`
@@ -2757,11 +2792,12 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // parks it in a scratch slot (`max_call_regs` is what that would
                         // spend — measured: a one-argument `show (1 :: Int)` exhausted it
                         // exactly because the argument was parked).
-                        let arg_ref =
-                            arg.and_then(|a| world.value_regs.get(a + base).copied().flatten());
+                        let arg_ref = arg.and_then(|a| {
+                            world.machine.value_regs.get(a + base).copied().flatten()
+                        });
                         let suspensible = *lazy
                             && matches!(
-                                world.arena.get(cr),
+                                world.heap.arena.get(cr),
                                 Some(Value::Callable { cell: None, .. })
                             );
                         if !suspensible {
@@ -2774,7 +2810,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                             // adds a `force` of its own — `apply_callable` and `run_call`
                             // force the callee themselves, so an extra `force` here would be
                             // a second WHNF walk.
-                            world.value_regs[*dst + base] = match arg_ref {
+                            world.machine.value_regs[*dst + base] = match arg_ref {
                                 // One argument: `apply_callable` forces the callee and runs
                                 // it. No force of our own — that would be a second scratch
                                 // register and a second WHNF walk.
@@ -2790,7 +2826,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                     // therefore reads the kind from the callee AS IT IS and
                                     // lets `run_call`/`exec_effect` handle a thunk callee
                                     // through their own path.
-                                    let kind = match world.arena.get(cr) {
+                                    let kind = match world.heap.arena.get(cr) {
                                         Some(Value::BuiltinCallable { op, env, .. }) => {
                                             NilKind::Effect(*op, *env)
                                         }
@@ -2813,7 +2849,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                                 let out = exec_value_call_builtin(
                                                     ir, world, v, env, drops,
                                                 );
-                                                world.arena.drop_ref(env);
+                                                world.heap.arena.drop_ref(env);
                                                 out
                                             }
                                             // A value operation that still wants arguments
@@ -2832,7 +2868,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                                         Some(*dst + base),
                                                         drops,
                                                     );
-                                                    world.value_regs[*dst + base]
+                                                    world.machine.value_regs[*dst + base]
                                                 }
                                                 None => None,
                                             }
@@ -2845,7 +2881,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         }
                         // SUSPEND: build a thunk over the callee's fragment, its captured
                         // env, and — when there is one — the unforced argument.
-                        let (env_ref, fid) = match world.arena.get(cr) {
+                        let (env_ref, fid) = match world.heap.arena.get(cr) {
                             Some(Value::Callable {
                                 fragment,
                                 env,
@@ -2853,12 +2889,12 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                 ..
                             }) => (*env, *fragment),
                             _ => {
-                                world.value_regs[*dst + base] = None;
+                                world.machine.value_regs[*dst + base] = None;
                                 return;
                             }
                         };
                         // The cell is allocated through `alloc_owned` so a REFUSED cell
-                        // latches the arena exhaustion. Calling `world.arena.alloc` directly
+                        // latches the arena exhaustion. Calling `world.heap.arena.alloc` directly
                         // wrote `None` to `dst` with NO latch, and the walk then kept the
                         // PREVIOUS instruction's value — in `loop x = loop x`'s body that is
                         // the anchor closure, so a divergent program answered
@@ -2868,7 +2904,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         let Some(cell) =
                             alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced))
                         else {
-                            world.value_regs[*dst + base] = None;
+                            world.machine.value_regs[*dst + base] = None;
                             return;
                         };
                         // The thunk's env is the callee's CAPTURE RECORD, recounted so both
@@ -2877,25 +2913,25 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // variables) and the argument travels in the callable's own `arg`
                         // field, because a mis-built record would silently move the
                         // capture/argument boundary `run_call` splits at.
-                        let mut fields: Vec<ArenaRef> = match world.arena.get(env_ref) {
+                        let mut fields: Vec<ArenaRef> = match world.heap.arena.get(env_ref) {
                             Some(Value::Sum(_, fs)) => {
                                 let fs = fs.clone();
                                 for f in &fs {
-                                    let _ = world.arena.copy(*f);
+                                    let _ = world.heap.arena.copy(*f);
                                 }
                                 fs
                             }
                             _ => Vec::new(),
                         };
                         let arg_owned = match arg_ref {
-                            Some(r) => match world.arena.copy(r) {
+                            Some(r) => match world.heap.arena.copy(r) {
                                 Ok(c) => Some(c),
                                 Err(_) => {
                                     for f in &fields {
-                                        world.arena.drop_ref(*f);
+                                        world.heap.arena.drop_ref(*f);
                                     }
-                                    world.arena.drop_ref(cell);
-                                    world.value_regs[*dst + base] = None;
+                                    world.heap.arena.drop_ref(cell);
+                                    world.machine.value_regs[*dst + base] = None;
                                     return;
                                 }
                             },
@@ -2904,12 +2940,12 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         let env_owned = match alloc_owned(ir, world, Value::Sum(0, fields)) {
                             Some(e) => e,
                             None => {
-                                world.arena.drop_ref(cell);
-                                world.value_regs[*dst + base] = None;
+                                world.heap.arena.drop_ref(cell);
+                                world.machine.value_regs[*dst + base] = None;
                                 return;
                             }
                         };
-                        world.value_regs[*dst + base] = alloc_owned(
+                        world.machine.value_regs[*dst + base] = alloc_owned(
                             ir,
                             world,
                             Value::Callable {
@@ -2930,12 +2966,12 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // Force the source to WHNF and share the head ref with `dst`. The
                         // head is borrowed from the source's memo cell (or is the source
                         // itself when already WHNF), so `dst` claims its own copy.
-                        match world.value_regs.get(*src + base).copied().flatten() {
+                        match world.machine.value_regs.get(*src + base).copied().flatten() {
                             Some(sr) => {
                                 let head = force(ir, world, sr, drops);
-                                world.value_regs[*dst + base] = copy_owned(ir, world, head);
+                                world.machine.value_regs[*dst + base] = copy_owned(ir, world, head);
                             }
-                            None => world.value_regs[*dst + base] = None,
+                            None => world.machine.value_regs[*dst + base] = None,
                         }
                     }
                     // ---- Whole-buffer value ops ----
@@ -2959,26 +2995,29 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                             forced_operand(ir, world, *b + base, drops),
                         );
                         let res = match (ar, br) {
-                            (Some(x), Some(y)) => match (world.arena.get(x), world.arena.get(y)) {
-                                (Some(Value::Bottom), _) | (_, Some(Value::Bottom)) => {
-                                    Some(Value::Bottom)
+                            (Some(x), Some(y)) => {
+                                match (world.heap.arena.get(x), world.heap.arena.get(y)) {
+                                    (Some(Value::Bottom), _) | (_, Some(Value::Bottom)) => {
+                                        Some(Value::Bottom)
+                                    }
+                                    _ => {
+                                        let c = value_cmp(&world.heap.arena, x, y);
+                                        let b = match op {
+                                            CmpOp::Eq => c == 0,
+                                            CmpOp::Ne => c != 0,
+                                            CmpOp::Lt => c < 0,
+                                            CmpOp::Gt => c > 0,
+                                            CmpOp::Le => c <= 0,
+                                            CmpOp::Ge => c >= 0,
+                                        };
+                                        Some(Value::bool(b))
+                                    }
                                 }
-                                _ => {
-                                    let c = value_cmp(&world.arena, x, y);
-                                    let b = match op {
-                                        CmpOp::Eq => c == 0,
-                                        CmpOp::Ne => c != 0,
-                                        CmpOp::Lt => c < 0,
-                                        CmpOp::Gt => c > 0,
-                                        CmpOp::Le => c <= 0,
-                                        CmpOp::Ge => c >= 0,
-                                    };
-                                    Some(Value::bool(b))
-                                }
-                            },
+                            }
                             _ => None,
                         };
-                        world.value_regs[*dst + base] = res.and_then(|v| alloc_owned(ir, world, v));
+                        world.machine.value_regs[*dst + base] =
+                            res.and_then(|v| alloc_owned(ir, world, v));
                     }
                 }
                 Op::Fault => {
@@ -2993,7 +3032,8 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // is left unset because a faulting expression has no value — the
                         // same shape the absent-operand path uses, and the reason a
                         // downstream reader sees "absent" rather than a plausible `0`.
-                        let msg = match world.value_regs.get(*src + base).copied().flatten() {
+                        let msg = match world.machine.value_regs.get(*src + base).copied().flatten()
+                        {
                             Some(r) => {
                                 let head = force(ir, world, r, drops);
                                 chain_to_text(world, head).unwrap_or_else(|| {
@@ -3003,7 +3043,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                             None => "error: the message operand is absent".to_string(),
                         };
                         latch_fault(ir, world, &msg);
-                        world.value_regs[*dst + base] = None;
+                        world.machine.value_regs[*dst + base] = None;
                     }
                 }
                 Op::SetError => {
@@ -3037,18 +3077,19 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let dst = &dst_val;
                     let value = value;
                     {
-                        let n = world.block_len;
+                        let n = world.heap.block_len;
                         let di = match take_buffer_page(ir, world) {
                             Some(id) => id,
                             None => {
-                                world.value_regs[*dst + base] = None;
+                                world.machine.value_regs[*dst + base] = None;
                                 return;
                             }
                         };
                         di.with_data_mut(|b| {
                             crate::buffer_math::fill_into(&mut b[..n], T::from_f64(*value))
                         });
-                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                        world.machine.value_regs[*dst + base] =
+                            alloc_owned(ir, world, Value::Buffer(di));
                     }
                 }
                 Op::BufferUn(uop) => {
@@ -3058,7 +3099,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let src_val = args[0];
                     let src = &src_val;
                     {
-                        let n = world.block_len;
+                        let n = world.heap.block_len;
                         let si = buffer_page(ir, world, buffer_operand(world, *src + base));
                         let Some(di) = take_buffer_page(ir, world) else {
                             return;
@@ -3068,7 +3109,8 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         di.with_data_mut(|b| {
                             apply_un_slice(*op, &scratch[..n], &mut b[..n]);
                         });
-                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                        world.machine.value_regs[*dst + base] =
+                            alloc_owned(ir, world, Value::Buffer(di));
                     }
                 }
                 Op::BufferBin(bop) => {
@@ -3080,7 +3122,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let b_val = args[1];
                     let b = &b_val;
                     {
-                        let n = world.block_len;
+                        let n = world.heap.block_len;
                         let ai = buffer_page(ir, world, buffer_operand(world, *a + base));
                         let bi = buffer_page(ir, world, buffer_operand(world, *b + base));
                         let Some(di) = take_buffer_page(ir, world) else {
@@ -3093,7 +3135,8 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         di.with_data_mut(|out| {
                             apply_bin_slice(*op, &sa[..n], &sb[..n], &mut out[..n]);
                         });
-                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                        world.machine.value_regs[*dst + base] =
+                            alloc_owned(ir, world, Value::Buffer(di));
                     }
                 }
                 Op::BufferFill => {
@@ -3103,7 +3146,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let src = &src_val;
                     {
                         // Broadcast a scalar Double value register into a buffer constant.
-                        let n = world.block_len;
+                        let n = world.heap.block_len;
                         // A LIFTED `Double` is `Sum(D#, [Double#])` and a lifted `Int` is
                         // `Sum(I#, [Int#])`, so the payload sits one projection down; the
                         // bare variants are the UNLIFTED primitives a typed program never
@@ -3111,9 +3154,9 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // alone faulted with "buffer fill from an absent or non-numeric
                         // operand" for every `smooth`/`square` program once `D#` became a
                         // constructor.
-                        let v = match world.value_regs.get(*src + base).copied().flatten() {
-                            Some(r) => un_double_hash(&world.arena, r)
-                                .or_else(|| un_int_hash(&world.arena, r).map(|i| i as f64)),
+                        let v = match world.machine.value_regs.get(*src + base).copied().flatten() {
+                            Some(r) => un_double_hash(&world.heap.arena, r)
+                                .or_else(|| un_int_hash(&world.heap.arena, r).map(|i| i as f64)),
                             None => None,
                         };
                         let Some(v) = v else {
@@ -3122,14 +3165,15 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                 world,
                                 "buffer fill from an absent or non-numeric operand",
                             );
-                            world.value_regs[*dst + base] = None;
+                            world.machine.value_regs[*dst + base] = None;
                             return;
                         };
                         let Some(di) = take_buffer_page(ir, world) else {
                             return;
                         };
                         di.with_data_mut(|b| b[..n].fill(T::from_f64(v)));
-                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                        world.machine.value_regs[*dst + base] =
+                            alloc_owned(ir, world, Value::Buffer(di));
                     }
                 }
                 Op::BufferScan => {
@@ -3140,7 +3184,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let coef_val = args[1];
                     let coef = &coef_val;
                     {
-                        let n = world.block_len;
+                        let n = world.heap.block_len;
                         // A missing operand yields a ZERO-LENGTH handle (the fault is
                         // already latched by `buffer_page`), and indexing one panics inside
                         // the slab. Stop here instead: the latched fault ends the tick.
@@ -3150,16 +3194,16 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // evaluated operand because lowering forces it; a `smooth` site does
                         // not, and reading the page of a thunk finds nothing (measured: the
                         // handle was length 0 while the coefficient was fine).
-                        let src_ref = world.value_regs.get(*src + base).copied().flatten();
+                        let src_ref = world.machine.value_regs.get(*src + base).copied().flatten();
                         if let Some(r) = src_ref {
                             force_owned(ir, world, r, drops).inspect(|forced| {
-                                world.value_regs[*src + base] = Some(*forced);
+                                world.machine.value_regs[*src + base] = Some(*forced);
                             });
                         }
                         if buffer_len(ir, world, *src, base) == 0
                             || buffer_len(ir, world, *coef, base) == 0
                         {
-                            world.value_regs[*dst + base] = None;
+                            world.machine.value_regs[*dst + base] = None;
                             return;
                         }
                         let si = buffer_page(ir, world, buffer_operand(world, *src + base));
@@ -3189,7 +3233,8 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                 }
                             });
                         });
-                        world.value_regs[*dst + base] = alloc_owned(ir, world, Value::Buffer(di));
+                        world.machine.value_regs[*dst + base] =
+                            alloc_owned(ir, world, Value::Buffer(di));
                     }
                 }
                 Op::CreateBuiltin(recipe) => {
@@ -3206,12 +3251,12 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                     .get(id as usize)
                                     .and_then(|s| s.as_ref())
                                     .map(|i| i.refs.clone());
-                                world.value_regs[*dst + base] = refs.and_then(|refs| {
+                                world.machine.value_regs[*dst + base] = refs.and_then(|refs| {
                                     alloc_owned(ir, world, Value::Builtin { instance: id, refs })
                                 });
                             }
                             Err(e) => {
-                                world.value_regs[*dst + base] = None;
+                                world.machine.value_regs[*dst + base] = None;
                                 latch_fault(ir, world, &format!("{e:?}"));
                             }
                         }
@@ -3225,14 +3270,14 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // An EMPTY env: the callable has received no arguments yet. Each
                         // `ValueApply` appends one, and the NATIVE `ValueCallBuiltin` path
                         // stays for the fully-applied form until lowering emits this shape.
-                        let empty = match world.arena.alloc(Value::Sum(0, Vec::new())) {
+                        let empty = match world.heap.arena.alloc(Value::Sum(0, Vec::new())) {
                             Ok(e) => e,
                             Err(_) => {
-                                world.value_regs[*dst + base] = None;
+                                world.machine.value_regs[*dst + base] = None;
                                 return;
                             }
                         };
-                        world.value_regs[*dst + base] = alloc_owned(
+                        world.machine.value_regs[*dst + base] = alloc_owned(
                             ir,
                             world,
                             Value::BuiltinCallable {
@@ -3253,12 +3298,17 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     {
                         // The callee is a VALUE (a `Value::Builtin` handle), not a table
                         // index: an instance exists because the program created it.
-                        let handle = world.value_regs.get(*callee + base).copied().flatten();
-                        let Some(instance) = handle.and_then(|r| match world.arena.get(r) {
+                        let handle = world
+                            .machine
+                            .value_regs
+                            .get(*callee + base)
+                            .copied()
+                            .flatten();
+                        let Some(instance) = handle.and_then(|r| match world.heap.arena.get(r) {
                             Some(Value::Builtin { instance, .. }) => Some(*instance as usize),
                             _ => None,
                         }) else {
-                            world.value_regs[*dst + base] = None;
+                            world.machine.value_regs[*dst + base] = None;
                             latch_fault(ir, world, "foreign callee is not a built-in value");
                             return;
                         };
@@ -3276,10 +3326,10 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                             // `runSTArray` additionally FREEZES the region's `STArray`
                             // result into an immutable `Array` before the region unwinds.
                             let freeze = matches!(op, crate::ir::ValueEffectOp::RunSTArray);
-                            let st_value = args
-                                .first()
-                                .and_then(|a| world.value_regs.get(*a + base).copied().flatten());
-                            world.value_regs[*dst + base] = match st_value {
+                            let st_value = args.first().and_then(|a| {
+                                world.machine.value_regs.get(*a + base).copied().flatten()
+                            });
+                            world.machine.value_regs[*dst + base] = match st_value {
                                 Some(st) => exec_runst(ir, world, st, drops, freeze),
                                 None => None,
                             };
@@ -3290,7 +3340,8 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                             let mut fields: Vec<crate::arena::ArenaRef> =
                                 Vec::with_capacity(args.len());
                             for (idx, a) in args.iter().enumerate() {
-                                let Some(r) = world.value_regs.get(*a + base).copied().flatten()
+                                let Some(r) =
+                                    world.machine.value_regs.get(*a + base).copied().flatten()
                                 else {
                                     // `exec_effect` reads the captured operands
                                     // POSITIONALLY, so skipping an unbound one would
@@ -3298,9 +3349,9 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                     // would turn the stored value into the cell handle.
                                     // Typed code cannot reach this; fail loudly instead.
                                     for f in &fields {
-                                        world.arena.drop_ref(*f);
+                                        world.heap.arena.drop_ref(*f);
                                     }
-                                    world.value_regs[*dst + base] = None;
+                                    world.machine.value_regs[*dst + base] = None;
                                     // Name the operand: which effect, which position, which
                                     // register. Without the position the message says only
                                     // "some operand" and the fault cannot be traced to the
@@ -3320,15 +3371,15 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                     Some(c) => fields.push(c),
                                     None => {
                                         for f in &fields {
-                                            world.arena.drop_ref(*f);
+                                            world.heap.arena.drop_ref(*f);
                                         }
-                                        world.value_regs[*dst + base] = None;
+                                        world.machine.value_regs[*dst + base] = None;
                                         return;
                                     }
                                 }
                             }
                             let env = alloc_owned(ir, world, Value::Sum(0, fields));
-                            world.value_regs[*dst + base] = match env {
+                            world.machine.value_regs[*dst + base] = match env {
                                 Some(env) => alloc_owned(
                                     ir,
                                     world,
@@ -3360,7 +3411,7 @@ fn atom_reg(a: &Atom) -> usize {
 
 /// Copy a slot's List/Set element refs into a freshly pooled buffer.
 ///
-/// Returns an OWNED copy of the refs (no borrow of `world.arena` survives), so
+/// Returns an OWNED copy of the refs (no borrow of `world.heap.arena` survives), so
 /// the caller can iterate them while mutating the arena (calling closures,
 /// recounting) without a borrow conflict and without a per-tick heap
 /// allocation. `None` when the register/slot is not the right container kind.
@@ -3395,12 +3446,12 @@ fn pooled_elems_of<T: Transcendental, const BUF: usize>(
     // Snapshot the flat elements FIRST: the pool borrow below needs the arena
     // mutably, so an immutable borrow cannot span it. A `Set` shares the
     // flat-buffer shape; a `List` no longer exists (every list is a `Cons` chain).
-    let flat: Option<Vec<ArenaRef>> = match world.arena.get(r) {
+    let flat: Option<Vec<ArenaRef>> = match world.heap.arena.get(r) {
         Some(Value::Set { elems }) => Some(elems.clone()),
         _ => None,
     };
     if let Some(elems) = flat {
-        let mut out = match world.arena.take_buf(elems.len()) {
+        let mut out = match world.heap.arena.take_buf(elems.len()) {
             Ok(b) => b,
             Err(_) => {
                 latch_exhaustion(ir, world, "value buffer pool");
@@ -3410,8 +3461,8 @@ fn pooled_elems_of<T: Transcendental, const BUF: usize>(
         out.extend_from_slice(&elems);
         return Some(out);
     }
-    match world.arena.get(r) {
-        Some(Value::Nil) => world.arena.take_buf(0).ok(),
+    match world.heap.arena.get(r) {
+        Some(Value::Nil) => world.heap.arena.take_buf(0).ok(),
         Some(Value::Cons(..)) => collect_cons_chain(ir, world, r, what),
         _ => {
             latch_fault(ir, world, &format!("{what}: operand is not a list"));
@@ -3441,10 +3492,10 @@ fn alloc_cons_chain<T: Transcendental, const BUF: usize>(
         match alloc_owned(ir, world, Value::Cons(head, tail)) {
             Some(c) => tail = c,
             None => {
-                world.arena.drop_ref(head);
-                world.arena.drop_ref(tail);
+                world.heap.arena.drop_ref(head);
+                world.heap.arena.drop_ref(tail);
                 for r in elems {
-                    world.arena.drop_ref(r);
+                    world.heap.arena.drop_ref(r);
                 }
                 return None;
             }
@@ -3483,7 +3534,7 @@ fn chars_to_chain<T: Transcendental, const BUF: usize>(
         let cell = match alloc_owned(ir, world, Value::Sum(0, vec![payload])) {
             Some(c) => c,
             None => {
-                world.arena.drop_ref(payload);
+                world.heap.arena.drop_ref(payload);
                 return None;
             }
         };
@@ -3499,20 +3550,20 @@ fn chain_to_text<T: Transcendental, const BUF: usize>(
     world: &WorldState<T, BUF>,
     r: ArenaRef,
 ) -> Option<String> {
-    match world.arena.get(r) {
+    match world.heap.arena.get(r) {
         Some(Value::Nil) => Some(String::new()),
         Some(Value::Cons(_, _)) => {
             let mut out = String::new();
             let mut cur = Some(r);
             while let Some(c) = cur {
-                match world.arena.get(c) {
+                match world.heap.arena.get(c) {
                     Some(Value::Nil) => break,
                     Some(Value::Cons(head, tail)) => {
-                        match world.arena.get(*head) {
+                        match world.heap.arena.get(*head) {
                             // A `Char` element is `C# Char#`: tag 0 over the
                             // unlifted code point. Nothing else is a Char.
                             Some(Value::Sum(0, fields)) if !fields.is_empty() => {
-                                match world.arena.get(fields[0]) {
+                                match world.heap.arena.get(fields[0]) {
                                     Some(Value::IntHash(cp)) => out.push(
                                         char::from_u32(*cp as u32)
                                             .unwrap_or(char::REPLACEMENT_CHARACTER),
@@ -3542,8 +3593,8 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
     start: ArenaRef,
     what: &str,
 ) -> Option<Vec<ArenaRef>> {
-    let cap = world.arena.capacity();
-    let mut out = match world.arena.take_buf(0) {
+    let cap = world.heap.arena.capacity();
+    let mut out = match world.heap.arena.take_buf(0) {
         Ok(b) => b,
         Err(_) => {
             latch_exhaustion(ir, world, "value buffer pool");
@@ -3554,7 +3605,7 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
     let mut seen = 0usize;
     loop {
         let node = force(ir, world, cur, &mut Vec::new());
-        match world.arena.get(node) {
+        match world.heap.arena.get(node) {
             Some(Value::Cons(h, t)) => {
                 let (head, tail) = (*h, *t);
                 // BORROWED, not owned: the source chain keeps its own claim, and
@@ -3564,7 +3615,7 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
                 out.push(head);
                 seen += 1;
                 if seen > cap {
-                    world.arena.put_buf(out);
+                    world.heap.arena.put_buf(out);
                     latch_fault(ir, world, &format!("{what}: list is too long"));
                     return None;
                 }
@@ -3575,7 +3626,7 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
             }
             Some(Value::Nil) => break,
             _ => {
-                world.arena.put_buf(out);
+                world.heap.arena.put_buf(out);
                 latch_fault(ir, world, &format!("{what}: cons tail is not a list"));
                 return None;
             }
@@ -3599,10 +3650,10 @@ fn pooled_elems_of_ref<T: Transcendental, const BUF: usize>(
 ) -> Option<Vec<ArenaRef>> {
     // An empty list needs no walk: answer with an empty pooled buffer. The pool
     // borrow needs the arena mutably, so an immutable borrow cannot span it.
-    if matches!(world.arena.get(r), Some(Value::Nil)) {
-        return world.arena.take_buf(0).ok();
+    if matches!(world.heap.arena.get(r), Some(Value::Nil)) {
+        return world.heap.arena.take_buf(0).ok();
     }
-    match world.arena.get(r) {
+    match world.heap.arena.get(r) {
         Some(Value::Cons(..)) => collect_cons_chain(ir, world, r, "list operand"),
         _ => None,
     }
@@ -3620,18 +3671,18 @@ fn pooled_array_elems_of<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     r: ArenaRef,
 ) -> Option<Vec<ArenaRef>> {
-    let len = match world.arena.get(r) {
+    let len = match world.heap.arena.get(r) {
         Some(Value::Array { elems, .. }) => elems.len(),
         _ => return None,
     };
-    let mut out = match world.arena.take_buf(len) {
+    let mut out = match world.heap.arena.take_buf(len) {
         Ok(b) => b,
         Err(_) => {
             latch_exhaustion(ir, world, "value buffer pool");
             return None;
         }
     };
-    if let Some(elems) = match world.arena.get(r) {
+    if let Some(elems) = match world.heap.arena.get(r) {
         Some(Value::Array { elems, .. }) => Some(elems),
         _ => None,
     } {
@@ -3655,7 +3706,7 @@ fn copy_array_elems<T: Transcendental, const BUF: usize>(
     let out = pooled_array_elems_of(ir, world, r)?;
     for e in &out {
         // `copy` shares the same ref with a fresh claim (RC++).
-        _ = world.arena.copy(*e);
+        _ = world.heap.arena.copy(*e);
     }
     Some(out)
 }
@@ -3671,7 +3722,7 @@ fn indexed_assoc<T: Transcendental, const BUF: usize>(
     world: &WorldState<T, BUF>,
     pair: ArenaRef,
 ) -> Result<(ArenaRef, ArenaRef), &'static str> {
-    let fields = match world.arena.get(pair) {
+    let fields = match world.heap.arena.get(pair) {
         Some(Value::Sum(_, fields)) if fields.len() == 2 => fields,
         _ => return Err("association is not a Tuple2"),
     };
@@ -3703,12 +3754,12 @@ fn alloc_int_bounds<T: Transcendental, const BUF: usize>(
     let hi_ref = alloc_int(ir, world, hi);
     match (lo_ref, hi_ref) {
         (Some(l), Some(h)) => {
-            let mut fields = match world.arena.take_buf(2) {
+            let mut fields = match world.heap.arena.take_buf(2) {
                 Ok(b) => b,
                 Err(_) => {
                     latch_exhaustion(ir, world, "value buffer pool");
-                    world.arena.drop_ref(l);
-                    world.arena.drop_ref(h);
+                    world.heap.arena.drop_ref(l);
+                    world.heap.arena.drop_ref(h);
                     return None;
                 }
             };
@@ -3718,10 +3769,10 @@ fn alloc_int_bounds<T: Transcendental, const BUF: usize>(
         }
         (l, h) => {
             if let Some(l) = l {
-                world.arena.drop_ref(l);
+                world.heap.arena.drop_ref(l);
             }
             if let Some(h) = h {
-                world.arena.drop_ref(h);
+                world.heap.arena.drop_ref(h);
             }
             None
         }
@@ -3741,9 +3792,9 @@ fn forced_bigint<T: Transcendental, const BUF: usize>(
     drops: &mut Vec<ArenaRef>,
 ) -> Option<BigInt> {
     let r = force(ir, world, r, drops);
-    match world.arena.get(r) {
+    match world.heap.arena.get(r) {
         Some(Value::IntHash(i)) => Some(BigInt::from(*i)),
-        Some(Value::Sum(..)) => integer_of(&world.arena, r),
+        Some(Value::Sum(..)) => integer_of(&world.heap.arena, r),
         _ => None,
     }
 }
@@ -3850,7 +3901,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
     // application order. Reading them from the env instead of from registers is
     // what removes the register from a primitive's call: `map f xs` cannot name
     // two registers because it no longer has any to name.
-    let args: Vec<ArenaRef> = match world.arena.get(env) {
+    let args: Vec<ArenaRef> = match world.heap.arena.get(env) {
         Some(Value::Sum(_, fs)) => fs.clone(),
         _ => Vec::new(),
     };
@@ -3860,11 +3911,11 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
     // demand loop below. Nil has no arguments to demand.
     match op {
         LazyCons => {
-            let Some(xr) = Some(args[0]).and_then(|r| world.arena.copy(r).ok()) else {
+            let Some(xr) = Some(args[0]).and_then(|r| world.heap.arena.copy(r).ok()) else {
                 return None;
             };
-            let Some(tr) = Some(args[1]).and_then(|r| world.arena.copy(r).ok()) else {
-                world.arena.drop_ref(xr);
+            let Some(tr) = Some(args[1]).and_then(|r| world.heap.arena.copy(r).ok()) else {
+                world.heap.arena.drop_ref(xr);
                 return None;
             };
             return alloc_owned(ir, world, Value::Cons(xr, tr));
@@ -3886,7 +3937,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
     let mut forced_args: Vec<ArenaRef> = Vec::with_capacity(args.len());
     for &a in args {
         let head = force(ir, world, a, drops);
-        if matches!(world.arena.get(head), Some(Value::Bottom)) {
+        if matches!(world.heap.arena.get(head), Some(Value::Bottom)) {
             // A bottom operand is a fault, and a CLASSIFIER states which one.
             // The blank propagation that follows would reach the consumer
             // (`write`) and be reported there, naming the stream instead of the
@@ -3917,13 +3968,13 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let Some(mut src) = pooled_elems_of(ir, world, args[1], "cons") else {
                 return None;
             };
-            let Some(xr) = Some(args[0]).and_then(|r| world.arena.copy(r).ok()) else {
+            let Some(xr) = Some(args[0]).and_then(|r| world.heap.arena.copy(r).ok()) else {
                 return None;
             };
             for e in &src {
-                _ = world.arena.copy(*e);
+                _ = world.heap.arena.copy(*e);
             }
-            let mut out = match world.arena.take_buf(src.len() + 1) {
+            let mut out = match world.heap.arena.take_buf(src.len() + 1) {
                 Ok(b) => b,
                 Err(_) => {
                     latch_exhaustion(ir, world, "value buffer pool");
@@ -3933,7 +3984,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             out.push(xr);
             out.append(&mut src);
             // `src`'s refs moved into `out`; return the emptied pooled buffer.
-            world.arena.put_buf(src);
+            world.heap.arena.put_buf(src);
             return alloc_cons_chain(ir, world, out);
         }
         // Handled before the demand loop (they must not force their tail / have
@@ -3959,7 +4010,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // is a silent wrong answer; inference now rejects those, and this
             // arm faults loudly as a belt-and-suspenders so a path that ever
             // slipped through could not answer 0 either.
-            let n: i64 = match Some(args[0]).and_then(|r| world.arena.get(r)) {
+            let n: i64 = match Some(args[0]).and_then(|r| world.heap.arena.get(r)) {
                 Some(Value::Map { pairs, .. }) => pairs.len() as i64,
                 Some(Value::Set { elems }) => elems.len() as i64,
                 Some(Value::Array { elems, .. }) => elems.len() as i64,
@@ -3973,7 +4024,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     let mut count: i64 = 0;
                     loop {
                         let next = force(ir, world, cur, drops);
-                        match world.arena.get(next) {
+                        match world.heap.arena.get(next) {
                             Some(Value::Cons(_, t)) => {
                                 count += 1;
                                 let tail = *t;
@@ -4011,7 +4062,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 let Some(r) = Some(args[0]) else {
                     return None;
                 };
-                match world.arena.get(r) {
+                match world.heap.arena.get(r) {
                     Some(Value::Cons(h, _)) => Some(*h),
                     _ => None,
                 }
@@ -4021,7 +4072,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 // keeps its own ownership). `Nothing`: an empty sum payload.
                 Some(e) => match copy_owned(ir, world, e) {
                     Some(ce) => {
-                        let mut payload = match world.arena.take_buf(1) {
+                        let mut payload = match world.heap.arena.take_buf(1) {
                             Ok(b) => b,
                             Err(_) => {
                                 latch_exhaustion(ir, world, "value buffer pool");
@@ -4044,7 +4095,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let Some(src) = pooled_elems_of(ir, world, args[1], "map") else {
                 return None;
             };
-            let mut out = match world.arena.take_buf(src.len()) {
+            let mut out = match world.heap.arena.take_buf(src.len()) {
                 Ok(b) => b,
                 Err(_) => {
                     latch_exhaustion(ir, world, "value buffer pool");
@@ -4056,7 +4107,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     out.push(o);
                 }
             }
-            world.arena.put_buf(src);
+            world.heap.arena.put_buf(src);
             return alloc_cons_chain(ir, world, out);
         }
         ListEmpty => {
@@ -4073,7 +4124,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // kept slice, then release the extra count on the removed head —
             // the source keeps its single claim, and the head is never freed
             // mid-tick. An empty array list is its own tail; Nil's tail is Nil.
-            match Some(args[0]).and_then(|r| world.arena.get(r)) {
+            match Some(args[0]).and_then(|r| world.heap.arena.get(r)) {
                 Some(Value::Cons(_, t)) => {
                     return copy_owned(ir, world, *t);
                 }
@@ -4088,12 +4139,12 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                         return alloc_cons_chain(ir, world, Vec::new());
                     }
                     for e in &kept {
-                        _ = world.arena.copy(*e);
+                        _ = world.heap.arena.copy(*e);
                     }
                     let head = kept[0];
                     kept.remove(0);
                     return alloc_cons_chain(ir, world, kept);
-                    world.arena.drop_ref(head);
+                    world.heap.arena.drop_ref(head);
                 }
             }
         }
@@ -4105,7 +4156,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let Some(src) = pooled_elems_of(ir, world, args[1], "filter") else {
                 return None;
             };
-            let mut kept = match world.arena.take_buf(src.len()) {
+            let mut kept = match world.heap.arena.take_buf(src.len()) {
                 Ok(b) => b,
                 Err(_) => {
                     latch_exhaustion(ir, world, "value buffer pool");
@@ -4116,6 +4167,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 let pred = call_closure_single(ir, world, args[0], *e, drops);
                 let is_keep = match pred {
                     Some(pr) => world
+                        .heap
                         .arena
                         .get(pr)
                         .and_then(|v| v.as_bool())
@@ -4123,15 +4175,15 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     None => false,
                 };
                 if is_keep {
-                    if let Ok(c) = world.arena.copy(*e) {
+                    if let Ok(c) = world.heap.arena.copy(*e) {
                         kept.push(c);
                     }
                 }
                 if let Some(pr) = pred {
-                    world.arena.drop_ref(pr);
+                    world.heap.arena.drop_ref(pr);
                 }
             }
-            world.arena.put_buf(src);
+            world.heap.arena.put_buf(src);
             return alloc_cons_chain(ir, world, kept);
         }
         ConcatMap => {
@@ -4141,7 +4193,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let Some(src) = pooled_elems_of(ir, world, args[1], "concatMap") else {
                 return None;
             };
-            let mut out = match world.arena.take_buf(src.len()) {
+            let mut out = match world.heap.arena.take_buf(src.len()) {
                 Ok(b) => b,
                 Err(_) => {
                     latch_exhaustion(ir, world, "value buffer pool");
@@ -4152,16 +4204,16 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 if let Some(lr) = call_closure_single(ir, world, args[0], *e, drops) {
                     if let Some(sub) = pooled_elems_of_ref(ir, world, lr) {
                         for s in &sub {
-                            if let Ok(c) = world.arena.copy(*s) {
+                            if let Ok(c) = world.heap.arena.copy(*s) {
                                 out.push(c);
                             }
                         }
-                        world.arena.put_buf(sub);
+                        world.heap.arena.put_buf(sub);
                     }
-                    world.arena.drop_ref(lr);
+                    world.heap.arena.drop_ref(lr);
                 }
             }
-            world.arena.put_buf(src);
+            world.heap.arena.put_buf(src);
             return alloc_cons_chain(ir, world, out);
         }
         AppendList => {
@@ -4174,12 +4226,12 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 return None;
             };
             for e in &left {
-                _ = world.arena.copy(*e);
+                _ = world.heap.arena.copy(*e);
             }
             for e in &right {
-                _ = world.arena.copy(*e);
+                _ = world.heap.arena.copy(*e);
             }
-            let mut out = match world.arena.take_buf(left.len() + right.len()) {
+            let mut out = match world.heap.arena.take_buf(left.len() + right.len()) {
                 Ok(b) => b,
                 Err(_) => {
                     latch_exhaustion(ir, world, "value buffer pool");
@@ -4188,8 +4240,8 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             };
             out.append(&mut left);
             out.append(&mut right);
-            world.arena.put_buf(left);
-            world.arena.put_buf(right);
+            world.heap.arena.put_buf(left);
+            world.heap.arena.put_buf(right);
             return alloc_cons_chain(ir, world, out);
         }
         ConcatString => {
@@ -4208,8 +4260,8 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // `Double` (`Sum(D#, [Double#])`), and the bare payload when IR wrote
             // one directly.
             let v = Some(args[0]).and_then(|r| {
-                un_double_hash(&world.arena, r)
-                    .or_else(|| world.arena.get(r).and_then(value_to_f64))
+                un_double_hash(&world.heap.arena, r)
+                    .or_else(|| world.heap.arena.get(r).and_then(value_to_f64))
             });
             return v.and_then(|x| chars_to_chain(ir, world, &format!("{x:?}")));
         }
@@ -4219,8 +4271,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // so the word is one projection down (`unI#`). A `Double` operand is
             // truncated defensively; typing makes it unreachable.
             let v = Some(args[0]).and_then(|r| {
-                un_int_hash(&world.arena, r)
-                    .or_else(|| world.arena.get(r).and_then(value_to_f64).map(|f| f as i64))
+                un_int_hash(&world.heap.arena, r).or_else(|| {
+                    world
+                        .heap
+                        .arena
+                        .get(r)
+                        .and_then(value_to_f64)
+                        .map(|f| f as i64)
+                })
             });
             return v.and_then(|i| chars_to_chain(ir, world, &i.to_string()));
         }
@@ -4232,7 +4290,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let v = match Some(args[0]) {
                 Some(r) => {
                     let head = force(ir, world, r, drops);
-                    integer_of(&world.arena, head).map(|i| i.to_string())
+                    integer_of(&world.heap.arena, head).map(|i| i.to_string())
                 }
                 None => None,
             };
@@ -4291,33 +4349,33 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         // and the shape cannot say — measured on GHC 9.10.3, `a = I# 42#` and
         // `b = IS 42#` are the same tag over the same `Int#` payload.
         NegateInt => {
-            let v = Some(args[0]).and_then(|r| un_int_hash(&world.arena, r));
+            let v = Some(args[0]).and_then(|r| un_int_hash(&world.heap.arena, r));
             return v.and_then(|i| alloc_int(ir, world, 0i64.wrapping_sub(i)));
         }
         AbsInt => {
             // `wrapping_abs`: `i64::MIN` has no positive counterpart, and GHC
             // 9.10.3's `abs (minBound :: Int)` is `minBound` — measured. The
             // exact answer belongs to `AbsInteger` below, not here.
-            let v = Some(args[0]).and_then(|r| un_int_hash(&world.arena, r));
+            let v = Some(args[0]).and_then(|r| un_int_hash(&world.heap.arena, r));
             return v.and_then(|i| alloc_int(ir, world, i.wrapping_abs()));
         }
         SignumInt => {
-            let v = Some(args[0]).and_then(|r| un_int_hash(&world.arena, r));
+            let v = Some(args[0]).and_then(|r| un_int_hash(&world.heap.arena, r));
             return v.and_then(|i| alloc_int(ir, world, i.signum()));
         }
         NegateInteger => {
-            let v = Some(args[0]).and_then(|r| integer_of(&world.arena, r));
+            let v = Some(args[0]).and_then(|r| integer_of(&world.heap.arena, r));
             return v.and_then(|i| alloc_integer(ir, world, num_bigint::BigInt::from(-i)));
         }
         AbsInteger => {
             // EXACT: no machine word, so `abs minBound :: Integer` is `+2^63`
             // (GHC agrees) — the OPPOSITE of `AbsInt`, which is why one
             // instruction cannot serve both.
-            let v = Some(args[0]).and_then(|r| integer_of(&world.arena, r));
+            let v = Some(args[0]).and_then(|r| integer_of(&world.heap.arena, r));
             return v.and_then(|i| alloc_integer(ir, world, i.magnitude().clone().into()));
         }
         SignumInteger => {
-            let v = Some(args[0]).and_then(|r| integer_of(&world.arena, r));
+            let v = Some(args[0]).and_then(|r| integer_of(&world.heap.arena, r));
             return v.and_then(|i| {
                 let zero = num_bigint::BigInt::from(0);
                 let sign = if i < zero {
@@ -4368,7 +4426,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         RecipBuffer => {
             let handle = {
                 let h = force(ir, world, args[0], drops);
-                match world.arena.get(h) {
+                match world.heap.arena.get(h) {
                     Some(Value::Buffer(handle)) => Some(handle.clone()),
                     _ => None,
                 }
@@ -4553,7 +4611,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 return None;
             };
             let x = force(ir, world, a, drops);
-            match un_int_hash(&world.arena, x) {
+            match un_int_hash(&world.heap.arena, x) {
                 Some(i) => alloc_integer(ir, world, BigInt::from(i)),
                 None => {
                     latch_fault(ir, world, "`__to_integer_int` needs an `Int` operand");
@@ -4569,7 +4627,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 return None;
             };
             let x = force(ir, world, a, drops);
-            match integer_of(&world.arena, x) {
+            match integer_of(&world.heap.arena, x) {
                 Some(n) => alloc_integer(ir, world, n),
                 None => {
                     latch_fault(
@@ -4589,7 +4647,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         NegateBuffer => {
             let handle = {
                 let h = force(ir, world, args[0], drops);
-                match world.arena.get(h) {
+                match world.heap.arena.get(h) {
                     Some(Value::Buffer(handle)) => Some(handle.clone()),
                     _ => None,
                 }
@@ -4604,7 +4662,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         AbsBuffer => {
             let handle = {
                 let h = force(ir, world, args[0], drops);
-                match world.arena.get(h) {
+                match world.heap.arena.get(h) {
                     Some(Value::Buffer(handle)) => Some(handle.clone()),
                     _ => None,
                 }
@@ -4619,7 +4677,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         SignumBuffer => {
             let handle = {
                 let h = force(ir, world, args[0], drops);
-                match world.arena.get(h) {
+                match world.heap.arena.get(h) {
                     Some(Value::Buffer(handle)) => Some(handle.clone()),
                     _ => None,
                 }
@@ -4649,16 +4707,16 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 return None;
             };
             let Some(bounds) = Some(args[0]) else {
-                world.arena.put_buf(elems);
+                world.heap.arena.put_buf(elems);
                 latch_fault(ir, world, "arrayFromList: bounds operand is unbound");
                 return None;
             };
             let Some(bounds) = copy_owned(ir, world, bounds) else {
-                world.arena.put_buf(elems);
+                world.heap.arena.put_buf(elems);
                 return None;
             };
             for e in &elems {
-                _ = world.arena.copy(*e);
+                _ = world.heap.arena.copy(*e);
             }
             return alloc_owned(ir, world, Value::Array { bounds, elems });
         }
@@ -4691,7 +4749,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let mut elems = Vec::new();
             if size > 0 {
                 let n = usize::try_from(size).unwrap_or(usize::MAX);
-                let mut buf = match world.arena.take_buf(n) {
+                let mut buf = match world.heap.arena.take_buf(n) {
                     Ok(b) => b,
                     Err(_) => {
                         latch_exhaustion(ir, world, "value buffer pool");
@@ -4700,7 +4758,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 };
                 let mut ok = true;
                 for _ in 0..n {
-                    match world.arena.copy(init) {
+                    match world.heap.arena.copy(init) {
                         Ok(r) => buf.push(r),
                         Err(_) => {
                             ok = false;
@@ -4710,9 +4768,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
                 if !ok {
                     for r in &buf {
-                        world.arena.drop_ref(*r);
+                        world.heap.arena.drop_ref(*r);
                     }
-                    world.arena.put_buf(buf);
+                    world.heap.arena.put_buf(buf);
                     latch_exhaustion(ir, world, "value arena capacity");
                     return None;
                 }
@@ -4720,9 +4778,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             }
             let Some(bounds) = copy_owned(ir, world, bounds) else {
                 for r in &elems {
-                    world.arena.drop_ref(*r);
+                    world.heap.arena.drop_ref(*r);
                 }
-                world.arena.put_buf(elems);
+                world.heap.arena.put_buf(elems);
                 return None;
             };
             return alloc_owned(ir, world, Value::Array { bounds, elems });
@@ -4757,7 +4815,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let mut elems = Vec::new();
             if size > 0 {
                 let n = usize::try_from(size).unwrap_or(usize::MAX);
-                match world.arena.take_buf(n) {
+                match world.heap.arena.take_buf(n) {
                     Ok(buf) => elems = buf,
                     Err(_) => {
                         latch_exhaustion(ir, world, "value buffer pool");
@@ -4770,18 +4828,18 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 // cell, so every position observes the same divergence). The
                 // construction shape mirrors `ValueCallLazy`.
                 let Some(frag) = ir.array_hole_frag else {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     latch_fault(ir, world, "arrayFromAssocs: no hole fragment");
                     return None;
                 };
                 let Some(cell) = alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced))
                 else {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     return None;
                 };
                 let Some(env) = alloc_owned(ir, world, Value::Sum(0, vec![])) else {
-                    world.arena.drop_ref(cell);
-                    world.arena.put_buf(elems);
+                    world.heap.arena.drop_ref(cell);
+                    world.heap.arena.put_buf(elems);
                     return None;
                 };
                 let Some(hole) = alloc_owned(
@@ -4794,9 +4852,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                         cell: Some(cell),
                     },
                 ) else {
-                    world.arena.drop_ref(env);
-                    world.arena.drop_ref(cell);
-                    world.arena.put_buf(elems);
+                    world.heap.arena.drop_ref(env);
+                    world.heap.arena.drop_ref(cell);
+                    world.heap.arena.put_buf(elems);
                     return None;
                 };
                 // `size` claims on the same ref: one claim per slot, released
@@ -4805,7 +4863,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 // claim per slot (mirrors the `arraySeed` fill).
                 let mut ok = true;
                 for _ in 0..n {
-                    match world.arena.copy(hole) {
+                    match world.heap.arena.copy(hole) {
                         Ok(c) => elems.push(c),
                         Err(_) => {
                             ok = false;
@@ -4815,14 +4873,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 }
                 if !ok {
                     for r in &elems {
-                        world.arena.drop_ref(*r);
+                        world.heap.arena.drop_ref(*r);
                     }
-                    world.arena.drop_ref(hole);
-                    world.arena.put_buf(elems);
+                    world.heap.arena.drop_ref(hole);
+                    world.heap.arena.put_buf(elems);
                     latch_exhaustion(ir, world, "value arena capacity");
                     return None;
                 }
-                world.arena.drop_ref(hole);
+                world.heap.arena.drop_ref(hole);
             }
             // Overlay the associations: each already carries its FLAT offset
             // (computed by the language's `index b i`), so this reads the offset
@@ -4830,9 +4888,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // gives last-wins, GHC's measured rule.
             let Some(assocs) = pooled_elems_of(ir, world, args[2], "array") else {
                 for r in &elems {
-                    world.arena.drop_ref(*r);
+                    world.heap.arena.drop_ref(*r);
                 }
-                world.arena.put_buf(elems);
+                world.heap.arena.put_buf(elems);
                 latch_fault(
                     ir,
                     world,
@@ -4843,7 +4901,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let mut fault: Option<String> = None;
             let mut aborted = false;
             for pair in &assocs {
-                let fields = match world.arena.get(*pair) {
+                let fields = match world.heap.arena.get(*pair) {
                     Some(Value::Sum(_, fields)) if fields.len() == 2 => [fields[0], fields[1]],
                     _ => {
                         fault = Some(String::from("arrayFromAssocs: association is not a Tuple2"));
@@ -4871,14 +4929,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 };
                 let old = elems[pos as usize];
                 elems[pos as usize] = fresh;
-                world.arena.drop_ref(old);
+                world.heap.arena.drop_ref(old);
             }
-            world.arena.put_buf(assocs);
+            world.heap.arena.put_buf(assocs);
             if aborted {
                 for r in &elems {
-                    world.arena.drop_ref(*r);
+                    world.heap.arena.drop_ref(*r);
                 }
-                world.arena.put_buf(elems);
+                world.heap.arena.put_buf(elems);
                 if let Some(why) = fault {
                     latch_fault(ir, world, &why);
                 }
@@ -4886,9 +4944,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             }
             let Some(bounds) = copy_owned(ir, world, bounds) else {
                 for r in &elems {
-                    world.arena.drop_ref(*r);
+                    world.heap.arena.drop_ref(*r);
                 }
-                world.arena.put_buf(elems);
+                world.heap.arena.put_buf(elems);
                 return None;
             };
             return alloc_owned(ir, world, Value::Array { bounds, elems });
@@ -4896,7 +4954,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
         ArrayBounds => {
             // arrayBounds arr: a direct primitive read of the stored bounds
             // value. The result claims its own ref.
-            let bounds = match Some(args[0]).and_then(|r| world.arena.get(r)) {
+            let bounds = match Some(args[0]).and_then(|r| world.heap.arena.get(r)) {
                 Some(Value::Array { bounds, .. }) => Some(*bounds),
                 _ => None,
             };
@@ -4937,7 +4995,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let size_reg = match Some(args[1]) {
                 Some(r) => r,
                 None => {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     latch_fault(ir, world, "listArray: the rangeSize operand is unbound");
                     return None;
                 }
@@ -4949,7 +5007,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 // `safeRangeSize`).
                 Some(n) => n.max(0),
                 None => {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     latch_fault(ir, world, "listArray: rangeSize is not an integral number");
                     return None;
                 }
@@ -4966,14 +5024,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 // for `expected`, copy the borrowed refs across (no RC), return
                 // the old buffer.
                 if elems.capacity() < expected as usize {
-                    match world.arena.take_buf(expected as usize) {
+                    match world.heap.arena.take_buf(expected as usize) {
                         Ok(mut bigger) => {
                             bigger.extend_from_slice(&elems);
-                            world.arena.put_buf(elems);
+                            world.heap.arena.put_buf(elems);
                             elems = bigger;
                         }
                         Err(_) => {
-                            world.arena.put_buf(elems);
+                            world.heap.arena.put_buf(elems);
                             latch_exhaustion(ir, world, "value buffer pool");
                             return None;
                         }
@@ -4983,18 +5041,18 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 // callable over the synthetic hole fragment with an empty env
                 // and a memo cell (see that arm for the construction shape).
                 let Some(frag) = ir.array_hole_frag else {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     latch_fault(ir, world, "listArray: no hole fragment");
                     return None;
                 };
                 let Some(cell) = alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced))
                 else {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     return None;
                 };
                 let Some(env) = alloc_owned(ir, world, Value::Sum(0, vec![])) else {
-                    world.arena.drop_ref(cell);
-                    world.arena.put_buf(elems);
+                    world.heap.arena.drop_ref(cell);
+                    world.heap.arena.put_buf(elems);
                     return None;
                 };
                 let Some(hole) = alloc_owned(
@@ -5007,9 +5065,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                         cell: Some(cell),
                     },
                 ) else {
-                    world.arena.drop_ref(env);
-                    world.arena.drop_ref(cell);
-                    world.arena.put_buf(elems);
+                    world.heap.arena.drop_ref(env);
+                    world.heap.arena.drop_ref(cell);
+                    world.heap.arena.put_buf(elems);
                     return None;
                 };
                 // Push the RAW hole ref (NO `copy`): the claim loop below gives
@@ -5021,28 +5079,28 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 pad_hole = Some(hole);
             }
             let Some(bounds) = Some(args[0]) else {
-                world.arena.put_buf(elems);
+                world.heap.arena.put_buf(elems);
                 if let Some(hole) = pad_hole {
-                    world.arena.drop_ref(hole);
+                    world.heap.arena.drop_ref(hole);
                 }
                 latch_fault(ir, world, "listArray: bounds operand is unbound");
                 return None;
             };
             let Some(bounds) = copy_owned(ir, world, bounds) else {
-                world.arena.put_buf(elems);
+                world.heap.arena.put_buf(elems);
                 if let Some(hole) = pad_hole {
-                    world.arena.drop_ref(hole);
+                    world.heap.arena.drop_ref(hole);
                 }
                 return None;
             };
             for e in &elems {
-                _ = world.arena.copy(*e);
+                _ = world.heap.arena.copy(*e);
             }
             if let Some(hole) = pad_hole {
                 // Release the builder's claim AFTER the claim loop: the slot now
                 // has one claim per padded copy, which the array's drop
                 // balances.
-                world.arena.drop_ref(hole);
+                world.heap.arena.drop_ref(hole);
             }
             return alloc_owned(ir, world, Value::Array { bounds, elems });
         }
@@ -5054,7 +5112,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // bounded by the arena's free slots up front, so an absurd computed
             // range is a clean fault rather than a long futile allocation.
             let bounds_fields: Option<Vec<ArenaRef>> = Some(args[0])
-                .and_then(|r| world.arena.get(r))
+                .and_then(|r| world.heap.arena.get(r))
                 .map(|v| match v {
                     // A `Tuple2` is a product — constructor 0 of its type — so it
                     // may arrive as a tagless `Record` or a `Sum(0, …)`.
@@ -5093,10 +5151,12 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             };
             let (k0, k1) = match (
                 world
+                    .heap
                     .arena
                     .get(fields[0])
                     .map(|v| integral_kind(v).is_some()),
                 world
+                    .heap
                     .arena
                     .get(fields[1])
                     .map(|v| integral_kind(v).is_some()),
@@ -5112,11 +5172,13 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // element type follows the WIDEST operand, and a pair is always
             // homogeneous in a well-typed program.
             let integer = world
+                .heap
                 .arena
                 .get(fields[0])
                 .map(|v| matches!(v, Value::Sum(..)))
                 .unwrap_or(false)
                 || world
+                    .heap
                     .arena
                     .get(fields[1])
                     .map(|v| matches!(v, Value::Sum(..)))
@@ -5149,7 +5211,11 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 // free-slot bound below.
                 usize::try_from((hi as i128) - (lo as i128) + 1).unwrap_or(usize::MAX)
             };
-            let free_slots = world.arena.capacity().saturating_sub(world.arena.live());
+            let free_slots = world
+                .heap
+                .arena
+                .capacity()
+                .saturating_sub(world.heap.arena.live());
             if n > free_slots {
                 latch_fault(
                     ir,
@@ -5158,7 +5224,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 );
                 return None;
             }
-            let Some(mut elems) = (match world.arena.take_buf(n) {
+            let Some(mut elems) = (match world.heap.arena.take_buf(n) {
                 Ok(b) => Some(b),
                 Err(_) => {
                     latch_exhaustion(ir, world, "value buffer pool");
@@ -5198,7 +5264,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // the last is a clean runtime fault through the latched channel,
             // never a panic and never an index into the element Vec (design
             // §Fault policy).
-            let len = match Some(args[0]).and_then(|r| world.arena.get(r)) {
+            let len = match Some(args[0]).and_then(|r| world.heap.arena.get(r)) {
                 Some(Value::Array { elems, .. }) => elems.len(),
                 _ => {
                     latch_fault(ir, world, "arrayIndexFlat: operand is not an array");
@@ -5221,7 +5287,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 latch_fault(ir, world, "arrayIndexFlat: index out of range");
                 return None;
             };
-            let elem = match Some(args[0]).and_then(|r| world.arena.get(r)) {
+            let elem = match Some(args[0]).and_then(|r| world.heap.arena.get(r)) {
                 Some(Value::Array { elems, .. }) => Some(elems[pos]),
                 _ => None,
             };
@@ -5263,7 +5329,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 return None;
             };
             let Some(mut out) = copy_array_elems(ir, world, args[0]) else {
-                world.arena.put_buf(assocs);
+                world.heap.arena.put_buf(assocs);
                 latch_fault(ir, world, &format!("{op_name}: operand is not an array"));
                 return None;
             };
@@ -5322,7 +5388,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                         // mid-tick and the original stays intact.
                         let old = out[pos];
                         out[pos] = f;
-                        world.arena.drop_ref(old);
+                        world.heap.arena.drop_ref(old);
                     }
                     None => {
                         // An update only fails on arena exhaustion (already
@@ -5335,28 +5401,29 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     }
                 }
             }
-            world.arena.put_buf(assocs);
+            world.heap.arena.put_buf(assocs);
             if aborted {
                 // Release exactly the claims the result payload holds (the
                 // source array's claims are untouched).
                 for r in &out {
-                    world.arena.drop_ref(*r);
+                    world.heap.arena.drop_ref(*r);
                 }
-                world.arena.put_buf(out);
+                world.heap.arena.put_buf(out);
                 if let Some(why) = fault {
                     latch_fault(ir, world, &why);
                 }
                 return None;
             }
-            let Some(Value::Array { bounds, .. }) = Some(args[0]).and_then(|r| world.arena.get(r))
+            let Some(Value::Array { bounds, .. }) =
+                Some(args[0]).and_then(|r| world.heap.arena.get(r))
             else {
                 unreachable!("the source was read as an array above");
             };
-            let Some(bounds) = world.arena.copy(*bounds).ok() else {
+            let Some(bounds) = world.heap.arena.copy(*bounds).ok() else {
                 for r in &out {
-                    world.arena.drop_ref(*r);
+                    world.heap.arena.drop_ref(*r);
                 }
-                world.arena.put_buf(out);
+                world.heap.arena.put_buf(out);
                 return None;
             };
             return alloc_owned(ir, world, Value::Array { bounds, elems: out });
@@ -5371,13 +5438,17 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // block: a handle shorter than `block_len` would make the slice
             // ranges disagree and panic inside the slab. `block_len` alone was
             // the bound, which held only while every page was exactly `BUF`.
-            let n = world.block_len.min(world.page_pool.len()).min(si.len());
+            let n = world
+                .heap
+                .block_len
+                .min(world.heap.page_pool.len())
+                .min(si.len());
             if n == 0 {
                 return None;
             }
             let mut scratch = [T::ZERO; BUF];
             si.with_data(|s| scratch[..n].copy_from_slice(&s[..n]));
-            let mut elems = match world.arena.take_buf(n) {
+            let mut elems = match world.heap.arena.take_buf(n) {
                 Ok(b) => b,
                 Err(_) => {
                     latch_exhaustion(ir, world, "value buffer pool");
@@ -5390,9 +5461,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     Some(r) => elems.push(r),
                     None => {
                         for r in &elems {
-                            world.arena.drop_ref(*r);
+                            world.heap.arena.drop_ref(*r);
                         }
-                        world.arena.put_buf(elems);
+                        world.heap.arena.put_buf(elems);
                         latch_exhaustion(ir, world, "value arena capacity");
                         return None;
                     }
@@ -5402,9 +5473,9 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // conventional empty range).
             let Some(bounds) = alloc_int_bounds(ir, world, 0, n as i64 - 1) else {
                 for r in &elems {
-                    world.arena.drop_ref(*r);
+                    world.heap.arena.drop_ref(*r);
                 }
-                world.arena.put_buf(elems);
+                world.heap.arena.put_buf(elems);
                 return None;
             };
             return alloc_owned(ir, world, Value::Array { bounds, elems });
@@ -5420,7 +5491,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // ABSOLUTE (the caller already added `base`), so the destination
             // buffer index is `dst` itself. `buffer_page` must not be used
             // here: it would add `base` a second time.
-            let elems = match Some(args[0]).and_then(|r| world.arena.get(r)) {
+            let elems = match Some(args[0]).and_then(|r| world.heap.arena.get(r)) {
                 Some(Value::Array { elems, .. }) => Some(elems),
                 _ => None,
             };
@@ -5444,14 +5515,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 // directly left the whole buffer ZERO — measured as
                 // `[0.0, 0.0, 0.0]` for every `bufferFromArray` program once
                 // `D#` became a constructor.
-                if let Some(f) = un_double_hash(&world.arena, *r) {
+                if let Some(f) = un_double_hash(&world.heap.arena, *r) {
                     scratch[i] = T::from_f64(f);
                 }
             }
             let Some(di) = take_buffer_page(ir, world) else {
                 return None;
             };
-            let n = world.block_len.min(world.page_pool.len());
+            let n = world.heap.block_len.min(world.heap.page_pool.len());
             di.with_data_mut(|b| {
                 let copy = len.min(n);
                 b[..copy].copy_from_slice(&scratch[..copy]);
@@ -5540,7 +5611,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let Some(di) = take_buffer_page(ir, world) else {
                 return None;
             };
-            let n = world.block_len.min(world.page_pool.len());
+            let n = world.heap.block_len.min(world.heap.page_pool.len());
             di.with_data_mut(|b| b[..n].fill(value));
             return alloc_owned(ir, world, Value::Buffer(di));
         }
@@ -5631,15 +5702,15 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                 return None;
             };
             let Some(den_ref) = mk(ir, world, d) else {
-                world.arena.drop_ref(num_ref);
+                world.heap.arena.drop_ref(num_ref);
                 return None;
             };
-            let mut fields = match world.arena.take_buf(2) {
+            let mut fields = match world.heap.arena.take_buf(2) {
                 Ok(b) => b,
                 Err(_) => {
                     latch_exhaustion(ir, world, "value buffer pool");
-                    world.arena.drop_ref(num_ref);
-                    world.arena.drop_ref(den_ref);
+                    world.heap.arena.drop_ref(num_ref);
+                    world.heap.arena.drop_ref(den_ref);
                     return None;
                 }
             };
@@ -5680,7 +5751,7 @@ fn call_closure_args<T: Transcendental, const BUF: usize>(
     let mut callee = closure;
     let mut start = 0usize;
     loop {
-        let (env_ref, fragment_id) = match world.arena.get(callee) {
+        let (env_ref, fragment_id) = match world.heap.arena.get(callee) {
             Some(Value::Callable {
                 fragment,
                 env,
@@ -5769,7 +5840,7 @@ fn fields_len_of<T: Transcendental, const BUF: usize>(
     world: &WorldState<T, BUF>,
     env: ArenaRef,
 ) -> usize {
-    match world.arena.get(env) {
+    match world.heap.arena.get(env) {
         Some(Value::Sum(_, fs)) => fs.len(),
         _ => 0,
     }
@@ -5785,7 +5856,7 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
     // A complete-mode `let` may hold the callee as a lazy thunk: force to WHNF
     // first (a no-op for an eager closure/effect).
     let head = force(ir, world, callee, drops);
-    let kind = match world.arena.get(head) {
+    let kind = match world.heap.arena.get(head) {
         Some(Value::BuiltinCallable { op, env, .. }) => CallableKind::Effect(*op, *env),
         Some(Value::Callable {
             fragment,
@@ -5804,21 +5875,21 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
             // The record is rebuilt rather than mutated: a partially applied
             // operation can be shared (`let f = fold g 0.0`), so one caller's
             // argument must not appear in another's.
-            let mut fields: Vec<ArenaRef> = match world.arena.get(env) {
+            let mut fields: Vec<ArenaRef> = match world.heap.arena.get(env) {
                 Some(Value::Sum(_, fs)) => {
                     let fs = fs.clone();
                     for f in &fs {
-                        let _ = world.arena.copy(*f);
+                        let _ = world.heap.arena.copy(*f);
                     }
                     fs
                 }
                 _ => return None,
             };
-            fields.push(match world.arena.copy(arg) {
+            fields.push(match world.heap.arena.copy(arg) {
                 Ok(c) => c,
                 Err(_) => {
                     for f in &fields {
-                        world.arena.drop_ref(*f);
+                        world.heap.arena.drop_ref(*f);
                     }
                     return None;
                 }
@@ -5840,7 +5911,7 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
             // COMPLETE: run it. The env is the operation's temporary argument
             // record, so it is released whatever the operation returns.
             let out = exec_value_call_builtin(ir, world, op, grown, drops);
-            world.arena.drop_ref(grown);
+            world.heap.arena.drop_ref(grown);
             out
         }
         CallableKind::Effect(crate::arena::PrimOp::Effect(e), env) => {
@@ -5875,7 +5946,7 @@ fn force_owned<T: Transcendental, const BUF: usize>(
         Some(r)
     } else {
         let owned = copy_owned(ir, world, head);
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
         owned
     }
 }
@@ -5890,7 +5961,7 @@ fn st_ref_cell_value<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     h: usize,
 ) -> Option<Option<ArenaRef>> {
-    match world.st_cells.get(h).and_then(|slot| slot.as_ref()) {
+    match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
         Some(StCell::Ref(r)) => Some(Some(*r)),
         Some(StCell::Array { .. }) => {
             latch_fault(ir, world, "STRef operation on an STArray handle");
@@ -5914,26 +5985,26 @@ fn st_ref_cell_store<T: Transcendental, const BUF: usize>(
 ) {
     // Classify BEFORE mutating: `latch_fault` borrows the whole program, so the
     // cell cannot stay borrowed across it.
-    match world.st_cells.get(h).and_then(|slot| slot.as_ref()) {
+    match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
         Some(StCell::Ref(_)) => {}
         Some(StCell::Array { .. }) => {
             latch_fault(ir, world, "STRef operation on an STArray handle");
-            world.arena.drop_ref(stored);
+            world.heap.arena.drop_ref(stored);
             return;
         }
         None => {
             latch_fault(ir, world, "STRef store on a released cell");
-            world.arena.drop_ref(stored);
+            world.heap.arena.drop_ref(stored);
             return;
         }
     }
-    match world.st_cells.get_mut(h) {
+    match world.heap.st_cells.get_mut(h) {
         // The classification above guarantees this arm.
         Some(Some(StCell::Ref(slot))) => {
             let old = std::mem::replace(slot, stored);
-            world.arena.drop_ref(old);
+            world.heap.arena.drop_ref(old);
         }
-        _ => world.arena.drop_ref(stored),
+        _ => world.heap.arena.drop_ref(stored),
     }
 }
 
@@ -5944,7 +6015,7 @@ fn st_array_len<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     h: usize,
 ) -> Option<usize> {
-    match world.st_cells.get(h).and_then(|slot| slot.as_ref()) {
+    match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
         Some(StCell::Array { elems, .. }) => Some(elems.len()),
         Some(StCell::Ref(_)) => {
             latch_fault(ir, world, "STArray operation on an STRef handle");
@@ -5963,7 +6034,7 @@ fn st_array_bounds<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     h: usize,
 ) -> Option<ArenaRef> {
-    match world.st_cells.get(h).and_then(|slot| slot.as_ref()) {
+    match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
         Some(StCell::Array { bounds, .. }) => Some(*bounds),
         Some(StCell::Ref(_)) => {
             latch_fault(ir, world, "STArray operation on an STRef handle");
@@ -5987,7 +6058,7 @@ fn st_array_elem<T: Transcendental, const BUF: usize>(
     h: usize,
     pos: usize,
 ) -> Option<ArenaRef> {
-    match world.st_cells.get(h).and_then(|slot| slot.as_ref()) {
+    match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
         Some(StCell::Array { elems, .. }) => elems.get(pos).copied(),
         Some(StCell::Ref(_)) => {
             latch_fault(ir, world, "STArray operation on an STRef handle");
@@ -6014,31 +6085,31 @@ fn st_array_elem_store<T: Transcendental, const BUF: usize>(
     stored: ArenaRef,
 ) {
     // Classify BEFORE mutating: `latch_fault` borrows the whole program.
-    match world.st_cells.get(h).and_then(|slot| slot.as_ref()) {
+    match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
         Some(StCell::Array { elems, .. }) if pos < elems.len() => {}
         Some(StCell::Array { .. }) => {
             latch_fault(ir, world, "STArray element store: offset out of range");
-            world.arena.drop_ref(stored);
+            world.heap.arena.drop_ref(stored);
             return;
         }
         Some(StCell::Ref(_)) => {
             latch_fault(ir, world, "STArray operation on an STRef handle");
-            world.arena.drop_ref(stored);
+            world.heap.arena.drop_ref(stored);
             return;
         }
         None => {
             latch_fault(ir, world, "STArray element store on a released cell");
-            world.arena.drop_ref(stored);
+            world.heap.arena.drop_ref(stored);
             return;
         }
     }
-    match world.st_cells.get_mut(h) {
+    match world.heap.st_cells.get_mut(h) {
         // The classification above guarantees this arm.
         Some(Some(StCell::Array { elems, .. })) if pos < elems.len() => {
             let old = std::mem::replace(&mut elems[pos], stored);
-            world.arena.drop_ref(old);
+            world.heap.arena.drop_ref(old);
         }
-        _ => world.arena.drop_ref(stored),
+        _ => world.heap.arena.drop_ref(stored),
     }
 }
 
@@ -6051,7 +6122,7 @@ fn st_array_elems_of<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     h: usize,
 ) -> Option<Vec<ArenaRef>> {
-    let len = match world.st_cells.get(h).and_then(|slot| slot.as_ref()) {
+    let len = match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
         Some(StCell::Array { elems, .. }) => elems.len(),
         Some(StCell::Ref(_)) => {
             latch_fault(ir, world, "STArray operation on an STRef handle");
@@ -6062,14 +6133,15 @@ fn st_array_elems_of<T: Transcendental, const BUF: usize>(
             return None;
         }
     };
-    let mut out = match world.arena.take_buf(len) {
+    let mut out = match world.heap.arena.take_buf(len) {
         Ok(b) => b,
         Err(_) => {
             latch_exhaustion(ir, world, "value buffer pool");
             return None;
         }
     };
-    if let Some(StCell::Array { elems, .. }) = world.st_cells.get(h).and_then(|slot| slot.as_ref())
+    if let Some(StCell::Array { elems, .. }) =
+        world.heap.st_cells.get(h).and_then(|slot| slot.as_ref())
     {
         out.extend_from_slice(elems);
     }
@@ -6086,13 +6158,13 @@ fn release_st_cell<T: Transcendental, const BUF: usize>(
     cell: StCell,
 ) {
     match cell {
-        StCell::Ref(r) => world.arena.drop_ref(r),
+        StCell::Ref(r) => world.heap.arena.drop_ref(r),
         StCell::Array { bounds, elems } => {
-            world.arena.drop_ref(bounds);
+            world.heap.arena.drop_ref(bounds);
             for e in &elems {
-                world.arena.drop_ref(*e);
+                world.heap.arena.drop_ref(*e);
             }
-            world.arena.put_buf(elems);
+            world.heap.arena.put_buf(elems);
         }
     }
 }
@@ -6117,10 +6189,10 @@ fn sample_of_ref<T: Transcendental, const BUF: usize>(
     drops: &mut Vec<ArenaRef>,
 ) -> Option<f64> {
     let r = force(ir, world, r, drops);
-    match world.arena.get(r) {
+    match world.heap.arena.get(r) {
         Some(Value::DoubleHash(f)) => Some(*f),
         Some(Value::IntHash(i)) => Some(*i as f64),
-        Some(Value::Sum(..)) => un_double_hash(&world.arena, r),
+        Some(Value::Sum(..)) => un_double_hash(&world.heap.arena, r),
         _ => None,
     }
 }
@@ -6132,12 +6204,14 @@ fn forced_i64<T: Transcendental, const BUF: usize>(
     drops: &mut Vec<ArenaRef>,
 ) -> Option<i64> {
     let r = force(ir, world, r, drops);
-    match world.arena.get(r) {
+    match world.heap.arena.get(r) {
         Some(Value::IntHash(i)) => Some(*i),
         // An `Integer` index is what `default (Integer, Double)` produces for an
         // unconstrained bounds/index literal; an offset that fits an `i64` is the
         // same offset on either integral track.
-        Some(Value::Sum(..)) => integer_of(&world.arena, r).and_then(|i| i64::try_from(i).ok()),
+        Some(Value::Sum(..)) => {
+            integer_of(&world.heap.arena, r).and_then(|i| i64::try_from(i).ok())
+        }
         // A `Double` is NOT an integer. Measured on GHC 9.10.3, this is
         // impossible for a well-typed program: `Ix.index :: (a, a) -> a -> Int`
         // and `Ix.rangeSize :: (a, a) -> Int` return `Int`, so an offset is
@@ -6182,14 +6256,14 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
 ) -> Option<crate::arena::ArenaRef> {
     // An ST region may still hand over an explicit opque handle; an IO action
     // passes none. Either way the REGION id is what the effects use.
-    let token = match state.map(|s| world.arena.get(s)) {
+    let token = match state.map(|s| world.heap.arena.get(s)) {
         Some(Some(Value::Opaque(id))) => *id,
-        _ => world.region_ids.last().copied().unwrap_or(WORLD_TOKEN),
+        _ => world.heap.region_ids.last().copied().unwrap_or(WORLD_TOKEN),
     };
     // The token IS the region id (no stack-depth arithmetic).
     let region_id = token;
     // The captured operands, borrowed from the env record.
-    let args: Vec<crate::arena::ArenaRef> = match world.arena.get(env) {
+    let args: Vec<crate::arena::ArenaRef> = match world.heap.arena.get(env) {
         Some(Value::Sum(0, fields)) => fields.clone(),
         _ => Vec::new(),
     };
@@ -6199,7 +6273,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
     let handle =
         |ir: &Ir, world: &mut WorldState<T, BUF>, drops: &mut Vec<ArenaRef>| -> Option<usize> {
             let r = force(ir, world, *args.first()?, drops);
-            match world.arena.get(r) {
+            match world.heap.arena.get(r) {
                 Some(Value::Opaque(h)) => Some(*h as usize),
                 _ => None,
             }
@@ -6209,7 +6283,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
         // instruction, so nothing after this point in the block runs — the
         // interpreter's equivalent of GHC's `retry#` never returning.
         crate::ir::ValueEffectOp::Retry => {
-            world.retry_pending = true;
+            world.machine.retry_pending = true;
             alloc_owned(ir, world, Value::Retry)
         }
         crate::ir::ValueEffectOp::Atomically => {
@@ -6287,7 +6361,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             let b = *args.get(1)?;
             let mark = world.tx.as_ref().map(|t| t.write_mark()).unwrap_or(0);
             let first = run_stm_value(ir, world, a, state, drops);
-            if !world.retry_pending {
+            if !world.machine.retry_pending {
                 // A branch yields a VALUE; the shared tail wraps it in the
                 // `Tuple2 next_state value` every STM effect produces. Returning
                 // the branch's pair here would double-wrap it.
@@ -6297,7 +6371,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                 // but its READS are kept, so the commit still validates the
                 // variables this branch was waiting on. `b` runs from the same
                 // committed state.
-                world.retry_pending = false;
+                world.machine.retry_pending = false;
                 if let Some(tx) = world.tx.as_mut() {
                     tx.truncate_writes(mark);
                 }
@@ -6308,9 +6382,9 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             let init = *args.first()?;
             // The cell owns its own ref; the operand's owner keeps its.
             let stored = copy_owned(ir, world, init)?;
-            let id = world.st_cells.len() as u32;
-            world.st_cells.push(Some(StCell::Ref(stored)));
-            let region = world.region_mut(region_id)?;
+            let id = world.heap.st_cells.len() as u32;
+            world.heap.st_cells.push(Some(StCell::Ref(stored)));
+            let region = world.heap.region_mut(region_id)?;
             region.cells.push(id);
             alloc_owned(ir, world, Value::Opaque(id))
         }
@@ -6343,10 +6417,10 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             // its own ref while the call runs).
             let arg = copy_owned(ir, world, old)?;
             let new_value = apply_callable(ir, world, f, arg, drops);
-            world.arena.drop_ref(arg);
+            world.heap.arena.drop_ref(arg);
             let new_value = new_value?;
             let stored = copy_owned(ir, world, new_value);
-            world.arena.drop_ref(new_value);
+            world.heap.arena.drop_ref(new_value);
             let stored = stored?;
             st_ref_cell_store(ir, world, h, stored);
             alloc_unit(ir, world)
@@ -6378,7 +6452,11 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             // pre-allocated arena budget: bound it by the FREE slots up front so
             // an absurd computed size is a clean fault instead of a long futile
             // allocation loop.
-            let free_slots = world.arena.capacity().saturating_sub(world.arena.live());
+            let free_slots = world
+                .heap
+                .arena
+                .capacity()
+                .saturating_sub(world.heap.arena.live());
             if n > free_slots {
                 latch_fault(
                     ir,
@@ -6388,10 +6466,10 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                 return None;
             }
             let bounds = copy_owned(ir, world, bounds_src)?;
-            let mut elems = match world.arena.take_buf(n) {
+            let mut elems = match world.heap.arena.take_buf(n) {
                 Ok(b) => b,
                 Err(_) => {
-                    world.arena.drop_ref(bounds);
+                    world.heap.arena.drop_ref(bounds);
                     latch_exhaustion(ir, world, "value buffer pool");
                     return None;
                 }
@@ -6400,18 +6478,21 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                 match copy_owned(ir, world, init) {
                     Some(c) => elems.push(c),
                     None => {
-                        world.arena.drop_ref(bounds);
+                        world.heap.arena.drop_ref(bounds);
                         for e in &elems {
-                            world.arena.drop_ref(*e);
+                            world.heap.arena.drop_ref(*e);
                         }
-                        world.arena.put_buf(elems);
+                        world.heap.arena.put_buf(elems);
                         return None;
                     }
                 }
             }
-            let id = world.st_cells.len() as u32;
-            world.st_cells.push(Some(StCell::Array { bounds, elems }));
-            let region = world.region_mut(region_id)?;
+            let id = world.heap.st_cells.len() as u32;
+            world
+                .heap
+                .st_cells
+                .push(Some(StCell::Array { bounds, elems }));
+            let region = world.heap.region_mut(region_id)?;
             region.cells.push(id);
             alloc_owned(ir, world, Value::Opaque(id))
         }
@@ -6441,7 +6522,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                 // `safeRangeSize`).
                 Some(n) => n.max(0),
                 None => {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     latch_fault(
                         ir,
                         world,
@@ -6462,14 +6543,14 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                 // for `expected`, copy the borrowed refs across (no RC), return
                 // the old buffer.
                 if elems.capacity() < expected as usize {
-                    match world.arena.take_buf(expected as usize) {
+                    match world.heap.arena.take_buf(expected as usize) {
                         Ok(mut bigger) => {
                             bigger.extend_from_slice(&elems);
-                            world.arena.put_buf(elems);
+                            world.heap.arena.put_buf(elems);
                             elems = bigger;
                         }
                         Err(_) => {
-                            world.arena.put_buf(elems);
+                            world.heap.arena.put_buf(elems);
                             latch_exhaustion(ir, world, "value buffer pool");
                             return None;
                         }
@@ -6479,18 +6560,18 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                 // callable over the synthetic hole fragment with an empty env
                 // and a memo cell (see that arm for the construction shape).
                 let Some(frag) = ir.array_hole_frag else {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     latch_fault(ir, world, "newListArray: no hole fragment");
                     return None;
                 };
                 let Some(cell) = alloc_owned(ir, world, Value::ThunkCell(ThunkState::Unforced))
                 else {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     return None;
                 };
                 let Some(env) = alloc_owned(ir, world, Value::Sum(0, vec![])) else {
-                    world.arena.drop_ref(cell);
-                    world.arena.put_buf(elems);
+                    world.heap.arena.drop_ref(cell);
+                    world.heap.arena.put_buf(elems);
                     return None;
                 };
                 let Some(hole) = alloc_owned(
@@ -6503,9 +6584,9 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                         cell: Some(cell),
                     },
                 ) else {
-                    world.arena.drop_ref(env);
-                    world.arena.drop_ref(cell);
-                    world.arena.put_buf(elems);
+                    world.heap.arena.drop_ref(env);
+                    world.heap.arena.drop_ref(cell);
+                    world.heap.arena.put_buf(elems);
                     return None;
                 };
                 // Push the RAW hole ref (NO `copy`): the claim loop below gives
@@ -6519,25 +6600,28 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             let bounds = match copy_owned(ir, world, bounds_src) {
                 Some(b) => b,
                 None => {
-                    world.arena.put_buf(elems);
+                    world.heap.arena.put_buf(elems);
                     if let Some(hole) = pad_hole {
-                        world.arena.drop_ref(hole);
+                        world.heap.arena.drop_ref(hole);
                     }
                     return None;
                 }
             };
             // The cell owns its elements independently of the source list.
             for e in &elems {
-                _ = world.arena.copy(*e);
+                _ = world.heap.arena.copy(*e);
             }
             if let Some(hole) = pad_hole {
                 // Release the builder's claim AFTER the claim loop: the slot now
                 // has one claim per padded copy, which the cell's drop balances.
-                world.arena.drop_ref(hole);
+                world.heap.arena.drop_ref(hole);
             }
-            let id = world.st_cells.len() as u32;
-            world.st_cells.push(Some(StCell::Array { bounds, elems }));
-            let region = world.region_mut(region_id)?;
+            let id = world.heap.st_cells.len() as u32;
+            world
+                .heap
+                .st_cells
+                .push(Some(StCell::Array { bounds, elems }));
+            let region = world.heap.region_mut(region_id)?;
             region.cells.push(id);
             alloc_owned(ir, world, Value::Opaque(id))
         }
@@ -6615,10 +6699,10 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             // Apply to a copy: the cell keeps its own claim while the call runs.
             let arg = copy_owned(ir, world, old)?;
             let new_value = apply_callable(ir, world, f, arg, drops);
-            world.arena.drop_ref(arg);
+            world.heap.arena.drop_ref(arg);
             let new_value = new_value?;
             let stored = copy_owned(ir, world, new_value);
-            world.arena.drop_ref(new_value);
+            world.heap.arena.drop_ref(new_value);
             let stored = stored?;
             st_array_elem_store(ir, world, h, pos, stored);
             alloc_unit(ir, world)
@@ -6635,7 +6719,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             // cell (the cell keeps its own claims). `copy` shares the same ref
             // with a fresh claim.
             for e in &elems {
-                _ = world.arena.copy(*e);
+                _ = world.heap.arena.copy(*e);
             }
             alloc_cons_chain(ir, world, elems)
         }
@@ -6670,7 +6754,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
                 return None;
             };
             let page = buffer_page(ir, world, Some(b));
-            let n = world.block_len;
+            let n = world.heap.block_len;
             let value = T::from_f64(v);
             page.with_data_mut(|d| d[..n].fill(value));
             // The SAME value: the operation mutated the page it was handed.
@@ -6730,12 +6814,12 @@ fn exec_stream_from_list<T: Transcendental, const BUF: usize>(
     loop {
         // Snapshot the spine node before copying its elements: the copy borrows
         // the arena mutably, so the node's refs must outlive that borrow.
-        let node = match world.arena.get(cur) {
+        let node = match world.heap.arena.get(cur) {
             Some(Value::Cons(head, tail)) => Some((*head, *tail)),
             Some(Value::Nil) => None,
             _ => {
                 for r in elems.drain(..) {
-                    world.arena.drop_ref(r);
+                    world.heap.arena.drop_ref(r);
                 }
                 latch_fault(ir, world, "io stream expects a list");
                 return None;
@@ -6748,7 +6832,7 @@ fn exec_stream_from_list<T: Transcendental, const BUF: usize>(
                     Some(c) => elems.push(c),
                     None => {
                         for r in elems.drain(..) {
-                            world.arena.drop_ref(r);
+                            world.heap.arena.drop_ref(r);
                         }
                         latch_exhaustion(ir, world, "value arena (io stream)");
                         return None;
@@ -6790,7 +6874,7 @@ fn alloc_stream<T: Transcendental, const BUF: usize>(
     let idx = world.streams.len();
     if idx > (STREAM_HANDLE_TAG - 1) as usize {
         latch_exhaustion(ir, world, "stream table");
-        handle.drop_refs(&mut world.arena);
+        handle.drop_refs(&mut world.heap.arena);
         return None;
     }
     world.streams.push(handle);
@@ -6798,7 +6882,7 @@ fn alloc_stream<T: Transcendental, const BUF: usize>(
     // A program-owned stream is REGION-SCOPED: it holds arena refs, so it must
     // die with the region that created it. The console slots (0..=2) are the
     // world's and never reach here.
-    if let Some(region) = world.regions.last_mut() {
+    if let Some(region) = world.heap.regions.last_mut() {
         region.streams.push(idx as u32);
     }
     Some(idx)
@@ -6854,7 +6938,7 @@ fn exec_stream_to_list<T: Transcendental, const BUF: usize>(
         _ => Drain::Fault,
     };
     for r in stale {
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
     }
     let items = match drain {
         Drain::Items(items) => items,
@@ -6871,7 +6955,7 @@ fn exec_stream_to_list<T: Transcendental, const BUF: usize>(
                     ReadOutcome::Fault => {
                         // The read path latched the fault; release the prefix.
                         for r in items {
-                            world.arena.drop_ref(r);
+                            world.heap.arena.drop_ref(r);
                         }
                         return None;
                     }
@@ -6881,11 +6965,11 @@ fn exec_stream_to_list<T: Transcendental, const BUF: usize>(
         }
     };
     let n = items.len();
-    let mut buf = match world.arena.take_buf(n) {
+    let mut buf = match world.heap.arena.take_buf(n) {
         Ok(b) => b,
         Err(_) => {
             for r in items {
-                world.arena.drop_ref(r);
+                world.heap.arena.drop_ref(r);
             }
             latch_exhaustion(ir, world, "value buffer pool (io stream)");
             return None;
@@ -6915,7 +6999,7 @@ fn exec_stream_write<T: Transcendental, const BUF: usize>(
     // which was right only while the compiler assembled `Maybe` in Rust with
     // `Just` first; once the Prelude's own text declares it, the tags follow
     // the Report.
-    let payload = match world.arena.get(mb) {
+    let payload = match world.heap.arena.get(mb) {
         Some(Value::Sum(1, fields)) => Some(fields.first().copied()),
         Some(Value::Sum(0, _)) => None,
         _ => {
@@ -7229,7 +7313,7 @@ fn stream_read<T: Transcendental, const BUF: usize>(
                 Nothing,
                 Invalid,
             }
-            let shape = match world.arena.get(mb) {
+            let shape = match world.heap.arena.get(mb) {
                 Some(Value::Sum(1, fields)) => Shape::Just(fields.first().copied()),
                 Some(Value::Sum(0, _)) => Shape::Nothing,
                 _ => Shape::Invalid,
@@ -7238,21 +7322,21 @@ fn stream_read<T: Transcendental, const BUF: usize>(
                 Shape::Just(Some(r)) => {
                     let r = force(ir, world, r, drops);
                     let out = copy_owned(ir, world, r);
-                    world.arena.drop_ref(mb);
+                    world.heap.arena.drop_ref(mb);
                     match out {
                         Some(r) => ReadOutcome::Elem(r),
                         None => ReadOutcome::Fault,
                     }
                 }
                 Shape::Nothing => {
-                    world.arena.drop_ref(mb);
+                    world.heap.arena.drop_ref(mb);
                     if let Some(StreamHandle::Source { eof, .. }) = world.streams.get_mut(idx) {
                         *eof = true;
                     }
                     ReadOutcome::Eof
                 }
                 Shape::Just(None) | Shape::Invalid => {
-                    world.arena.drop_ref(mb);
+                    world.heap.arena.drop_ref(mb);
                     latch_fault(ir, world, "`makeInputStream` action must yield a Maybe");
                     ReadOutcome::Fault
                 }
@@ -7276,7 +7360,7 @@ fn push_back<T: Transcendental, const BUF: usize>(
             pushback.push(value);
             // Record ownership with the REGION, not the stream: `stdin` is the
             // world's, so nothing else would ever release this arena ref.
-            if let Some(region) = world.regions.last_mut() {
+            if let Some(region) = world.heap.regions.last_mut() {
                 region.pushed_back.push((idx as u32, value));
             }
             true
@@ -7284,7 +7368,7 @@ fn push_back<T: Transcendental, const BUF: usize>(
         _ => false,
     };
     if !pushed {
-        world.arena.drop_ref(value);
+        world.heap.arena.drop_ref(value);
         latch_fault(ir, world, "`unread`/`atEnd` applied to a non-input stream");
         return false;
     }
@@ -7331,7 +7415,7 @@ fn stream_write<T: Transcendental, const BUF: usize>(
             let closing = item.is_none();
             if closed {
                 if let Some(r) = item {
-                    world.arena.drop_ref(r);
+                    world.heap.arena.drop_ref(r);
                 }
                 return true;
             }
@@ -7345,7 +7429,7 @@ fn stream_write<T: Transcendental, const BUF: usize>(
                 return false;
             };
             let action = apply_callable(ir, world, handler, arg, drops);
-            world.arena.drop_ref(arg);
+            world.heap.arena.drop_ref(arg);
             let Some(action) = action else {
                 latch_fault(ir, world, "`makeOutputStream` handler is not callable");
                 return false;
@@ -7354,10 +7438,10 @@ fn stream_write<T: Transcendental, const BUF: usize>(
             // sink write sequence leaks one arena slot per element and can
             // exhaust the (statically sized) arena.
             let out = run_io_action(ir, world, action, token, drops);
-            world.arena.drop_ref(action);
+            world.heap.arena.drop_ref(action);
             let ran = out.is_some();
             if let Some(r) = out {
-                world.arena.drop_ref(r);
+                world.heap.arena.drop_ref(r);
             }
             if !ran {
                 return false;
@@ -7373,14 +7457,14 @@ fn stream_write<T: Transcendental, const BUF: usize>(
         }
         Target::Input => {
             if let Some(r) = item {
-                world.arena.drop_ref(r);
+                world.heap.arena.drop_ref(r);
             }
             latch_fault(ir, world, "`write` applied to an input stream");
             false
         }
         Target::Invalid => {
             if let Some(r) = item {
-                world.arena.drop_ref(r);
+                world.heap.arena.drop_ref(r);
             }
             latch_fault(ir, world, "invalid stream handle");
             false
@@ -7407,7 +7491,7 @@ fn write_console<T: Transcendental, const BUF: usize>(
     // language-side value arrives as a CONS CHAIN and the host side wants text.
     // `chain_to_text` is the one conversion.
     let text = chain_to_text(world, r);
-    world.arena.drop_ref(r);
+    world.heap.arena.drop_ref(r);
     let Some(text) = text else {
         latch_fault(ir, world, "stdio stream expects a String element");
         return false;
@@ -7440,13 +7524,13 @@ fn run_io_action<T: Transcendental, const BUF: usize>(
     // `IO a = { unIO: World -> Tuple2 World a }`: apply to a fresh World token.
     let token_ref = alloc_owned(ir, world, Value::Opaque(token))?;
     let pair = apply_callable(ir, world, un_io, token_ref, drops);
-    world.arena.drop_ref(token_ref);
+    world.heap.arena.drop_ref(token_ref);
     let Some(pair) = pair else {
         latch_fault(ir, world, "`make*Stream` action is not callable");
         return None;
     };
     let pair = force_owned(ir, world, pair, drops)?;
-    let payload = match world.arena.get(pair) {
+    let payload = match world.heap.arena.get(pair) {
         Some(Value::Sum(_, fields)) => fields.get(1).copied(),
         _ => None,
     };
@@ -7454,7 +7538,7 @@ fn run_io_action<T: Transcendental, const BUF: usize>(
         let p = force(ir, world, p, drops);
         copy_owned(ir, world, p)
     });
-    world.arena.drop_ref(pair);
+    world.heap.arena.drop_ref(pair);
     if payload.is_none() {
         latch_fault(ir, world, "`make*Stream` action produced no result");
     }
@@ -7467,7 +7551,7 @@ fn stream_handle_index<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     value: ArenaRef,
 ) -> Option<usize> {
-    match world.arena.get(value) {
+    match world.heap.arena.get(value) {
         Some(Value::Opaque(payload)) if *payload >= STREAM_HANDLE_TAG => {
             Some((payload & !STREAM_HANDLE_TAG) as usize)
         }
@@ -7495,7 +7579,7 @@ fn newtype_payload<T: Transcendental, const BUF: usize>(
     world: &WorldState<T, BUF>,
     r: crate::arena::ArenaRef,
 ) -> Option<crate::arena::ArenaRef> {
-    match world.arena.get(r) {
+    match world.heap.arena.get(r) {
         Some(Value::Sum(_, fields)) => fields.first().copied(),
         // The newtype's field IS the value: no node was built.
         _ => Some(r),
@@ -7540,7 +7624,7 @@ fn rebuild_shared<T: Transcendental, const BUF: usize>(
 ) -> Option<crate::arena::ArenaRef> {
     let mut built: Vec<crate::arena::ArenaRef> = Vec::new();
     let out = crate::shared_value::from_shared::<T>(v, &mut |val| {
-        let r = world.arena.alloc(val).ok();
+        let r = world.heap.arena.alloc(val).ok();
         if let Some(r) = r {
             built.push(r);
         }
@@ -7548,7 +7632,7 @@ fn rebuild_shared<T: Transcendental, const BUF: usize>(
     });
     if out.is_none() {
         for r in built {
-            world.arena.drop_ref(r);
+            world.heap.arena.drop_ref(r);
         }
         latch_fault(ir, world, "STM: could not rebuild the value in this arena");
     }
@@ -7593,25 +7677,25 @@ fn run_forked<T: Transcendental, const BUF: usize>(
         let head = force(ir, world, action, drops);
         let un_io = newtype_payload(world, head);
         if let Some(un_io) = un_io {
-            let region_id = world.next_region;
-            world.next_region += 1;
-            world.region_ids.push(region_id);
-            world.regions.push(crate::program::RegionState {
+            let region_id = world.heap.next_region;
+            world.heap.next_region += 1;
+            world.heap.region_ids.push(region_id);
+            world.heap.regions.push(crate::program::RegionState {
                 id: region_id,
                 ..Default::default()
             });
-            world.arena.set_region(region_id);
+            world.heap.arena.set_region(region_id);
             if let Some(token_ref) = world_token_ref(ir, world) {
                 let pair = apply_callable(ir, world, un_io, token_ref, drops);
-                world.arena.drop_ref(token_ref);
+                world.heap.arena.drop_ref(token_ref);
                 if let Some(pair) = pair.and_then(|p| force_owned(ir, world, p, drops)) {
-                    world.arena.drop_ref(pair);
+                    world.heap.arena.drop_ref(pair);
                 }
             }
             finish_region(ir, world);
         }
         // The queue's own claim: released after the action has run.
-        world.arena.drop_ref(action);
+        world.heap.arena.drop_ref(action);
     }
 }
 
@@ -7639,19 +7723,19 @@ fn run_stm_value<T: Transcendental, const BUF: usize>(
             None => alloc_owned(
                 ir,
                 world,
-                Value::Opaque(world.region_ids.last().copied().unwrap_or(WORLD_TOKEN)),
+                Value::Opaque(world.heap.region_ids.last().copied().unwrap_or(WORLD_TOKEN)),
             )
             .map(|s| (f, s)),
         })
         .and_then(|(f, s)| apply_callable(ir, world, f, s, drops))
         .and_then(|p| force_owned(ir, world, p, drops));
-    let out = pair.and_then(|p| match world.arena.get(p) {
+    let out = pair.and_then(|p| match world.heap.arena.get(p) {
         Some(Value::Sum(_, fields)) => fields.get(1).copied(),
         _ => None,
     });
     let out = out.and_then(|r| copy_owned(ir, world, r));
     if let Some(p) = pair {
-        world.arena.drop_ref(p);
+        world.heap.arena.drop_ref(p);
     }
     out
 }
@@ -7664,7 +7748,7 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
 ) -> Option<crate::arena::ArenaRef> {
     const MAX_ATTEMPTS: usize = 1024;
     for attempt in 0..MAX_ATTEMPTS {
-        world.retry_pending = false;
+        world.machine.retry_pending = false;
         // A fresh log per attempt: a retried attempt's writes are discarded by
         // dropping it, which is what makes `retry` leave no trace.
         world.tx = Some(crate::stm::TxLog::default());
@@ -7672,14 +7756,14 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         // `STM a` is `newtype STM a = STM (State -> Tuple2 State a)`, shaped like
         // `ST a`: the transaction body IS the value.
         let un_st = newtype_payload(world, st_ref);
-        let region_id = world.next_region;
-        world.next_region += 1;
-        world.region_ids.push(region_id);
-        world.regions.push(crate::program::RegionState {
+        let region_id = world.heap.next_region;
+        world.heap.next_region += 1;
+        world.heap.region_ids.push(region_id);
+        world.heap.regions.push(crate::program::RegionState {
             id: region_id,
             ..Default::default()
         });
-        world.arena.set_region(region_id);
+        world.heap.arena.set_region(region_id);
         let Some(state) = alloc_owned(ir, world, Value::Opaque(region_id)) else {
             finish_region(ir, world);
             return None;
@@ -7689,15 +7773,15 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
                 .and_then(|p| force_owned(ir, world, p, drops)),
             None => None,
         };
-        world.arena.drop_ref(state);
-        if world.retry_pending {
+        world.heap.arena.drop_ref(state);
+        if world.machine.retry_pending {
             finish_region(ir, world);
             // Abandon this attempt; the region is already gone and the log is
             // dropped, so neither the algorithm state nor the writes leak into
             // the next try. A `retry` that can never be satisfied would spin, so
             // wait for a change first — and if nothing can change it, the attempt
             // bound turns it into a loud error.
-            world.retry_pending = false;
+            world.machine.retry_pending = false;
             world.tx = None;
             let store = world.stm_store();
             if attempt > 0 {
@@ -7709,13 +7793,13 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         // payload were allocated inside the region, so closing it first would
         // free the value being read (measured: an `orElse` whose first branch
         // succeeded lost its result — "thunk body produced no result").
-        let out = pair.and_then(|p| match world.arena.get(p) {
+        let out = pair.and_then(|p| match world.heap.arena.get(p) {
             Some(Value::Sum(_, fields)) => fields.get(1).copied(),
             _ => None,
         });
         let out = out.and_then(|r| copy_owned(ir, world, r));
         if let Some(p) = pair {
-            world.arena.drop_ref(p);
+            world.heap.arena.drop_ref(p);
         }
         // The transaction RETURNS a value, and returning it is the one thing
         // that crosses the boundary — `atomically (newTVar 9.0)` hands back a
@@ -7760,14 +7844,14 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
     // A region id is a HANDLE, not a stack depth: two live regions must not
     // share one. `next_region` only ever grows, so a released id is never
     // reused by a later region (a stale token would alias it).
-    let region_id = world.next_region;
-    world.next_region += 1;
-    world.region_ids.push(region_id);
-    world.regions.push(crate::program::RegionState {
+    let region_id = world.heap.next_region;
+    world.heap.next_region += 1;
+    world.heap.region_ids.push(region_id);
+    world.heap.regions.push(crate::program::RegionState {
         id: region_id,
         ..Default::default()
     });
-    world.arena.set_region(region_id);
+    world.heap.arena.set_region(region_id);
     let result = match un_st {
         Some(un_st) => {
             // Allocate the region token only once there is computation to run;
@@ -7781,7 +7865,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
             let pair = apply_callable(ir, world, un_st, state, drops)
                 .and_then(|p| force_owned(ir, world, p, drops));
             // The effect closure only borrowed the token.
-            world.arena.drop_ref(state);
+            world.heap.arena.drop_ref(state);
             // The region result is the pair's `second` field; the final state
             // (`first`) is discarded with the pair.
             match pair {
@@ -7789,7 +7873,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
                     // Force the region result: leaving the region is a strict
                     // boundary, so the payload must be materialized while its
                     // cells are still alive.
-                    let forced = match world.arena.get(pair) {
+                    let forced = match world.heap.arena.get(pair) {
                         Some(Value::Sum(_, fields)) => fields.get(1).copied(),
                         _ => None,
                     };
@@ -7799,7 +7883,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
                     } else {
                         forced.and_then(|r| copy_owned(ir, world, r))
                     };
-                    world.arena.drop_ref(pair);
+                    world.heap.arena.drop_ref(pair);
                     out
                 }
                 None => None,
@@ -7826,7 +7910,7 @@ fn freeze_starray<T: Transcendental, const BUF: usize>(
     world: &mut WorldState<T, BUF>,
     payload: ArenaRef,
 ) -> Option<ArenaRef> {
-    let cell_id = match world.arena.get(payload) {
+    let cell_id = match world.heap.arena.get(payload) {
         Some(Value::Opaque(id)) => *id as usize,
         _ => {
             latch_fault(ir, world, "runSTArray: region result is not an STArray");
@@ -7836,13 +7920,13 @@ fn freeze_starray<T: Transcendental, const BUF: usize>(
     let bounds = st_array_bounds(ir, world, cell_id)?;
     let elems = st_array_elems_of(ir, world, cell_id)?;
     let Some(bounds) = copy_owned(ir, world, bounds) else {
-        world.arena.put_buf(elems);
+        world.heap.arena.put_buf(elems);
         return None;
     };
     // Refcount transfer: one fresh claim per element ref for the frozen array.
     // `copy` shares the same ref with a fresh claim (no element is copied).
     for e in &elems {
-        _ = world.arena.copy(*e);
+        _ = world.heap.arena.copy(*e);
     }
     alloc_owned(ir, world, Value::Array { bounds, elems })
 }
@@ -7868,21 +7952,22 @@ fn escape_region<T: Transcendental, const BUF: usize>(
     // value into the region about to be destroyed — MEASURED: the result was
     // freed by the close that followed it.
     let enclosing = world
+        .heap
         .regions
         .iter()
         .rev()
         .nth(1)
         .map(|region| region.id)
         .unwrap_or(rill_core::memory::arena::NO_REGION);
-    world.arena.retag(r, enclosing);
+    world.heap.arena.retag(r, enclosing);
     Some(r)
 }
 
 fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut WorldState<T, BUF>) {
-    let Some(region) = world.regions.pop() else {
+    let Some(region) = world.heap.regions.pop() else {
         return;
     };
-    world.region_ids.pop();
+    world.heap.region_ids.pop();
     // THE REGION BOUNDARY: destroy every arena slot this region allocated,
     // ignoring reference counts. "Nothing may outlive the context it was created
     // in" is the whole reason a region exists, so an escaped ref must not keep
@@ -7891,11 +7976,12 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut World
     // This runs BEFORE the table cleanup below, so a table entry that still
     // names a ref sees a dangling slot rather than a recycled one, and the
     // tables themselves are corrected by the lists the region recorded.
-    let released = world.arena.release_region(region.id);
+    let released = world.heap.arena.release_region(region.id);
     // Restore the enclosing region's tag, so allocations made after this
     // boundary belong to whoever opened the region we are inside of.
-    world.arena.set_region(
+    world.heap.arena.set_region(
         world
+            .heap
             .regions
             .last()
             .map(|r| r.id)
@@ -7905,7 +7991,7 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut World
     // truncation: a region need not be the innermost one, so two live regions
     // release independently.
     for id in region.cells {
-        if let Some(slot) = world.st_cells.get_mut(id as usize) {
+        if let Some(slot) = world.heap.st_cells.get_mut(id as usize) {
             if let Some(cell) = slot.take() {
                 release_st_cell(ir, world, cell);
             }
@@ -7924,11 +8010,11 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut World
                 }
             }
         }
-        world.arena.drop_ref(val);
+        world.heap.arena.drop_ref(val);
     }
     for slot in region.streams {
         if let Some(h) = world.streams.get_mut(slot as usize) {
-            h.drop_refs(&mut world.arena);
+            h.drop_refs(&mut world.heap.arena);
             // Leave a tombstone rather than shrinking the table: stream indices
             // are embedded in `Value::Opaque` handles that may still be alive.
             *h = crate::program::StreamHandle::Closed;
@@ -8008,9 +8094,9 @@ fn run_call<T: Transcendental, const BUF: usize>(
             return None;
         };
         let out = exec_value_call_builtin(ir, world, op, env, drops);
-        world.arena.drop_ref(env);
+        world.heap.arena.drop_ref(env);
         if let (Some(d), Some(v)) = (dst, out) {
-            world.value_regs[d] = Some(v);
+            world.machine.value_regs[d] = Some(v);
         }
         return out;
     }
@@ -8018,17 +8104,17 @@ fn run_call<T: Transcendental, const BUF: usize>(
     //    recursion depth beyond `max_call_regs` latches a ProcessError instead
     //    of a release-mode Vec OOB (deep-but-finite recursion can legitimately
     //    exceed the acyclic bound). The watermark grows into the reserved tail.
-    let base = world.value_regs_top;
+    let base = world.machine.value_regs_top;
     let top = base + frag.num_value_regs;
-    if top > world.value_regs.len() {
+    if top > world.machine.value_regs.len() {
         // A LAZY program's recursion depth is data-dependent: `foldl` over a
         // 1000-element list nests one fragment frame per element, so the
         // acyclic build-time bound (`fragments × max_regs`) is only a starting
         // capacity. Growing the call scratch here is the lazy-mode counterpart
         // of the arena's growable pool; the RT contract keeps the hard bound.
         if ir.suspends_calls() {
-            let new_len = top.max(world.value_regs.len().saturating_mul(2));
-            world.value_regs.resize(new_len, None);
+            let new_len = top.max(world.machine.value_regs.len().saturating_mul(2));
+            world.machine.value_regs.resize(new_len, None);
         } else {
             latch_exhaustion(ir, world, "call scratch (max_call_regs)");
             return None;
@@ -8039,8 +8125,8 @@ fn run_call<T: Transcendental, const BUF: usize>(
     //    lazy call the FIRST `num_capture_cells` fields are the lambda's free
     //    variables and the REST are the function's arguments. The boundary is
     //    the fragment's own capture count — an exact number, not a difference.
-    let cell_base = world.frag_cells.len();
-    if let Some(Value::Sum(0, fields)) = world.arena.get(env_ref) {
+    let cell_base = world.machine.frag_cells.len();
+    if let Some(Value::Sum(0, fields)) = world.heap.arena.get(env_ref) {
         // Clone the field refs so the arena can be borrowed mutably while the
         // capture cells are allocated below.
         let fields = fields.clone();
@@ -8058,19 +8144,19 @@ fn run_call<T: Transcendental, const BUF: usize>(
         for f in fields.iter() {
             // Clone the field value so the arena borrow ends before the
             // mutable alloc_copy below (mirrors the outer `fields.clone()`).
-            let cell = match world.arena.get(*f).cloned() {
+            let cell = match world.heap.arena.get(*f).cloned() {
                 Some(v) => alloc_copy(ir, world, &v),
-                None => world.arena.alloc(Value::Void).ok(),
+                None => world.heap.arena.alloc(Value::Void).ok(),
             };
             if let Some(c) = cell {
-                world.frag_cells.push(c);
+                world.machine.frag_cells.push(c);
             }
         }
     }
-    let saved_cells_base = world.frag_cells_base;
-    world.frag_cells_base = cell_base;
+    let saved_cells_base = world.machine.frag_cells_base;
+    world.machine.frag_cells_base = cell_base;
     // 2. The pre-sized store guarantees the reserved slice is available here.
-    world.value_regs_top = top;
+    world.machine.value_regs_top = top;
     // 3. Value args: bind the fragment's leading registers. Each copy is a
     //    fresh owner (RC++) so the caller (or the thunk's env) keeps its own
     //    ref.
@@ -8079,7 +8165,7 @@ fn run_call<T: Transcendental, const BUF: usize>(
         // fresh owner (RC++) so the caller keeps its own reference — the same
         // rule every other ref-valued load follows.
         if let Some(c) = copy_owned(ir, world, a) {
-            world.value_regs[base] = Some(c);
+            world.machine.value_regs[base] = Some(c);
         }
     }
     // 4. Run the fragment's value blocks with the register offset. Drops queue
@@ -8090,7 +8176,7 @@ fn run_call<T: Transcendental, const BUF: usize>(
     // travel on this return, so a caller cannot continue past a failure.
     // The bound argument IS the walk's initial value: a body can be nothing
     // but its parameter (`\x -> x`, measured: empty body, arrow type).
-    let seed = world.value_regs.get(base).copied().flatten();
+    let seed = world.machine.value_regs.get(base).copied().flatten();
     let walk = run_blocks(
         ir,
         world,
@@ -8101,7 +8187,7 @@ fn run_call<T: Transcendental, const BUF: usize>(
         seed,
     );
     for r in drops.drain(drops_mark..) {
-        world.arena.drop_ref(r);
+        world.heap.arena.drop_ref(r);
     }
     // 5. Copy the value out (a fresh owner via `copy`) and, when a destination
     //    is given, write it there. A `Fault` is passed through unchanged.
@@ -8110,7 +8196,7 @@ fn run_call<T: Transcendental, const BUF: usize>(
         None => None,
     };
     if let Some(d) = dst {
-        world.value_regs[d] = result;
+        world.machine.value_regs[d] = result;
     }
     // 6. Drain the scratch slice (dropping every fragment-local register's
     //    counted ref — value args and body temps own arena slots, so removing
@@ -8119,15 +8205,15 @@ fn run_call<T: Transcendental, const BUF: usize>(
     //    capture cells, and restore the caller's frame. There is no
     //    `no_unwind` path — the top-level entry is walked directly by
     //    `exec_entry` (not via `run_call`), so every call here unwinds fully.
-    for i in base..world.value_regs_top {
-        if let Some(r) = world.value_regs[i].take() {
-            world.arena.drop_ref(r);
+    for i in base..world.machine.value_regs_top {
+        if let Some(r) = world.machine.value_regs[i].take() {
+            world.heap.arena.drop_ref(r);
         }
     }
-    world.value_regs_top = base;
-    world.frag_cells_base = saved_cells_base;
-    for c in world.frag_cells.drain(cell_base..) {
-        world.arena.drop_ref(c);
+    world.machine.value_regs_top = base;
+    world.machine.frag_cells_base = saved_cells_base;
+    for c in world.machine.frag_cells.drain(cell_base..) {
+        world.heap.arena.drop_ref(c);
     }
     // A fault is returned as absence PLUS the latch: `run_call`'s signature is
     // `Option<ArenaRef>` because callers treat "no value" uniformly, and the
@@ -8143,13 +8229,14 @@ fn run_call<T: Transcendental, const BUF: usize>(
     // each level re-wrapped the previous one's text.
     //
     // So `Retry` travels WITHOUT being latched, and `exec_atomically` reads it
-    // from `world.retry_pending` — the flag the `retry` op raises. Keeping the
+    // from `world.machine.retry_pending` — the flag the `retry` op raises. Keeping the
     // flag AND the `Err` is deliberate: the flag is what the transaction driver
     // checks (its return type cannot carry a `Fault` yet), and the `Err` is
     // what stops the rest of the block from running.
     if let Err(f) = &walk {
-        if !matches!(f, Fault::Retry) && world.value_error.is_none() {
-            world.value_error = Some(ProcessError::processing(format!("value-track fault: {f}")));
+        if !matches!(f, Fault::Retry) && world.machine.value_error.is_none() {
+            world.machine.value_error =
+                Some(ProcessError::processing(format!("value-track fault: {f}")));
         }
     }
     result
@@ -8188,7 +8275,7 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
     // bottom, not a hang.
     let mut seen_cells: Vec<ArenaRef> = Vec::new();
     loop {
-        let v = match world.arena.get(r) {
+        let v = match world.heap.arena.get(r) {
             Some(v) => v,
             None => return r, // dangling: caller's bug; treat as-is
         };
@@ -8206,12 +8293,12 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
             return r; // already WHNF (eager callable, or a non-callable value)
         };
         let (fragment, env, arg, cell) = (*fragment, *env, *arg, *cell);
-        let state: Option<Value<T>> = world.arena.get(cell).cloned();
+        let state: Option<Value<T>> = world.heap.arena.get(cell).cloned();
         match state {
             Some(Value::ThunkCell(ThunkState::Forced(res))) => {
                 // Cycle guard: a memoized result that re-enters a cell already
                 // forced in this chase is a self-referential loop.
-                if let Some(Value::Callable { cell: Some(c2), .. }) = world.arena.get(res) {
+                if let Some(Value::Callable { cell: Some(c2), .. }) = world.heap.arena.get(res) {
                     if seen_cells.contains(c2) {
                         return memoize_bottom(ir, world, cell);
                     }
@@ -8226,7 +8313,7 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
             }
             Some(Value::ThunkCell(ThunkState::Unforced)) => {
                 // Mark the cell Forcing (black hole) before dispatching.
-                let _ = world.arena.mutate_slot(cell, |v| {
+                let _ = world.heap.arena.mutate_slot(cell, |v| {
                     if let Value::ThunkCell(st) = v {
                         *st = ThunkState::Forcing;
                     }
@@ -8256,8 +8343,8 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
                         // loop never ends. MEASURED: that shape overflowed the
                         // native stack instead of reporting exhaustion.
                         let bottom = try_alloc_bottom(ir, world).unwrap_or(env);
-                        if world.arena.get(cell).is_some() {
-                            let _ = world.arena.mutate_slot(cell, |v| {
+                        if world.heap.arena.get(cell).is_some() {
+                            let _ = world.heap.arena.mutate_slot(cell, |v| {
                                 if let Value::ThunkCell(st) = v {
                                     *st = ThunkState::Forced(bottom);
                                 }
@@ -8269,21 +8356,21 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
                 // Re-entrancy guard: a body that forced ITSELF left a black-
                 // hole bottom behind while its cell was Forcing. Such a thunk
                 // is divergent — keep the bottom, discard the body result.
-                match world.arena.get(cell).cloned() {
+                match world.heap.arena.get(cell).cloned() {
                     Some(Value::ThunkCell(ThunkState::Forcing)) => {
                         // Normal completion — unless the body produced a thunk
                         // that re-enters THIS cell (a self-cycle).
                         let cyclic = matches!(
-                            world.arena.get(result),
+                            world.heap.arena.get(result),
                             Some(Value::Callable { cell: Some(c2), .. })
                                 if *c2 == cell || seen_cells.contains(c2)
                         );
                         if cyclic {
-                            world.arena.drop_ref(result);
+                            world.heap.arena.drop_ref(result);
                             return memoize_bottom(ir, world, cell);
                         }
                         seen_cells.push(cell);
-                        let _ = world.arena.mutate_slot(cell, |v| {
+                        let _ = world.heap.arena.mutate_slot(cell, |v| {
                             if let Value::ThunkCell(st) = v {
                                 *st = ThunkState::Forced(result);
                             }
@@ -8292,16 +8379,16 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
                         continue;
                     }
                     Some(Value::ThunkCell(ThunkState::Forced(b))) => {
-                        world.arena.drop_ref(result);
+                        world.heap.arena.drop_ref(result);
                         r = b;
                         continue;
                     }
                     Some(Value::ThunkCell(ThunkState::Bottom)) => {
-                        world.arena.drop_ref(result);
+                        world.heap.arena.drop_ref(result);
                         return memoize_bottom(ir, world, cell);
                     }
                     _ => {
-                        world.arena.drop_ref(result);
+                        world.heap.arena.drop_ref(result);
                         return r;
                     }
                 }
@@ -8325,7 +8412,7 @@ fn memoize_bottom<T: Transcendental, const BUF: usize>(
 ) -> ArenaRef {
     match try_alloc_bottom(ir, world) {
         Some(b) => {
-            let _ = world.arena.mutate_slot(cell, |v| {
+            let _ = world.heap.arena.mutate_slot(cell, |v| {
                 if let Value::ThunkCell(st) = v {
                     *st = ThunkState::Forced(b);
                 }
@@ -8361,7 +8448,7 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     base: usize,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) {
-    let n = world.block_len;
+    let n = world.heap.block_len;
 
     // UNBOX the operand BEFORE the algorithm runs: a buffer yields its page
     // (passed directly as a `FixedBuffer` slice — no copy). A scalar at a
@@ -8379,12 +8466,12 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
         // parameter — its buffers are the RESULT. Nothing to unbox.
         None => {}
         Some(a) => {
-            let held = world.value_regs.get(a + base).copied().flatten();
+            let held = world.machine.value_regs.get(a + base).copied().flatten();
             let operand = held.map(|h| force(ir, world, h, drops));
-            match operand.and_then(|r| world.arena.get(r)) {
+            match operand.and_then(|r| world.heap.arena.get(r)) {
                 Some(Value::Buffer(handle)) => input_page = Some(handle.clone()),
                 _ => {
-                    world.value_regs[first_dst + base] = None;
+                    world.machine.value_regs[first_dst + base] = None;
                     latch_fault(ir, world, "foreign operand is not a buffer value");
                     return;
                 }
@@ -8397,7 +8484,7 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     // own (in place) or a fresh one is the algorithm's business, not ours — the
     // runtime only allocates when it must.
     let Some(out_page) = take_buffer_page(ir, world) else {
-        world.value_regs[first_dst + base] = None;
+        world.machine.value_regs[first_dst + base] = None;
         return;
     };
     let mut out_fb = rill_core::buffer::FixedBuffer::<T, BUF>::from_handle(out_page)
@@ -8423,7 +8510,7 @@ fn exec_value_foreign<T: Transcendental, const BUF: usize>(
             });
         }
     }
-    world.value_regs[first_dst + base] =
+    world.machine.value_regs[first_dst + base] =
         alloc_owned(ir, world, Value::Buffer(out_fb.into_handle()));
 }
 
@@ -8760,10 +8847,10 @@ mod value_track_tests {
         // the per-tick registers at the end) so the registers and arena can be
         // inspected mid-tick.
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
-        assert_eq!(world.value_regs[0], Some(0));
-        let slot0 = world.arena.get(0).unwrap().clone();
+        assert_eq!(world.machine.value_regs[0], Some(0));
+        let slot0 = world.heap.arena.get(0).unwrap().clone();
         assert_eq!(slot0, crate::arena::Value::IntHash(42));
-        let slot1 = world.arena.get(1).unwrap().clone();
+        let slot1 = world.heap.arena.get(1).unwrap().clone();
         assert_eq!(slot1, crate::arena::Value::DoubleHash(1.5));
     }
 
@@ -8805,12 +8892,12 @@ mod value_track_tests {
             3,
         );
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
-        let cell = world.value_regs[1].unwrap();
-        let val = world.arena.get(cell).unwrap();
+        let cell = world.machine.value_regs[1].unwrap();
+        let val = world.heap.arena.get(cell).unwrap();
         assert_eq!(val, &crate::arena::Value::IntHash(7));
-        let read = world.value_regs[2].unwrap();
+        let read = world.machine.value_regs[2].unwrap();
         assert_eq!(
-            world.arena.get(read).unwrap(),
+            world.heap.arena.get(read).unwrap(),
             &crate::arena::Value::IntHash(7)
         );
     }
@@ -8843,7 +8930,10 @@ mod value_track_tests {
             format!("{err}").contains("unbound operand"),
             "expected the effect-fault message, got: {err}"
         );
-        assert_eq!(world.value_regs[1], None, "the effect must yield no value");
+        assert_eq!(
+            world.machine.value_regs[1], None,
+            "the effect must yield no value"
+        );
     }
 
     #[test]
@@ -8872,15 +8962,15 @@ mod value_track_tests {
             2,
         );
         exec_entry(&ir, &mut world, "main").unwrap();
-        assert_eq!(world.value_regs[0], None);
-        assert_eq!(world.value_regs[1], None);
+        assert_eq!(world.machine.value_regs[0], None);
+        assert_eq!(world.machine.value_regs[1], None);
         assert_eq!(
-            world.arena.live(),
+            world.heap.arena.live(),
             1,
             "only the captured result survives the run"
         );
         exec_entry(&ir, &mut world, "main").unwrap();
-        assert_eq!(world.arena.live(), 1, "second run leaks nothing");
+        assert_eq!(world.heap.arena.live(), 1, "second run leaks nothing");
     }
 
     /// The `Double#` payload of a value register's LIFTED `Double`.
@@ -8888,10 +8978,14 @@ mod value_track_tests {
     /// `data Double = D# Double#`, so a value-track arithmetic result is
     /// `Sum(D#, [Double#])` — the payload is one projection down.
     fn reg_double(world: &WorldState<f32, 256>, reg: usize) -> f64 {
-        let v = world.arena.get(world.value_regs[reg].unwrap()).unwrap();
+        let v = world
+            .heap
+            .arena
+            .get(world.machine.value_regs[reg].unwrap())
+            .unwrap();
         match v {
             Value::DoubleHash(f) => *f,
-            Value::Sum(_, fields) => match world.arena.get(fields[0]).unwrap() {
+            Value::Sum(_, fields) => match world.heap.arena.get(fields[0]).unwrap() {
                 Value::DoubleHash(f) => *f,
                 other => panic!("expected a Double# payload, got {other:?}"),
             },
@@ -8944,8 +9038,9 @@ mod value_track_tests {
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         let get = |r: usize| {
             world
+                .heap
                 .arena
-                .get(world.value_regs[r].unwrap())
+                .get(world.machine.value_regs[r].unwrap())
                 .unwrap()
                 .clone()
         };
@@ -8961,12 +9056,13 @@ mod value_track_tests {
         // Dropping that slot must release exactly those claims — the original
         // array's own ownership is untouched.
         let (ir, mut world) = prog_with(vec![], 0, 0);
-        let lo = world.arena.alloc(Value::IntHash(0)).unwrap();
-        let hi = world.arena.alloc(Value::IntHash(2)).unwrap();
-        let bounds = world.arena.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
-        let e0 = world.arena.alloc(Value::IntHash(10)).unwrap();
-        let e1 = world.arena.alloc(Value::IntHash(20)).unwrap();
+        let lo = world.heap.arena.alloc(Value::IntHash(0)).unwrap();
+        let hi = world.heap.arena.alloc(Value::IntHash(2)).unwrap();
+        let bounds = world.heap.arena.alloc(Value::Sum(0, vec![lo, hi])).unwrap();
+        let e0 = world.heap.arena.alloc(Value::IntHash(10)).unwrap();
+        let e1 = world.heap.arena.alloc(Value::IntHash(20)).unwrap();
         let arr = world
+            .heap
             .arena
             .alloc(Value::Array {
                 bounds,
@@ -8975,20 +9071,28 @@ mod value_track_tests {
             .unwrap();
 
         // Baseline: each child is owned exactly once, by the array.
-        assert_eq!(world.arena.rc(bounds), 1);
-        assert_eq!(world.arena.rc(e0), 1);
-        assert_eq!(world.arena.rc(e1), 1);
+        assert_eq!(world.heap.arena.rc(bounds), 1);
+        assert_eq!(world.heap.arena.rc(e0), 1);
+        assert_eq!(world.heap.arena.rc(e1), 1);
 
-        let value = world.arena.get(arr).unwrap().clone();
+        let value = world.heap.arena.get(arr).unwrap().clone();
         let copy = alloc_copy(&ir, &mut world, &value).unwrap();
-        assert_eq!(world.arena.rc(bounds), 2, "the copy claims the bounds ref");
-        assert_eq!(world.arena.rc(e0), 2, "the copy claims element 0");
-        assert_eq!(world.arena.rc(e1), 2, "the copy claims element 1");
+        assert_eq!(
+            world.heap.arena.rc(bounds),
+            2,
+            "the copy claims the bounds ref"
+        );
+        assert_eq!(world.heap.arena.rc(e0), 2, "the copy claims element 0");
+        assert_eq!(world.heap.arena.rc(e1), 2, "the copy claims element 1");
 
-        world.arena.drop_ref(copy);
-        assert_eq!(world.arena.rc(bounds), 1, "the bounds claim is released");
-        assert_eq!(world.arena.rc(e0), 1, "element 0's claim is released");
-        assert_eq!(world.arena.rc(e1), 1, "element 1's claim is released");
+        world.heap.arena.drop_ref(copy);
+        assert_eq!(
+            world.heap.arena.rc(bounds),
+            1,
+            "the bounds claim is released"
+        );
+        assert_eq!(world.heap.arena.rc(e0), 1, "element 0's claim is released");
+        assert_eq!(world.heap.arena.rc(e1), 1, "element 1's claim is released");
     }
 
     #[test]
@@ -9000,90 +9104,90 @@ mod value_track_tests {
         // LATCH a fault and keep the refcount balanced rather than quietly drop
         // the operand.
         let (ir, mut world) = prog_with(vec![], 0, 0);
-        let bounds = world.arena.alloc(Value::IntHash(0)).unwrap();
-        let e0 = world.arena.alloc(Value::IntHash(10)).unwrap();
-        let e1 = world.arena.alloc(Value::IntHash(20)).unwrap();
-        let e2 = world.arena.alloc(Value::IntHash(30)).unwrap();
+        let bounds = world.heap.arena.alloc(Value::IntHash(0)).unwrap();
+        let e0 = world.heap.arena.alloc(Value::IntHash(10)).unwrap();
+        let e1 = world.heap.arena.alloc(Value::IntHash(20)).unwrap();
+        let e2 = world.heap.arena.alloc(Value::IntHash(30)).unwrap();
         // Each cell owns one claim per ref it holds: the STArray owns `e0`/`e1`,
         // the STRef cell owns `e2`. Every value also keeps the test's own claim,
         // so the baseline rc is 2 throughout.
-        _ = world.arena.copy(e0);
-        _ = world.arena.copy(e1);
-        _ = world.arena.copy(e2);
-        world.st_cells.push(Some(StCell::Array {
+        _ = world.heap.arena.copy(e0);
+        _ = world.heap.arena.copy(e1);
+        _ = world.heap.arena.copy(e2);
+        world.heap.st_cells.push(Some(StCell::Array {
             bounds,
             elems: vec![e0, e1],
         }));
-        world.st_cells.push(Some(StCell::Ref(e2)));
-        assert_eq!(world.arena.rc(e0), 2);
+        world.heap.st_cells.push(Some(StCell::Ref(e2)));
+        assert_eq!(world.heap.arena.rc(e0), 2);
 
         // Hand the store a FRESH claim (`copy`), which is what a lowering-side
         // operand owns: a rejected store must release exactly that claim.
-        let operand = world.arena.copy(e0).unwrap();
+        let operand = world.heap.arena.copy(e0).unwrap();
         st_ref_cell_store(&ir, &mut world, 0, operand);
         assert_eq!(
-            format!("{}", world.value_error.as_ref().unwrap()),
+            format!("{}", world.machine.value_error.as_ref().unwrap()),
             "Processing error: value-track fault: STRef operation on an STArray handle"
         );
         assert_eq!(
-            world.arena.rc(e0),
+            world.heap.arena.rc(e0),
             2,
             "the rejected operand's own claim is released; the cell keeps its own"
         );
 
         // STArray operations onto an STRef cell: the KIND is named, not reported
         // as a released cell.
-        world.value_error = None;
+        world.machine.value_error = None;
         assert!(st_array_len(&ir, &mut world, 1).is_none());
         assert_eq!(
-            format!("{}", world.value_error.as_ref().unwrap()),
+            format!("{}", world.machine.value_error.as_ref().unwrap()),
             "Processing error: value-track fault: STArray operation on an STRef handle"
         );
-        world.value_error = None;
+        world.machine.value_error = None;
         assert!(st_array_elem(&ir, &mut world, 1, 0).is_none());
         assert_eq!(
-            format!("{}", world.value_error.as_ref().unwrap()),
+            format!("{}", world.machine.value_error.as_ref().unwrap()),
             "Processing error: value-track fault: STArray operation on an STRef handle"
         );
-        world.value_error = None;
-        let operand = world.arena.copy(e0).unwrap();
+        world.machine.value_error = None;
+        let operand = world.heap.arena.copy(e0).unwrap();
         st_array_elem_store(&ir, &mut world, 1, 0, operand);
         assert_eq!(
-            format!("{}", world.value_error.as_ref().unwrap()),
+            format!("{}", world.machine.value_error.as_ref().unwrap()),
             "Processing error: value-track fault: STArray operation on an STRef handle"
         );
         assert_eq!(
-            world.arena.rc(e0),
+            world.heap.arena.rc(e0),
             2,
             "the rejected operand is released once"
         );
 
         // A live STArray cell with an out-of-range position is its own cause.
-        world.value_error = None;
-        let operand = world.arena.copy(e0).unwrap();
+        world.machine.value_error = None;
+        let operand = world.heap.arena.copy(e0).unwrap();
         st_array_elem_store(&ir, &mut world, 0, 5, operand);
         assert_eq!(
-            format!("{}", world.value_error.as_ref().unwrap()),
+            format!("{}", world.machine.value_error.as_ref().unwrap()),
             "Processing error: value-track fault: STArray element store: offset out of range"
         );
 
         // A RELEASED cell is reported distinctly, on both families.
-        world.value_error = None;
-        let operand = world.arena.copy(e0).unwrap();
+        world.machine.value_error = None;
+        let operand = world.heap.arena.copy(e0).unwrap();
         st_ref_cell_store(&ir, &mut world, 99, operand);
         assert_eq!(
-            format!("{}", world.value_error.as_ref().unwrap()),
+            format!("{}", world.machine.value_error.as_ref().unwrap()),
             "Processing error: value-track fault: STRef store on a released cell"
         );
-        world.value_error = None;
-        let operand = world.arena.copy(e0).unwrap();
+        world.machine.value_error = None;
+        let operand = world.heap.arena.copy(e0).unwrap();
         st_array_elem_store(&ir, &mut world, 99, 0, operand);
         assert_eq!(
-            format!("{}", world.value_error.as_ref().unwrap()),
+            format!("{}", world.machine.value_error.as_ref().unwrap()),
             "Processing error: value-track fault: STArray element store on a released cell"
         );
         assert_eq!(
-            world.arena.rc(e0),
+            world.heap.arena.rc(e0),
             2,
             "every rejected store dropped its own operand claim"
         );
@@ -9097,11 +9201,15 @@ mod value_track_tests {
         // fractional float must be REFUSED instead of truncating `1.5` to index
         // 1 — silently addressing the wrong element.
         let (ir, mut world) = prog_with(vec![], 0, 0);
-        let int = world.arena.alloc(Value::IntHash(3)).unwrap();
-        let integral = world.arena.alloc(Value::DoubleHash(2.0)).unwrap();
-        let negative = world.arena.alloc(Value::DoubleHash(-1.0)).unwrap();
-        let fractional = world.arena.alloc(Value::DoubleHash(1.5)).unwrap();
-        let text = world.arena.alloc(Value::String("nope".into())).unwrap();
+        let int = world.heap.arena.alloc(Value::IntHash(3)).unwrap();
+        let integral = world.heap.arena.alloc(Value::DoubleHash(2.0)).unwrap();
+        let negative = world.heap.arena.alloc(Value::DoubleHash(-1.0)).unwrap();
+        let fractional = world.heap.arena.alloc(Value::DoubleHash(1.5)).unwrap();
+        let text = world
+            .heap
+            .arena
+            .alloc(Value::String("nope".into()))
+            .unwrap();
 
         let mut drops = Vec::new();
         assert_eq!(forced_i64(&ir, &mut world, int, &mut drops), Some(3));
@@ -9152,14 +9260,22 @@ mod value_track_tests {
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         // `data Double = D# Double#`: an arithmetic RESULT is a constructor
         // application, so the number is one projection down.
-        let produced = world.arena.get(world.value_regs[0].unwrap()).unwrap();
+        let produced = world
+            .heap
+            .arena
+            .get(world.machine.value_regs[0].unwrap())
+            .unwrap();
         assert_eq!(reg_double(&world, 0), 84.0, "got {produced:?}");
         // TWO live values: `2.0 :: Double` is `D# 2.0##` — a payload slot plus
         // the constructor that wraps it (GHC's `D# 2.0##`, measured) — and the
         // reassigned register holds the `84.0` sum with its own payload. The old
         // `I# 42#` was RELEASED: its two slots are gone, which is what this
         // asserts (a leak would leave four).
-        assert_eq!(world.arena.live(), 3, "old dst occupant must be dropped");
+        assert_eq!(
+            world.heap.arena.live(),
+            3,
+            "old dst occupant must be dropped"
+        );
     }
 
     #[test]
@@ -9197,15 +9313,15 @@ mod value_track_tests {
             3,
         );
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
-        let payload = world.value_regs[2].unwrap();
+        let payload = world.machine.value_regs[2].unwrap();
         assert_eq!(
-            world.arena.get(payload).unwrap(),
+            world.heap.arena.get(payload).unwrap(),
             &crate::arena::Value::IntHash(7)
         );
-        let sum = world.value_regs[1].unwrap();
-        assert_eq!(world.arena.rc(sum), 1);
+        let sum = world.machine.value_regs[1].unwrap();
+        assert_eq!(world.heap.arena.rc(sum), 1);
         assert_eq!(
-            world.arena.rc(payload),
+            world.heap.arena.rc(payload),
             3,
             "const reg + sum payload + projection dst each own it"
         );
@@ -9302,25 +9418,33 @@ mod value_track_tests {
         );
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
-            world.value_regs[1], None,
+            world.machine.value_regs[1], None,
             "ValueMove cleared the source reg"
         );
         assert_eq!(
-            world.value_regs[2], None,
+            world.machine.value_regs[2], None,
             "ValueMove cleared the source reg"
         );
         assert_eq!(
-            world.arena.get(world.value_regs[3].unwrap()).unwrap(),
+            world
+                .heap
+                .arena
+                .get(world.machine.value_regs[3].unwrap())
+                .unwrap(),
             &crate::arena::Value::DoubleHash(1.0),
             "block 0's move landed the then-path value"
         );
         assert_eq!(
-            world.arena.get(world.value_regs[4].unwrap()).unwrap(),
+            world
+                .heap
+                .arena
+                .get(world.machine.value_regs[4].unwrap())
+                .unwrap(),
             &crate::arena::Value::DoubleHash(0.0),
             "the Branch selected the then block, not the else (999.0)"
         );
         assert_eq!(
-            world.value_regs[5], None,
+            world.machine.value_regs[5], None,
             "the sentinel block after Halt must never execute"
         );
     }
@@ -9402,12 +9526,16 @@ mod value_track_tests {
         );
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
-            world.arena.get(world.value_regs[3].unwrap()).unwrap(),
+            world
+                .heap
+                .arena
+                .get(world.machine.value_regs[3].unwrap())
+                .unwrap(),
             &crate::arena::Value::DoubleHash(0.0),
             "the false Branch ran the els block, not the then (999.0)"
         );
         assert_eq!(
-            world.value_regs[4], None,
+            world.machine.value_regs[4], None,
             "the sentinel block after Halt must never execute"
         );
     }
@@ -9567,10 +9695,14 @@ mod lazy_track_tests {
     /// `data Double = D# Double#`, so a value-track arithmetic result is
     /// `Sum(D#, [Double#])` — the payload is one projection down.
     fn reg_double(world: &WorldState<f32, 256>, reg: usize) -> f64 {
-        let v = world.arena.get(world.value_regs[reg].unwrap()).unwrap();
+        let v = world
+            .heap
+            .arena
+            .get(world.machine.value_regs[reg].unwrap())
+            .unwrap();
         match v {
             Value::DoubleHash(f) => *f,
-            Value::Sum(_, fields) => match world.arena.get(fields[0]).unwrap() {
+            Value::Sum(_, fields) => match world.heap.arena.get(fields[0]).unwrap() {
                 Value::DoubleHash(f) => *f,
                 other => panic!("expected a Double# payload, got {other:?}"),
             },
@@ -9639,7 +9771,7 @@ mod lazy_track_tests {
     }
 
     fn empty_env(_ir: &Ir, world: &mut WorldState<f32, 256>) -> ArenaRef {
-        world.arena.alloc(Value::Sum(0, vec![])).unwrap()
+        world.heap.arena.alloc(Value::Sum(0, vec![])).unwrap()
     }
 
     fn alloc_thunk(
@@ -9648,8 +9780,9 @@ mod lazy_track_tests {
         state: ThunkState,
     ) -> (ArenaRef, ArenaRef) {
         let env = empty_env(ir, world);
-        let cell = world.arena.alloc(Value::ThunkCell(state)).unwrap();
+        let cell = world.heap.arena.alloc(Value::ThunkCell(state)).unwrap();
         let t = world
+            .heap
             .arena
             .alloc(Value::Callable {
                 fragment: 0,
@@ -9672,9 +9805,9 @@ mod lazy_track_tests {
         let r1 = force(&ir, &mut world, t, &mut drops);
         let r2 = force(&ir, &mut world, t, &mut drops);
         assert_eq!(r1, r2, "memoization: both forces return the same head ref");
-        assert_eq!(world.arena.get(r1).unwrap(), &Value::IntHash(7));
+        assert_eq!(world.heap.arena.get(r1).unwrap(), &Value::IntHash(7));
         assert_eq!(
-            world.arena.get(cell).unwrap(),
+            world.heap.arena.get(cell).unwrap(),
             &Value::ThunkCell(ThunkState::Forced(r1)),
             "the body ran exactly once and the cell memoized its result"
         );
@@ -9689,12 +9822,12 @@ mod lazy_track_tests {
         let mut drops = Vec::new();
         let b = force(&ir, &mut world, t, &mut drops);
         assert_eq!(
-            world.arena.get(b).unwrap(),
+            world.heap.arena.get(b).unwrap(),
             &Value::Bottom,
             "a black hole yields bottom"
         );
         assert_eq!(
-            world.arena.get(cell).unwrap(),
+            world.heap.arena.get(cell).unwrap(),
             &Value::ThunkCell(ThunkState::Forced(b)),
             "the black hole is memoized as a bottom result"
         );
@@ -9709,16 +9842,16 @@ mod lazy_track_tests {
         let (t, cell) = alloc_thunk(&ir, &mut world, ThunkState::Unforced);
         let mut drops = Vec::new();
         let r1 = force(&ir, &mut world, t, &mut drops);
-        let t2 = world.arena.copy(t).unwrap();
+        let t2 = world.heap.arena.copy(t).unwrap();
         assert_eq!(
-            world.arena.rc(cell),
+            world.heap.arena.rc(cell),
             1,
             "sharing the thunk shares the memo cell"
         );
         let r2 = force(&ir, &mut world, t2, &mut drops);
         assert_eq!(r1, r2, "the shared copy sees the same memoized result");
         assert_eq!(
-            world.arena.get(cell).unwrap(),
+            world.heap.arena.get(cell).unwrap(),
             &Value::ThunkCell(ThunkState::Forced(r1))
         );
     }
@@ -9748,12 +9881,12 @@ mod lazy_track_tests {
             0,
             Vec::new(),
         );
-        let bottom = world.arena.alloc(Value::Bottom).unwrap();
-        world.value_regs[1] = Some(bottom);
+        let bottom = world.heap.arena.alloc(Value::Bottom).unwrap();
+        world.machine.value_regs[1] = Some(bottom);
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
-        let res = world.value_regs[2].unwrap();
+        let res = world.machine.value_regs[2].unwrap();
         assert_eq!(
-            world.arena.get(res).unwrap(),
+            world.heap.arena.get(res).unwrap(),
             &Value::Bottom,
             "strict ops propagate a bottom operand"
         );
@@ -9807,7 +9940,7 @@ mod lazy_track_tests {
             ))],
         );
         let env = empty_env(&ir, &mut world);
-        world.value_regs[0] = Some(env);
+        world.machine.value_regs[0] = Some(env);
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(reg_double(&world, 3), 8.5, "7 + 1.5");
     }
@@ -9834,11 +9967,15 @@ mod lazy_track_tests {
             0,
             Vec::new(),
         );
-        let bottom = world.arena.alloc(Value::Bottom).unwrap();
-        world.value_regs[0] = Some(bottom);
+        let bottom = world.heap.arena.alloc(Value::Bottom).unwrap();
+        world.machine.value_regs[0] = Some(bottom);
         run_entry_blocks_for_tests(&ir, &mut world).unwrap();
         assert_eq!(
-            world.arena.get(world.value_regs[1].unwrap()).unwrap(),
+            world
+                .heap
+                .arena
+                .get(world.machine.value_regs[1].unwrap())
+                .unwrap(),
             &Value::Bottom
         );
     }
@@ -9881,12 +10018,12 @@ mod lazy_track_tests {
         let mut drops = Vec::new();
         let r = force(&ir, &mut world, t, &mut drops);
         assert_eq!(
-            world.arena.get(r).unwrap(),
+            world.heap.arena.get(r).unwrap(),
             &Value::IntHash(7),
             "the outer thunk's body forced the nested thunk to WHNF"
         );
         assert_eq!(
-            world.arena.get(cell).unwrap(),
+            world.heap.arena.get(cell).unwrap(),
             &Value::ThunkCell(ThunkState::Forced(r))
         );
     }
@@ -9913,7 +10050,7 @@ mod lazy_track_tests {
             vec![const7_fragment()],
         );
         let env = empty_env(&ir, &mut world);
-        world.value_regs[0] = Some(env);
+        world.machine.value_regs[0] = Some(env);
         exec_entry(&ir, &mut world, "main").unwrap();
         let v = world.result().expect("the run must capture a result");
         assert_eq!(
@@ -9921,7 +10058,11 @@ mod lazy_track_tests {
             &Value::IntHash(7),
             "the result capture forces the lazy result to WHNF"
         );
-        assert_eq!(world.arena.live(), 1, "only the result survives the run");
+        assert_eq!(
+            world.heap.arena.live(),
+            1,
+            "only the result survives the run"
+        );
     }
 
     /// The shared self-referential body: reads capture cell 0 (the thunk's own
@@ -9955,12 +10096,14 @@ mod lazy_track_tests {
         // rc > 1), so this also exercises the shared-cell mutation path that
         // used to debug-assert on rc == 1.
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![self_ref_fragment()]);
-        let env = world.arena.alloc(Value::Sum(0, vec![])).unwrap();
+        let env = world.heap.arena.alloc(Value::Sum(0, vec![])).unwrap();
         let cell = world
+            .heap
             .arena
             .alloc(Value::ThunkCell(ThunkState::Unforced))
             .unwrap();
         let t = world
+            .heap
             .arena
             .alloc(Value::Callable {
                 fragment: 0,
@@ -9971,24 +10114,28 @@ mod lazy_track_tests {
             .unwrap();
         // The env record holds the thunk itself (its field 0 is `t`), so the
         // body's capture read of field 0 produces a self-referential copy.
-        if let Value::Sum(_, fields) = world.arena.get_mut(env).unwrap() {
+        if let Value::Sum(_, fields) = world.heap.arena.get_mut(env).unwrap() {
             fields.push(t);
         }
         let mut drops = Vec::new();
         let b = force(&ir, &mut world, t, &mut drops);
         assert_eq!(
-            world.arena.get(b).unwrap(),
+            world.heap.arena.get(b).unwrap(),
             &Value::Bottom,
             "a self-cycle is bottom, not a hang"
         );
         assert_eq!(
-            world.arena.get(cell).unwrap(),
+            world.heap.arena.get(cell).unwrap(),
             &Value::ThunkCell(ThunkState::Forced(b)),
             "the self-cycle is memoized as a bottom result"
         );
         // The COW copy created during forcing was dropped; the cell is back to
         // a single reference (the thunk `t`).
-        assert_eq!(world.arena.rc(cell), 1, "shared-cell mutation did not leak");
+        assert_eq!(
+            world.heap.arena.rc(cell),
+            1,
+            "shared-cell mutation did not leak"
+        );
     }
 
     #[test]
@@ -9997,12 +10144,14 @@ mod lazy_track_tests {
         // forcing either must not assert on the cell's rc and both see the
         // memoized result.
         let (ir, mut world) = prog_with(Vec::new(), 2, 0, vec![const7_fragment()]);
-        let env = world.arena.alloc(Value::Sum(0, vec![])).unwrap();
+        let env = world.heap.arena.alloc(Value::Sum(0, vec![])).unwrap();
         let cell = world
+            .heap
             .arena
             .alloc(Value::ThunkCell(ThunkState::Unforced))
             .unwrap();
         let _t1 = world
+            .heap
             .arena
             .alloc(Value::Callable {
                 fragment: 0,
@@ -10012,9 +10161,10 @@ mod lazy_track_tests {
             })
             .unwrap();
         // Second thunk value sharing env + cell; count its references.
-        world.arena.copy(env).unwrap();
-        world.arena.copy(cell).unwrap();
+        world.heap.arena.copy(env).unwrap();
+        world.heap.arena.copy(cell).unwrap();
         let t2 = world
+            .heap
             .arena
             .alloc(Value::Callable {
                 fragment: 0,
@@ -10026,12 +10176,12 @@ mod lazy_track_tests {
         let mut drops = Vec::new();
         let r = force(&ir, &mut world, t2, &mut drops);
         assert_eq!(
-            world.arena.get(r).unwrap(),
+            world.heap.arena.get(r).unwrap(),
             &Value::IntHash(7),
             "forcing the shared-cell thunk memoizes Int(7)"
         );
         assert_eq!(
-            world.arena.get(cell).unwrap(),
+            world.heap.arena.get(cell).unwrap(),
             &Value::ThunkCell(ThunkState::Forced(r))
         );
         // A second force through the OTHER thunk returns the same memo.
