@@ -10,7 +10,8 @@
 
 use crate::ffi::ForeignRegistry;
 use crate::mode::Mode;
-use crate::program::{WorldConfig, WorldState};
+use crate::program::WorldConfig;
+use crate::vm::Vm as WorldState;
 use crate::Ir;
 
 /// Compile `src` to an `Ir` with the given evaluation mode, entry `"main"`.

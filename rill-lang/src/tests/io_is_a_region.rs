@@ -30,7 +30,7 @@ fn run(src: &str) -> (Vec<String>, (u32, usize)) {
     )
     .expect("compile");
     runner.run().expect("run");
-    (runner.stdout().to_vec(), runner.world().region_counters())
+    (runner.stdout().to_vec(), runner.region_counters())
 }
 
 /// A plain IO run IS a region: exactly one, and it is closed afterwards.
@@ -71,9 +71,9 @@ fn each_run_enters_its_own_region() {
     )
     .expect("compile");
     runner.run().expect("first run");
-    let (after_first, open_first) = runner.world().region_counters();
+    let (after_first, open_first) = runner.region_counters();
     runner.run().expect("second run");
-    let (after_second, open_second) = runner.world().region_counters();
+    let (after_second, open_second) = runner.region_counters();
     assert_eq!(after_first, 1, "one region after the first run");
     assert_eq!(after_second, 2, "a second run enters a second region");
     assert_eq!((open_first, open_second), (0, 0), "no region is left open");
@@ -111,7 +111,7 @@ fn each_run_enters_its_own_region() {
 fn only_the_returned_result_crosses_the_region_boundary() {
     /// Reachable-slot count of the retained result: the returned value and
     /// everything it owns.
-    fn result_subtree(world: &crate::program::WorldState<f32, 256>) -> usize {
+    fn result_subtree(world: &crate::vm::Vm<f32, 256>) -> usize {
         use crate::arena::Value32 as Value;
         let Some(root) = world.io_result() else {
             return 0;
@@ -158,10 +158,9 @@ fn only_the_returned_result_crosses_the_region_boundary() {
         )
         .expect("compile");
         runner.run().expect("run");
-        let world = runner.world();
-        let (_, open) = world.region_counters();
-        let subtree = result_subtree(world);
-        (world.arena().live(), open, subtree)
+        let (_, open) = runner.region_counters();
+        let subtree = result_subtree(runner.vm());
+        (runner.arena().live(), open, subtree)
     }
 
     // The world's own occupancy, measured on a payload that owns one slot.

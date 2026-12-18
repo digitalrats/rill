@@ -11,8 +11,8 @@ mod common;
 
 use crate::arena::{ArenaRef, Value32 as Value};
 use crate::ffi::ForeignRegistry;
-use crate::program::WorldState;
 use crate::register;
+use crate::vm::Vm as WorldState;
 use common::*;
 
 /// Compile `src`, run it once via [`test_eval`] against an empty foreign

@@ -12,7 +12,7 @@ mod common;
 
 use crate::arena::{ArenaRef, Value32 as Value};
 use crate::ffi::ForeignRegistry;
-use crate::program::WorldState;
+use crate::vm::Vm as WorldState;
 use common::*;
 
 // ---------------------------------------------------------------------------

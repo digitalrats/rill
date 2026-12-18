@@ -14,8 +14,8 @@ mod common;
 
 use crate::arena::Value32 as Value;
 use crate::ffi::ForeignRegistry;
-use crate::program::WorldState;
 use crate::register;
+use crate::vm::Vm as WorldState;
 use common::*;
 
 /// The block length the bridge operates on (the program's `BUF_SIZE`).

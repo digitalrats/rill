@@ -50,6 +50,8 @@ pub mod shared_value;
 /// Software transactional memory: `TVar`, the transaction log, and the store.
 pub mod stm;
 pub mod types;
+/// Execution context: memory manager, value machine, and external world.
+pub(crate) mod vm;
 
 #[cfg(feature = "debug")]
 pub mod debug;
@@ -364,7 +366,7 @@ fn dedent(src: &str) -> String {
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_eval<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut crate::vm::Vm<T, BUF>,
 ) -> Result<(), CompileError> {
     world.seat(ir)?;
     // The VALUE entry is `entry`, not `main`: Haskell 2010 §5.1 reserves `main`

@@ -48,6 +48,7 @@ use crate::error::CompileError;
 use crate::ir::Ir;
 use crate::program::WorldConfig;
 use crate::program::WorldState;
+use crate::vm::Vm;
 
 /// The executor of a compiled rill-lang program.
 ///
@@ -59,9 +60,8 @@ use crate::program::WorldState;
 pub struct ProgramRunner<T: Transcendental, const BUF: usize> {
     /// The compiled program: pure code, no runtime state.
     pub(crate) ir: Ir,
-    /// The realized `realWorld`: streams, captured console, signal runtime,
-    /// parameters, the foreign factory registry, and the value track.
-    pub(crate) world: WorldState<T, BUF>,
+    /// The execution context: memory + value machine + external world.
+    pub(crate) world: Vm<T, BUF>,
 }
 
 impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
@@ -101,8 +101,15 @@ impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
                 "`main` must have type `IO t`".to_string(),
             ));
         }
+        let mut world = Vm::from_world(world);
         world.seat(&ir)?;
         Ok(Self { ir, world })
+    }
+
+    /// Test support: build a runner from an already-seated VM.
+    #[cfg(test)]
+    pub(crate) fn from_seated_test_vm(ir: Ir, world: Vm<T, BUF>) -> Self {
+        Self { ir, world }
     }
 
     /// Compile `src` and build the runner that owns its world.
@@ -170,7 +177,7 @@ impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
     /// The console is cumulative: it is not cleared between runs, and it is
     /// captured rather than echoed to the process console.
     pub fn stdout(&self) -> &[String] {
-        &self.world.stdout
+        &self.world.world.stdout
     }
 
     /// Lines written to `stderr` by **all runs since construction**, in order.
@@ -178,7 +185,7 @@ impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
     /// The console is cumulative: it is not cleared between runs, and it is
     /// captured rather than echoed to the process console.
     pub fn stderr(&self) -> &[String] {
-        &self.world.stderr
+        &self.world.world.stderr
     }
 
     /// The compiled program's IR (pure code), for inspection.
@@ -189,13 +196,28 @@ impl<T: Transcendental, const BUF: usize> ProgramRunner<T, BUF> {
     /// The world the runner executes against, for inspection (parameters, the
     /// value arena, the captured console).
     pub fn world(&self) -> &WorldState<T, BUF> {
-        &self.world
+        &self.world.world
     }
 
     /// Mutable access to the world (parameter control, pre-seeding the sample
     /// rate, injecting console input).
     pub fn world_mut(&mut self) -> &mut WorldState<T, BUF> {
-        &mut self.world
+        &mut self.world.world
+    }
+
+    /// The runner's execution context (memory + machine + world).
+    pub fn vm(&self) -> &Vm<T, BUF> {
+        &self.world
+    }
+
+    /// `(next_region, open_regions)` — diagnostics for the per-region tests.
+    pub fn region_counters(&self) -> (u32, usize) {
+        self.world.region_counters()
+    }
+
+    /// Access to the value arena, for inspecting output values.
+    pub fn arena(&self) -> &crate::arena::Arena<crate::arena::Value<T>> {
+        self.world.arena()
     }
 }
 

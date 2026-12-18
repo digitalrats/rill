@@ -18,7 +18,6 @@
 //! test that happened to work only because it was written on one line was
 //! hiding a defect rather than pinning behaviour.
 
-pub mod common;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 

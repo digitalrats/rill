@@ -20,7 +20,6 @@
 //! Now `RegionState::pushed_back` records `(stream, ref)` and region exit removes
 //! the entry and drops the ref.
 
-pub mod common;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 
@@ -42,7 +41,7 @@ fn a_pushback_that_is_never_read_is_collected() {
     let mut live = Vec::new();
     for _ in 0..5 {
         runner.run().expect("run");
-        live.push(runner.world().arena().live());
+        live.push(runner.arena().live());
         assert_eq!(
             runner.world().stdin_pushback_len(),
             0,

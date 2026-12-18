@@ -32,7 +32,7 @@ use crate::mode::Mode;
 use crate::program::WorldConfig;
 use crate::{compile_eval, test_eval};
 
-pub use crate::program::WorldState;
+pub(crate) use crate::vm::Vm as WorldState;
 
 /// The default world sample rate for these suites.
 pub const RATE: f32 = 44_100.0;

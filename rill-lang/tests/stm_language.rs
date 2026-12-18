@@ -9,7 +9,6 @@
 //! a separate function; `newTVar` runs inside `atomically`. That is why every
 //! program here creates its `TVar` inside the transaction.
 
-pub mod common;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 

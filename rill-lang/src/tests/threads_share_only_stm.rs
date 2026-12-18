@@ -25,8 +25,9 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::ffi::ForeignRegistry;
-use crate::program::{WorldConfig, WorldState};
+use crate::program::WorldConfig;
 use crate::stm::StmStore;
+use crate::vm::Vm as WorldState;
 use crate::Ir;
 
 /// How much stack one interpreter thread needs.
@@ -54,18 +55,19 @@ fn run_on_thread(ir: Arc<Ir>, store: Arc<StmStore>) -> thread::JoinHandle<Vec<St
     thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
-            let mut world = WorldState::<f32, 256>::new(WorldConfig {
+            let mut vm = WorldState::<f32, 256>::new(WorldConfig {
                 ffi: Some(ForeignRegistry::new()),
                 stm: Some(store),
                 ..Default::default()
             });
+            vm.seat(&ir).expect("seat the vm");
             // `test_eval` walks the VALUE track only; an `IO ()` program needs
             // the IO driver, which is what actually performs `write`.
-            let mut runner = crate::program_runner::ProgramRunner::new(
-                std::sync::Arc::try_unwrap(Arc::clone(&ir)).unwrap_or_else(|a| (*a).clone()),
-                world,
-            )
-            .expect("seat");
+            let mut runner: crate::program_runner::ProgramRunner<f32, 256> =
+                crate::program_runner::ProgramRunner::from_seated_test_vm(
+                    std::sync::Arc::try_unwrap(Arc::clone(&ir)).unwrap_or_else(|a| (*a).clone()),
+                    vm,
+                );
             runner.run().expect("run");
             runner.stdout().to_vec()
         })

@@ -14,7 +14,7 @@ use crate::arena::{ArenaRef, Value32 as Value};
 use crate::compile_eval;
 use crate::ffi::ForeignRegistry;
 use crate::mode::Mode;
-use crate::program::WorldState;
+use crate::vm::Vm as WorldState;
 use common::*;
 
 /// Split `src` at the `probe = ` binding into `(decls, expr)` for the eval

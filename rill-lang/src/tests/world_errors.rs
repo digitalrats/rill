@@ -12,7 +12,8 @@ use crate::arena::Value32 as Value;
 use crate::compile_eval;
 use crate::ffi::ForeignRegistry;
 use crate::mode::Mode;
-use crate::program::{WorldConfig, WorldState};
+use crate::program::WorldConfig;
+use crate::vm::Vm as WorldState;
 use crate::{register, CompileError};
 
 /// A world with the DSP generators registered (so only the deliberately

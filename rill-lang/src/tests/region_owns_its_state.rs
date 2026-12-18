@@ -124,7 +124,8 @@ fn region_ids_are_not_reused() {
 /// `next_region`, so this drives it through the WORLD API.
 #[test]
 fn ids_advance_monotonically() {
-    use crate::program::{WorldConfig, WorldState};
+    use crate::program::WorldConfig;
+    use crate::vm::Vm as WorldState;
 
     // A LIBRARY module: a tuple of two regions is a probe binding, NOT the
     // `Main` entry. `main` is reserved for a program's `IO t` action (Haskell

@@ -20,7 +20,7 @@ use crate::mode::Mode;
 fn value_of(decls: &str, expr: &str) -> String {
     let ir = crate::compile_eval::<f32, 256>(decls, expr, Mode::Complete)
         .unwrap_or_else(|e| panic!("must compile: {e}\nsrc:\n{decls}\n{expr}"));
-    let mut world = crate::WorldState::<f32, 256>::new(crate::WorldConfig {
+    let mut world = crate::vm::Vm::<f32, 256>::new(crate::WorldConfig {
         ffi: Some(ForeignRegistry::new()),
         ..Default::default()
     });

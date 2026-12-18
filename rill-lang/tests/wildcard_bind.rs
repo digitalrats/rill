@@ -13,7 +13,6 @@
 //!
 //! `_` remains unusable as a VALUE: a reserved identifier never names anything.
 
-pub mod common;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 

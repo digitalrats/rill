@@ -20,7 +20,6 @@
 //! so "the seat allocates no feedback slots" is a fact the compiler enforces
 //! rather than a runtime property a test could measure.
 
-pub mod common;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 
@@ -49,7 +48,7 @@ main = do { let { v = smooth (square 0.0 1.0 0.0) 100.0 48000.0 }; write (Just "
     let mut live = Vec::new();
     for _ in 0..3 {
         r.run().expect("run");
-        live.push(r.world().arena().live());
+        live.push(r.arena().live());
     }
     assert_eq!(r.stdout().len(), 3, "one line per run");
     assert!(
@@ -69,7 +68,7 @@ main = do { let { v = smooth (square 0.0 1.0 0.0) 100.0 48000.0 }; return () };"
     let mut live = Vec::new();
     for _ in 0..4 {
         r.run().expect("run");
-        live.push(r.world().arena().live());
+        live.push(r.arena().live());
     }
     assert!(
         live.windows(2).all(|w| w[0] == w[1]),

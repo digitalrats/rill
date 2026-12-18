@@ -2,9 +2,9 @@
 //! program's world.
 //!
 //! The compiled [`Ir`] is pure code; the world holds every piece of mutable
-//! runtime state. A program is executed once to completion: its entry fragment
-//! runs and the terminal register is captured into the world's `main`
-//! (inspected with [`result`](WorldState::result)). The
+//! EXTERNAL-WORLD state (streams, console, built-in instances, parameters, STM,
+//! forks). Memory and value-machine state live on [`Vm`](crate::vm::Vm), which
+//! owns the world by value and derefs to it. The
 //! [`ProgramRunner`](crate::program_runner::ProgramRunner) runs `main : IO ()`
 //! through this same path. Nothing allocates after warm-up.
 
@@ -279,7 +279,7 @@ impl<T: Transcendental> Default for WorldConfig<T> {
 ///
 /// Kept SEPARATE from [`WorldState`]: allocation is an ambient side effect of
 /// execution (like a heap), not part of the external-world state threaded by
-/// `IO`. `WorldState` embeds one as `heap`.
+/// `IO`. [`Vm`](crate::vm::Vm) owns one as `heap`.
 pub(crate) struct Heap<T: Transcendental, const BUF: usize> {
     /// The world's ONE byte source. Every paged consumer carves from it: the
     /// value arena's slot pages now, the sample buffers and the payload pool as
@@ -306,7 +306,7 @@ pub(crate) struct Heap<T: Transcendental, const BUF: usize> {
 }
 
 impl<T: Transcendental, const BUF: usize> Heap<T, BUF> {
-    fn new(page_limit_bytes: usize) -> Self {
+    pub(crate) fn new(page_limit_bytes: usize) -> Self {
         Self {
             pages: std::rc::Rc::new(std::cell::UnsafeCell::new(
                 rill_core::memory::PageSource::with_limit(page_limit_bytes),
@@ -402,18 +402,19 @@ impl Machine {
     }
 }
 
-/// The runtime realization of `realWorld`: **all** mutable runtime state.
+/// The runtime realization of `realWorld`: the EXTERNAL-WORLD effect state.
 ///
 /// `main : IO ()` threads the opaque `World` token for ordering only; the state
 /// the effects actually mutate lives here. The world owns the memory-stream
-/// table and the captured stdio console, the signal runtime (delay lines, the
-/// buffer table, built-in instances), the foreign factory
-/// registry, the parameter store and its metadata, and the whole value track
-/// (arena, registers, capture cells, deferred drops, ST regions). The compiled
-/// [`Ir`] is pure code and lives outside the world; every executor function
-/// takes `(&Ir, &mut WorldState)`. The runner captures the console
-/// (`stdout`/`stderr`) so tests and drivers can assert on it, and injects the
-/// console input (`stdin`).
+/// table and the captured stdio console, the signal runtime (built-in
+/// instances), the foreign factory registry, the parameter store and its
+/// metadata, the STM store/log and the fork queue. Memory management (`Heap`)
+/// and the value machine (`Machine`) are execution state and live on
+/// [`Vm`](crate::vm::Vm), which embeds a `WorldState`. The compiled [`Ir`] is
+/// pure code and lives outside both; every executor function takes
+/// `(&Ir, &mut Vm)`. The runner captures the console (`stdout`/`stderr`) so
+/// tests and drivers can assert on it, and injects the console input
+/// (`stdin`).
 pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// The caller-supplied configuration this world was created with.
     pub(crate) config: WorldConfig<T>,
@@ -438,15 +439,6 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// Name → index into [`Self::params_meta`] / [`Self::params_dirty`], built
     /// at seat.
     pub(crate) param_names: HashMap<String, usize>,
-    /// The memory manager: arena, page source, buffer pool, ST regions.
-    pub(crate) heap: Heap<T, BUF>,
-    /// The execution state of the value-track machine.
-    pub(crate) machine: Machine,
-    /// The run's terminal register: the result of executing the program's
-    /// entry fragment once.
-    pub(crate) main: Option<crate::arena::ArenaRef>,
-    /// The `IO` action's PAYLOAD, owned past the run.
-    pub(crate) io_result: Option<crate::arena::ArenaRef>,
     /// The transaction attempt in progress, if any.
     ///
     /// `atomically` installs a log before running the body and takes it back on
@@ -476,10 +468,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         // The config's parameter bag is the world's initial state; the seat
         // seeds declared defaults only where it carries no value.
         let params = config.params.clone();
-        // Every paged consumer in this world — arena slots, payload buffers,
-        // sample buffers — carves from THIS source, so the ceiling applies once
-        // to all of them.
-        let page_limit_bytes = config.page_limit_bytes;
         Self {
             config,
             streams: vec![
@@ -498,10 +486,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             params_dirty: Vec::new(),
             params_meta: Vec::new(),
             param_names: HashMap::new(),
-            heap: Heap::new(page_limit_bytes),
-            machine: Machine::default(),
-            main: None,
-            io_result: None,
             tx: None,
             forked: Vec::new(),
         }
@@ -510,155 +494,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// The configuration this world was created with.
     pub fn config(&self) -> &WorldConfig<T> {
         &self.config
-    }
-
-    /// Number of pre-allocated value registers: the program's own registers
-    /// (`ir.num_value_regs`) plus the function-call scratch
-    /// (`ir.max_call_regs`). Exposed for layout inspection (tests, tooling).
-    pub fn value_regs_len(&self) -> usize {
-        self.machine.value_regs.len()
-    }
-
-    /// Number of program-level signal buffers (`ir.num_buffers`).
-    pub fn buffer_pages(&self) -> usize {
-        self.heap.page_pool.capacity()
-    }
-
-    /// Seat this world for `ir`: assemble every structural table the program
-    /// needs, resolving built-ins against the world's own
-    /// [`ffi`](WorldConfig::ffi) registry.
-    ///
-    /// The seat is the code-meets-memory boundary. It reads **only** the IR's
-    /// layout (register store, arena capacity, parameter declarations) and
-    /// applies the world's
-    /// [`growable`](WorldConfig::growable) memory policy; no storage size comes
-    /// from configuration. An unresolvable built-in name is a [`CompileError`]
-    /// here — before any run can reach an effect.
-    ///
-    /// The foreign factory registry comes from [`WorldConfig::ffi`] (the world
-    /// owns it); a world without one resolves no foreign built-in, so a program
-    /// that declares one fails here. The sample rate comes from
-    /// [`params.sample_rate`](rill_core::Params::sample_rate), which a caller
-    /// pre-seeds; a non-signal world keeps the `0.0` default.
-    ///
-    /// Re-seating is supported: the structural tables (and the arena) are
-    /// re-sized to the new IR, the value-track bookkeeping is cleared, and the
-    /// console/stdout/stderr state is left untouched. Seating the same IR twice
-    /// yields the same layout, but a re-seat invalidates value refs from an
-    /// earlier run (`result()` returns `None` afterwards). Each seat builds a
-    /// fresh arena, buffer table and delay lines, so a re-seat restarts the
-    /// built-in instances and the signal state from the compiled layout
-    /// (repeated runs are independent). Declared parameter **defaults** are
-    /// seeded only where the world's bag has no value yet, so a pre-seeded
-    /// parameter survives — `sample_rate` included, because it is an ordinary
-    /// parameter and `Params::new` seeds its map entry.
-    pub fn seat(&mut self, ir: &Ir) -> Result<(), CompileError> {
-        // The world's parameter store owns the rate: a caller pre-seeds
-        // `params.sample_rate` before seating (there is no rate argument). The
-        // rate matters at CREATION time now, not here.
-        // The buffer pool is a view over the world's page source, and it starts
-        // EMPTY: a page is taken by the constructor that builds a buffer. It is
-        // installed before the factories run because a factory may want a page
-        // of its own; a failed seat then leaves an empty pool, not a broken one.
-        self.heap.page_pool = self.alloc_page_budget(ir);
-        // Built-in instances are NOT built here: an instance is created by
-        // execution (`ValueCreateBuiltin`), where the program needs it. A re-seat
-        // starts from an EMPTY table so the coming run builds its own.
-        self.builtins.clear();
-        self.fill_layout(ir)?;
-        Ok(())
-    }
-
-    /// Size the IR-derived structural tables: the register store, the arena,
-    /// the parameter metadata and the dictionary table.
-    fn fill_layout(&mut self, ir: &Ir) -> Result<(), CompileError> {
-        // A seat (re)defines the whole value track. Refs from an earlier
-        // seat/run belong to the arena replaced below, so the bookkeeping is
-        // cleared wholesale instead of ref-by-ref.
-        self.main = None;
-        self.machine.layout(ir);
-        self.heap.regions.clear();
-        self.heap.region_ids.clear();
-        // The ONE world token is this world's, not a run's: it survives a
-        // re-seat. Dropping it here would re-allocate (and leak) on the next
-        // run; the run-end cleanup already frees everything it allocated.
-        self.heap.next_region = 0;
-        self.heap.st_cells.clear();
-        self.heap.block_len = 0;
-        // Parameter declarations come from the IR; the VALUES live in the
-        // world's name-addressed bag and are seeded **absent-only**, so a
-        // caller's pre-seed (world creation or `set_param` before seat) is the
-        // world's initial state and survives seating.
-        self.params_meta = ir.params.clone();
-        self.param_names = ir
-            .params
-            .iter()
-            .enumerate()
-            .map(|(idx, def)| (def.name.clone(), idx))
-            .collect();
-        self.params_dirty = vec![false; ir.params.len()];
-        // Every parameter seated here is an ordinary declaration: the caller
-        // pre-seeds it (the world's initial state) or it takes its declared
-        // default.
-        //
-        // NOTE: `?sample_rate` does NOT read `Params::sample_rate` today. The
-        // field is the `Algorithm::init` channel a host writes; the name is a
-        // map entry, and joining the two is the `?`/actors work, not this one.
-        for (idx, def) in ir.params.iter().enumerate() {
-            match self.params.parameters.entry(def.name.clone()) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(ParamValue::Float(def.default as f32));
-                }
-                // A pre-supplied value outranks the declared default: it is an
-                // explicit initial state, so it must also reach a built-in
-                // bound to this parameter at the first run. The declaration is
-                // only known now, so this is where the range clamp applies to a
-                // value written before the seat; in-range values are unchanged.
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    let current = slot.get().clone();
-                    *slot.get_mut() = clamp_param_value(def, current);
-                    if let Some(dirty) = self.params_dirty.get_mut(idx) {
-                        *dirty = true;
-                    }
-                }
-            }
-        }
-        // The arena is sized EXACTLY from the IR's build-time capacity bound
-        // (computed during lowering); the page door appends pages only when a
-        // run outgrows it and growth is allowed.
-        //
-        // GROWTH IS THE PROGRAM'S ANSWER, not the build's. A lazy program keeps
-        // every thunk's memo cell and forced result alive, so its peak cannot be
-        // predicted at build time and a hard bound reports "exhausted" for a
-        // finite computation GHC completes (MEASURED: `countdown 2000.0` in
-        // complete mode). A strict program has no thunks, so its bound IS exact
-        // and growth would only hide an overrun that must be reported. The
-        // ceiling below keeps divergence an error either way.
-        //
-        // Its slot pages come from the world's page source, so the arena and
-        // every later paged consumer share one allocator. The arena never
-        // returns a page (logical slot indices map to pages by shift); an `ST`
-        // region's `drop_ref` recycles SLOTS, which is unaffected.
-        let growable = self.config.growable || ir.suspends_calls();
-        let mut arena = Arena::with_source(
-            ir.value_state.capacity,
-            std::rc::Rc::clone(&self.heap.pages),
-        );
-        arena.pool = BufferPool::new(ir.value_state.buffer_budget, growable);
-        self.heap.arena = arena;
-        Ok(())
-    }
-
-    /// The buffer pool for this seat: a view over the world's page source.
-    ///
-    /// Deliberately EMPTY. A page is taken by the constructor that builds a
-    /// buffer, so `Ir::num_buffers` sizes nothing here — it is only the
-    /// build-time page BUDGET the design records.
-    fn alloc_page_budget(&self, _ir: &Ir) -> PagePool<T> {
-        // A buffer page is taken by the CONSTRUCTOR that builds the buffer, so
-        // seating pre-carves nothing. The pool shares the world's ONE page
-        // source, which is also what the arena carves from.
-        PagePool::new(std::rc::Rc::clone(&self.heap.pages), BUF)
     }
 }
 
@@ -684,7 +519,7 @@ fn max_frag_cells(ir: &Ir) -> usize {
 /// the declaration) and the seat itself (a pre-seat `set_param` could not know
 /// the range, so `fill_layout` clamps the caller's initial state). An in-range
 /// value is returned unchanged, so clamping never rewrites a legitimate value.
-fn clamp_param_value(def: &ParamDef, value: ParamValue) -> ParamValue {
+pub(crate) fn clamp_param_value(def: &ParamDef, value: ParamValue) -> ParamValue {
     match value {
         ParamValue::Float(v) => ParamValue::Float((v as f64).clamp(def.min, def.max) as f32),
         ParamValue::Int(v) => {
@@ -812,7 +647,7 @@ pub(crate) enum StCell {
 /// those channels. Selecting by arity instead routed a multi-channel `Block`
 /// factory into `build_multichannel_block`, which has no matching variant and
 /// `.expect` panics.
-fn build_builtin<T: Transcendental>(
+pub(crate) fn build_builtin<T: Transcendental>(
     bi: &BuiltinSpec,
     foreign: Option<&crate::ffi::ForeignRegistry<T>>,
     sample_rate: f32,
@@ -847,122 +682,6 @@ fn build_builtin<T: Transcendental>(
 }
 
 impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
-    /// `(next_region, open_regions)` — diagnostics for the per-region tests.
-    ///
-    /// `next_region` only grows, so a released region's id is never handed out
-    /// again; `open_regions` must be 0 after a run.
-    pub fn region_counters(&self) -> (u32, usize) {
-        self.heap.region_counters()
-    }
-
-    /// Create the built-in described by `recipe` and return its table index.
-    ///
-    /// This is the ONE place an algorithm comes into existence. It runs when
-    /// the program reaches the creation instruction, so a site the program never
-    /// executes builds nothing. A re-seat clears the table, so repeated runs
-    /// start from fresh instances (that is what keeps runs independent).
-    /// Create the built-in and record it in the OPEN REGION that created it.
-    ///
-    /// A region owns what it created by id, so its exit frees exactly that — no
-    /// base mark, no truncation, so a region need not be the innermost one. An
-    /// instance created outside any region is owned by the world and lives until
-    /// its last handle dies.
-    pub(crate) fn create_builtin(&mut self, recipe: &BuiltinSpec) -> Result<u32, CompileError> {
-        let sample_rate = self.params.sample_rate;
-        let algo = build_builtin(
-            recipe,
-            self.config.ffi.as_ref(),
-            sample_rate,
-            Some(&mut self.heap.page_pool),
-        )?;
-        let id = self.builtins.len() as u32;
-        self.builtins.push(Some(BuiltinInst {
-            algo,
-            refs: crate::arena::BuiltinRefCount::fresh(),
-        }));
-        if let Some(region) = self.heap.regions.last_mut() {
-            region.builtins.push(id);
-        }
-        Ok(id)
-    }
-
-    /// Free every instance no value refers to any more.
-    ///
-    /// A `Value::Builtin` clone acquires and its `Drop` releases, so a count of
-    /// zero means nothing can reach that slot. Called after value registers are
-    /// released, so it is the point where a run's dead instances are collected.
-    pub(crate) fn reap_builtins(&mut self) {
-        for slot in &mut self.builtins {
-            if let Some(inst) = slot {
-                if inst.refs.handles() == 0 {
-                    *slot = None;
-                }
-            }
-        }
-    }
-
-    /// How many built-in instances exist right now.
-    ///
-    /// Zero after a seat: instances are created by execution, so this counts
-    /// what the program has actually built.
-    pub fn builtin_instance_count(&self) -> usize {
-        self.builtins.len()
-    }
-
-    /// How many built-in instances are ALIVE (their handle count is non-zero).
-    ///
-    /// The table keeps freed slots (`None`) so an index stays meaningful for the
-    /// life of the world; this counts only the live ones.
-    /// The handle count of every live instance (diagnostics).
-    pub fn builtin_ref_counts(&self) -> Vec<u32> {
-        self.builtins
-            .iter()
-            .flatten()
-            .map(|i| i.refs.handles())
-            .collect()
-    }
-
-    /// How many instances are still reachable from a value.
-    pub fn live_builtin_count(&self) -> usize {
-        self.builtins.iter().filter(|s| s.is_some()).count()
-    }
-
-    /// Release this run's per-run value registers.
-    ///
-    /// Value registers are per-run scratch: every occupied register holds a
-    /// counted arena ref that must be released before the next run (otherwise
-    /// a repeated-run value program leaks one slot per register per run and
-    /// exhausts the fixed arena). Called at the very end of a run, after the
-    /// result has been captured into `main`. Only the program's own registers
-    /// (`0..num_value_regs`) are cleared — the pre-allocated call scratch is
-    /// drained by `run_call` on every dispatch return, so its slots are
-    /// already `None`.
-    /// Retained hook called after run-end register cleanup.
-    ///
-    /// A page is reclaimed by `PagePool::take` when the pool's own handle is
-    /// its last remaining owner (every value naming the page has died), so no
-    /// separate drain list exists.
-    pub(crate) fn recycle_pages(&mut self) {}
-
-    /// Release the FRAME a run walked, `0..num_value_regs`.
-    ///
-    /// The count is the executed track's own width (see
-    /// [`exec_entry`](crate::backend::interp::exec_entry)), not a property of
-    /// the module: the frame belongs to the body, and a run releases exactly
-    /// what it claimed.
-    pub(crate) fn clear_value_regs(&mut self, num_value_regs: usize) {
-        debug_assert!(
-            self.machine.value_regs_top == num_value_regs,
-            "call scratch watermark not unwound at run end"
-        );
-        for r in self.machine.value_regs.iter_mut().take(num_value_regs) {
-            if let Some(r) = r.take() {
-                self.heap.arena.drop_ref(r);
-            }
-        }
-        self.recycle_pages();
-    }
-
     /// Set a parameter by name. RT-safe for a declared name: an in-place map
     /// write plus a dirty flag.
     ///
@@ -1021,32 +740,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
         &self.params_meta
     }
 
-    /// Replace the console input (`stdin`) lines and rewind the stream cursor.
-    ///
-    /// The runner's captured console realizes the program's stdio, so the
-    /// caller supplies the finite, line-oriented input that `read stdin`
-    /// yields; after the lines are drained the stream reports EOF. Pushback
-    /// entries left over from an earlier run are released (the stream keeps its
-    /// `unread` stack across runs otherwise).
-    pub fn inject_stdin(&mut self, lines: &[String]) {
-        let mut stale = Vec::new();
-        let slot = (STDIN_HANDLE & !STREAM_HANDLE_TAG) as usize;
-        if let Some(StreamHandle::Stdin {
-            lines: injected,
-            pos,
-            pushback,
-        }) = self.streams.get_mut(slot)
-        {
-            injected.clear();
-            injected.extend(lines.iter().cloned());
-            *pos = 0;
-            stale.append(pushback);
-        }
-        for r in stale {
-            self.heap.arena.drop_ref(r);
-        }
-    }
-
     /// How many elements the program has pushed back onto `stdin` (diagnostics).
     ///
     /// Pushback holds arena refs, so a growing count is a leak of them.
@@ -1056,83 +749,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             Some(StreamHandle::Stdin { pushback, .. }) => pushback.len(),
             _ => 0,
         }
-    }
-
-    /// The result of the program's most recent run: the terminal arena ref
-    /// captured by [`exec_entry`](crate::backend::interp::exec_entry) into
-    /// `main`.
-    ///
-    /// Each run replaces the previous run's terminal, so this is the latest
-    /// value-level result — the whole-buffer (`Value::Buffer`) forms are
-    /// inspected with [`copy_buffer`](Self::copy_buffer). Returns `None`
-    /// before the first run, after a re-seat, or when the run produced no
-    /// output register.
-    pub fn result(&self) -> Option<crate::arena::ArenaRef> {
-        self.main
-    }
-
-    /// A `String` value rendered as HOST TEXT.
-    ///
-    /// `String` is the synonym `[Char]` (Haskell 2010 §6.1.2), so a language-side
-    /// string is a CONS CHAIN of `C# Char#` cells — never a host `String`. A
-    /// reader that wants the text of a result therefore needs this ONE
-    /// conversion, exactly as the I/O boundary does.
-    ///
-    /// Exposed so a test can ask "what does this program print" without caring
-    /// which representation the compiler chose: the representation is an
-    /// internal detail, and pinning it in a test pins the implementation instead
-    /// of the language.
-    pub fn text_of(&self, r: crate::arena::ArenaRef) -> Option<String> {
-        let arena = self.arena();
-        match arena.get(r)? {
-            Value::Nil => Some(String::new()),
-            Value::Cons(_, _) => {
-                let mut out = String::new();
-                let mut cur = Some(r);
-                while let Some(c) = cur {
-                    match arena.get(c)? {
-                        Value::Nil => break,
-                        Value::Cons(head, tail) => {
-                            match arena.get(*head)? {
-                                Value::Sum(0, fields) if !fields.is_empty() => {
-                                    match arena.get(fields[0])? {
-                                        Value::IntHash(cp) => out.push(
-                                            char::from_u32(*cp as u32)
-                                                .unwrap_or(char::REPLACEMENT_CHARACTER),
-                                        ),
-                                        _ => return None,
-                                    }
-                                }
-                                _ => return None,
-                            }
-                            cur = Some(*tail);
-                        }
-                        _ => return None,
-                    }
-                }
-                Some(out)
-            }
-            _ => None,
-        }
-    }
-
-    /// The last run's `IO` result: what `main :: IO t` returned.
-    ///
-    /// `IO` is `ST RealWorld`, and a region's rule is that **nothing crosses its
-    /// boundary except the explicitly returned result** — `runST :: (forall s.
-    /// ST s a) -> a` returns `a`, so `main :: IO t` returns `t`. That value is
-    /// what this holds, and it is the ONLY thing a run leaves behind: everything
-    /// else the IO region allocated is released when the region closes.
-    ///
-    /// It differs from [`result`](Self::result), which is the ENTRY's value — the
-    /// `IO t` ACTION itself, captured before it is applied. A host that wants
-    /// what the program computed reads this; a host that only wants to know the
-    /// run finished reads `result`.
-    ///
-    /// `None` when the run produced no payload, or the payload could not be
-    /// retained (arena exhaustion, already latched as the run's error).
-    pub fn io_result(&self) -> Option<crate::arena::ArenaRef> {
-        self.io_result
     }
 
     /// The STM store this world talks to, creating an empty one if the host
@@ -1150,101 +766,13 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             }
         }
     }
-
-    /// Access to the value arena, for inspecting output values (tests, tooling).
-    pub fn arena(&self) -> &Arena<Value<T>> {
-        self.heap.arena()
-    }
-
-    /// Access to the value arena for WRITING, for a host that rebuilds a value
-    /// that arrived from another thread (an STM/TVar read, an actor message).
-    ///
-    /// The caller owns the ref count discipline: every value it allocates here
-    /// is its own claim and must be released with [`Self::drop_arena_ref`].
-    pub fn arena_mut(&mut self) -> &mut Arena<Value<T>> {
-        self.heap.arena_mut()
-    }
-
-    /// Release one arena claim (the counterpart of [`Self::arena_mut`]).
-    pub fn drop_arena_ref(&mut self, r: crate::arena::ArenaRef) {
-        self.heap.arena.drop_ref(r);
-    }
-
-    /// Forward initialisation to all single-channel block built-in instances
-    /// at the world's current
-    /// [`params.sample_rate`](rill_core::Params::sample_rate).
-    ///
-    /// The seat already initialises every block built-in, so this is only
-    /// needed to re-initialise after the host changed the rate.
-    pub fn init(&mut self) {
-        let sample_rate = self.params.sample_rate;
-        for b in self.builtins.iter_mut().flatten() {
-            Algorithm::init(b.algo.as_mut(), sample_rate);
-        }
-    }
-
-    /// Copy the samples of a whole-buffer run result into `dst`.
-    ///
-    /// Returns `true` when `dst` was filled (up to `dst.len()` or the run
-    /// length, whichever is smaller); `false` when `r` is not a buffer value
-    /// (a scalar/list/record value) or its buffer is gone. Intended for tests
-    /// and tooling that inspect the retained buffer path.
-    pub fn copy_buffer(&self, r: crate::arena::ArenaRef, dst: &mut [T]) -> bool {
-        self.heap.copy_buffer(r, dst)
-    }
-
-    /// Reset the world to its initial state.
-    ///
-    /// Clears the signal state (delay lines), re-initialises every built-in
-    /// instance, and releases the value-track state (per-tick registers,
-    /// outputs, capture cells, deferred drops) so a mid-lifetime reset cannot
-    /// exhaust the fixed arena.
-    ///
-    /// `num_value_regs` is [`Ir::num_value_regs`]: it is the watermark the
-    /// per-tick register store returns to after the value-track state is
-    /// released.
-    ///
-    /// Kept `pub` rather than crate-private because it is the world's reset
-    /// capability (its only in-workspace caller is the world's own test
-    /// suite); a host-facing reset would more naturally take `&Ir` and read the
-    /// register count itself.
-    pub fn reset(&mut self, num_value_regs: usize) {
-        for b in self.builtins.iter_mut().flatten() {
-            Algorithm::reset(b.algo.as_mut());
-        }
-        // Release value-track state. Each occupied slot holds a counted arena
-        // ref; dropping it (rather than just clearing the `Option`) keeps the
-        // arena's fixed capacity consistent across mid-lifetime resets, so a
-        // reset cannot exhaust the arena on a later tick.
-        for r in &mut self.machine.value_regs {
-            if let Some(r) = r {
-                self.heap.arena.drop_ref(*r);
-            }
-            *r = None;
-        }
-        if let Some(r) = self.main.take() {
-            self.heap.arena.drop_ref(r);
-        }
-        if let Some(r) = self.io_result.take() {
-            self.heap.arena.drop_ref(r);
-        }
-        self.machine.value_regs_top = num_value_regs;
-        // The shared fragment-capture cells and deferred-drop scratch are
-        // drained by every dispatch, but reset must still empty them.
-        for c in self.machine.frag_cells.drain(..) {
-            self.heap.arena.drop_ref(c);
-        }
-        self.machine.frag_cells_base = 0;
-        for r in self.machine.drops_scratch.drain(..) {
-            self.heap.arena.drop_ref(r);
-        }
-    }
 }
 
 #[cfg(test)]
 mod program_value_tests {
     use super::*;
     use crate::ir::{StateLayout, ValueLayout};
+    use crate::vm::Vm;
 
     #[test]
     fn new_program_seats_the_arena_layout() {
@@ -1268,7 +796,7 @@ mod program_value_tests {
             num_buffers: 0,
             dict_gaps: Vec::new(),
         };
-        let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
+        let mut world = Vm::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).expect("seat");
         assert_eq!(world.arena().capacity(), 4);
     }
@@ -1306,7 +834,7 @@ mod program_value_tests {
             num_buffers: 0,
             dict_gaps: Vec::new(),
         };
-        let mut preseeded = WorldState::<f32, 256>::new(WorldConfig {
+        let mut preseeded = Vm::<f32, 256>::new(WorldConfig {
             params: rill_core::Params::new(44_100.0),
             ..WorldConfig::default()
         });
@@ -1318,7 +846,7 @@ mod program_value_tests {
             "a pre-supplied value is an initial state and must be pushed"
         );
 
-        let mut defaulted = WorldState::<f32, 256>::new(WorldConfig {
+        let mut defaulted = Vm::<f32, 256>::new(WorldConfig {
             params: rill_core::Params::new(44_100.0),
             ..WorldConfig::default()
         });
@@ -1361,7 +889,7 @@ mod program_value_tests {
             num_buffers: 0,
             dict_gaps: Vec::new(),
         };
-        let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
+        let mut world = Vm::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).expect("seat");
 
         world.set_param("cutoff", ParamValue::Float(9.0));
@@ -1412,7 +940,7 @@ mod program_value_tests {
             num_buffers: 0,
             dict_gaps: Vec::new(),
         };
-        let mut out_of_range = WorldState::<f32, 256>::new(WorldConfig::default());
+        let mut out_of_range = Vm::<f32, 256>::new(WorldConfig::default());
         out_of_range.set_param("level", ParamValue::Float(9.0));
         out_of_range.seat(&ir).expect("seat");
         assert_eq!(
@@ -1425,7 +953,7 @@ mod program_value_tests {
             "a clamped pre-supplied value is still an initial state and must be pushed"
         );
 
-        let mut in_range = WorldState::<f32, 256>::new(WorldConfig::default());
+        let mut in_range = Vm::<f32, 256>::new(WorldConfig::default());
         in_range.set_param("level", ParamValue::Float(0.25));
         in_range.seat(&ir).expect("seat");
         assert_eq!(
@@ -1457,7 +985,7 @@ mod program_value_tests {
             num_buffers: 0,
             dict_gaps: Vec::new(),
         };
-        let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
+        let mut world = Vm::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).expect("seat");
         // ONE counted ref, held by a value register. (There is no second
         // store: per-tick value-state slots are gone with the legacy tick

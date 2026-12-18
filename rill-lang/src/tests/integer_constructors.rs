@@ -70,7 +70,7 @@ fn the_three_constructors_take_the_primitive_payloads() {
     for (expr, want_tag, what) in cases {
         let ir = crate::compile_eval::<f32, 256>("", expr, crate::mode::Mode::Complete)
             .unwrap_or_else(|e| panic!("`{expr}` must compile: {e}"));
-        let mut world = crate::program::WorldState::<f32, 256>::new(crate::program::WorldConfig {
+        let mut world = crate::vm::Vm::<f32, 256>::new(crate::program::WorldConfig {
             ffi: Some(ForeignRegistry::new()),
             ..Default::default()
         });
@@ -109,7 +109,7 @@ fn the_three_constructors_take_the_primitive_payloads() {
     let magnitude = |expr: &str| -> (u32, Vec<u8>) {
         let ir = crate::compile_eval::<f32, 256>("", expr, crate::mode::Mode::Complete)
             .expect("compile");
-        let mut world = crate::program::WorldState::<f32, 256>::new(crate::program::WorldConfig {
+        let mut world = crate::vm::Vm::<f32, 256>::new(crate::program::WorldConfig {
             ffi: Some(ForeignRegistry::new()),
             ..Default::default()
         });

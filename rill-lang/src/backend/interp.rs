@@ -12,7 +12,8 @@ use crate::ir::{
     Alt, Atom, BinArith, CmpOp, Fault, FragmentIr, Ir, Lit, Op, Rhs, Stmt, Term, UnOp, ValueBlock,
     ValueBuiltinOp,
 };
-use crate::program::{StCell, StreamHandle, WorldState, STREAM_HANDLE_TAG, WORLD_TOKEN};
+use crate::program::{StCell, StreamHandle, STREAM_HANDLE_TAG, WORLD_TOKEN};
+use crate::vm::Vm;
 
 pub(crate) fn param_to_f64(pv: &rill_core::traits::ParamValue) -> f64 {
     match pv {
@@ -29,7 +30,7 @@ pub(crate) fn param_to_f64(pv: &rill_core::traits::ParamValue) -> f64 {
 /// special case.
 pub(crate) fn param_at<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &WorldState<T, BUF>,
+    world: &Vm<T, BUF>,
     idx: usize,
 ) -> f64 {
     match ir.params.get(idx) {
@@ -51,7 +52,7 @@ pub(crate) fn param_at<T: Transcendental, const BUF: usize>(
 /// nothing to write.
 pub(crate) fn apply_builtin_params<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     instance: u32,
     recipe: usize,
 ) {
@@ -136,7 +137,7 @@ fn entry_decl(
 
 pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     entry: &str,
 ) -> Result<(), ProcessError> {
     let track = ir.runnable(entry).map(|(_, t)| t);
@@ -283,7 +284,7 @@ pub(crate) fn exec_entry<T: Transcendental, const BUF: usize>(
 #[cfg(test)]
 fn run_entry_blocks_for_tests<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
 ) -> Result<(), ProcessError> {
     let mut drops = std::mem::take(&mut world.machine.drops_scratch);
     let mark = drops.len();
@@ -352,7 +353,7 @@ fn result_register(i: &Stmt) -> Option<usize> {
 
 fn run_blocks<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     blocks: &[ValueBlock],
     entry: usize,
     base: usize,
@@ -475,7 +476,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
 }
 
 /// Run a program's `main : IO ()` to completion against the realized
-/// [`WorldState`](crate::program::WorldState).
+/// [`Vm`](crate::vm::Vm).
 ///
 /// Evaluates `main`'s value through the value track (this is where the `IO`
 /// action — a `{ unIO: World -> Tuple2 World () }` record — is built), projects
@@ -492,7 +493,7 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
 /// the world holds exactly one and every action borrows it.
 fn world_token_ref<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
 ) -> Option<crate::arena::ArenaRef> {
     if let Some(t) = world.heap.world_token {
         return world.heap.arena.copy(t).ok();
@@ -518,7 +519,7 @@ fn world_token_ref<T: Transcendental, const BUF: usize>(
 /// exhaust the fixed arena, yields a clean [`ProcessError`].
 pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
 ) -> Result<(), ProcessError> {
     // ENTER THE REGION BEFORE THE ACTION IS BUILT.
     //
@@ -664,7 +665,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
 /// are no-ops. The modern runner takes the latched error at run end.
 fn latch_exhaustion<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     what: &'static str,
 ) {
     if world.machine.value_error.is_none() {
@@ -677,11 +678,7 @@ fn latch_exhaustion<T: Transcendental, const BUF: usize>(
 /// Latch a value-track FAULT as a user-facing `ProcessError`: an internal
 /// invariant violation (a primitive effect with an unbound operand), as opposed
 /// to [`latch_exhaustion`]'s resource limits. First latch wins.
-fn latch_fault<T: Transcendental, const BUF: usize>(
-    _ir: &Ir,
-    world: &mut WorldState<T, BUF>,
-    what: &str,
-) {
+fn latch_fault<T: Transcendental, const BUF: usize>(_ir: &Ir, world: &mut Vm<T, BUF>, what: &str) {
     if world.machine.value_error.is_none() {
         world.machine.value_error = Some(ProcessError::processing(format!(
             "value-track fault: {what}"
@@ -736,7 +733,7 @@ const DOUBLE_D_HASH: u32 = 0;
 /// unlike [`alloc_int`], whose payload outlives its own `Sum` only on success.
 fn alloc_unit<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
 ) -> Option<ArenaRef> {
     alloc_owned(ir, world, Value::Sum(0, Vec::new()))
 }
@@ -750,7 +747,7 @@ fn alloc_unit<T: Transcendental, const BUF: usize>(
 /// is why `unI#` is a projection rather than a conversion.
 fn alloc_int<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     v: i64,
 ) -> Option<ArenaRef> {
     let payload = alloc_owned(ir, world, Value::IntHash(v))?;
@@ -766,7 +763,7 @@ fn alloc_int<T: Transcendental, const BUF: usize>(
 /// Lift a `Double#` payload into the `Double` constructor — `D# x`.
 fn alloc_double<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     v: f64,
 ) -> Option<ArenaRef> {
     let payload = alloc_owned(ir, world, Value::DoubleHash(v))?;
@@ -797,7 +794,7 @@ fn integer_magnitude_bytes(v: &BigInt) -> Vec<u8> {
 /// MAGNITUDE (non-negative) with the sign in the constructor.
 fn alloc_integer<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     v: BigInt,
 ) -> Option<ArenaRef> {
     let (tag, payload) = match v.to_i64() {
@@ -902,7 +899,7 @@ fn un_char_hash<T: Transcendental>(arena: &Arena<Value<T>>, r: ArenaRef) -> Opti
 /// requirement instead of a generic one.
 fn scalar_bin_bool<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
     f: impl Fn(&Arena<Value<T>>, ArenaRef, ArenaRef) -> Result<bool, &'static str>,
@@ -924,7 +921,7 @@ fn scalar_bin_bool<T: Transcendental, const BUF: usize>(
 /// The constructor tag of a value register's sum value, if any.
 fn value_reg_ctor<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
-    world: &WorldState<T, BUF>,
+    world: &Vm<T, BUF>,
     reg: usize,
 ) -> Option<u32> {
     match world
@@ -962,7 +959,7 @@ fn value_reg_ctor<T: Transcendental, const BUF: usize>(
 /// released without a separate bookkeeping `Vec`.
 fn alloc_owned<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     v: Value<T>,
 ) -> Option<ArenaRef> {
     match world.heap.arena.alloc(v) {
@@ -994,7 +991,7 @@ fn alloc_owned<T: Transcendental, const BUF: usize>(
 /// Buffer ops still address registers; this is the ONE bridge from the old
 /// addressing to the value they need. It disappears with the register file.
 fn buffer_operand<T: Transcendental, const BUF: usize>(
-    world: &WorldState<T, BUF>,
+    world: &Vm<T, BUF>,
     reg: usize,
 ) -> Option<ArenaRef> {
     world.machine.value_regs.get(reg).copied().flatten()
@@ -1002,7 +999,7 @@ fn buffer_operand<T: Transcendental, const BUF: usize>(
 
 fn buffer_page<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: Option<ArenaRef>,
 ) -> rill_core::memory::RegionHandle<T> {
     // A buffer operand's PAGE is the only thing that identifies its samples.
@@ -1057,7 +1054,7 @@ fn buffer_page<T: Transcendental, const BUF: usize>(
 /// The element count of the buffer in `reg`, or 0 when it holds no buffer.
 fn buffer_len<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
-    world: &WorldState<T, BUF>,
+    world: &Vm<T, BUF>,
     reg: usize,
     base: usize,
 ) -> usize {
@@ -1074,7 +1071,7 @@ fn buffer_len<T: Transcendental, const BUF: usize>(
 /// independently of the original owner.
 fn recount_children<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     v: &Value<T>,
 ) {
     // A buffer clone already increments the page's `Rc`, so duplicating a
@@ -1159,7 +1156,7 @@ fn recount_children<T: Transcendental, const BUF: usize>(
 /// held while the pool is mutated — the borrow-checker-safe RT path.
 fn alloc_copy_slot<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
 ) -> Option<ArenaRef> {
     let cloned = match world.heap.arena.clone_pooled(r) {
@@ -1178,7 +1175,7 @@ fn alloc_copy_slot<T: Transcendental, const BUF: usize>(
 /// copied into pooled buffers (no per-tick heap allocation).
 fn alloc_copy<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     v: &Value<T>,
 ) -> Option<ArenaRef> {
     let cloned = pool_clone_value(ir, world, v);
@@ -1209,7 +1206,7 @@ fn alloc_copy<T: Transcendental, const BUF: usize>(
 /// - `RcOverflow` is a reference count past `u32::MAX` — a leaked count.
 fn copy_owned<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
 ) -> Option<ArenaRef> {
     match world.heap.arena.copy(r) {
@@ -1241,7 +1238,7 @@ fn copy_owned<T: Transcendental, const BUF: usize>(
 /// in `alloc_owned`/`alloc_copy` flags it).
 fn pool_clone_value<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     v: &Value<T>,
 ) -> Value<T> {
     match v {
@@ -1296,7 +1293,7 @@ fn pool_clone_value<T: Transcendental, const BUF: usize>(
 /// allocation).
 fn read_field_refs<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     regs: &[usize],
     base: usize,
 ) -> Option<Vec<ArenaRef>> {
@@ -1333,7 +1330,7 @@ fn read_field_refs<T: Transcendental, const BUF: usize>(
 /// to be overwritten or was never created. Mirrors `Arena::drop_ref` recursion.
 fn drop_value_children<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     v: &Value<T>,
 ) {
     match v {
@@ -1661,7 +1658,7 @@ fn ratio_operand<T: Transcendental>(
 
 fn arithmetic_operand<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: Option<ArenaRef>,
     drops: &mut Vec<ArenaRef>,
 ) -> ArithmeticOperand {
@@ -1721,7 +1718,7 @@ fn arithmetic_operand<T: Transcendental, const BUF: usize>(
 /// A whole block filled with one sample — a buffer's `fromInteger`.
 fn alloc_buffer_filled<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     f: f64,
 ) -> Option<ArenaRef> {
     let n = world.heap.block_len;
@@ -1734,7 +1731,7 @@ fn alloc_buffer_filled<T: Transcendental, const BUF: usize>(
 /// An element-wise ring operation over two blocks.
 fn buffer_bin_op<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
     op: BinArith,
@@ -1791,7 +1788,7 @@ fn buffer_bin_op<T: Transcendental, const BUF: usize>(
 /// callers share it.
 fn alloc_from_integer<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     arg: ArenaRef,
     target: crate::ir::ValueTyTag,
     drops: &mut Vec<ArenaRef>,
@@ -1816,7 +1813,7 @@ fn alloc_from_integer<T: Transcendental, const BUF: usize>(
 /// `fromRational`'s conversion: an exact `Ratio` to the `Double` track.
 fn alloc_from_rational<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     arg: ArenaRef,
     target: crate::ir::ValueTyTag,
     drops: &mut Vec<ArenaRef>,
@@ -1854,7 +1851,7 @@ fn integer_to_f64(v: &BigInt) -> f64 {
 /// `Double` reaching `__add_int` means lowering chose the wrong declaration.
 fn scalar_bin_int<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
     f: impl Fn(i64, i64) -> i64,
@@ -1880,7 +1877,7 @@ fn scalar_bin_int<T: Transcendental, const BUF: usize>(
 /// `minBound quot -1`), answering a clean fault instead of panicking.
 fn scalar_bin_int_checked<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
     f: impl Fn(i64, i64) -> Option<i64>,
@@ -1911,7 +1908,7 @@ fn scalar_bin_int_checked<T: Transcendental, const BUF: usize>(
 /// A binary `Integer` operation that may be undefined (division by zero).
 fn scalar_bin_integer_checked<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
     f: impl Fn(BigInt, BigInt) -> Option<BigInt>,
@@ -1986,7 +1983,7 @@ fn integer_mod_floor(a: BigInt, b: BigInt) -> BigInt {
 
 fn scalar_bin_integer<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
     f: impl Fn(BigInt, BigInt) -> BigInt,
@@ -2009,7 +2006,7 @@ fn scalar_bin_integer<T: Transcendental, const BUF: usize>(
 
 fn scalar_bin_double<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
     f: impl Fn(f64, f64) -> f64,
@@ -2039,7 +2036,7 @@ fn scalar_bin_double<T: Transcendental, const BUF: usize>(
 /// operations.
 fn double_operand<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: Option<ArenaRef>,
     drops: &mut Vec<ArenaRef>,
 ) -> Option<f64> {
@@ -2086,7 +2083,7 @@ enum ValueUnOp {
 /// be able to hand back the page itself. One implementation, two consumers.
 fn buffer_unary_page<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     op: ValueUnOp,
     src_idx: rill_core::memory::RegionHandle<T>,
 ) -> Option<rill_core::memory::RegionHandle<T>> {
@@ -2120,7 +2117,7 @@ fn buffer_unary_page<T: Transcendental, const BUF: usize>(
 /// (OD-77); a constructor that cannot get a page faults instead.
 fn take_buffer_page<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
 ) -> Option<rill_core::memory::RegionHandle<T>> {
     match world.heap.page_pool.take() {
         Some(id) => Some(id),
@@ -2149,7 +2146,7 @@ fn signum_sample<T: Transcendental>(x: T) -> T {
 /// a value it already holds).
 fn try_alloc_bottom<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
 ) -> Option<ArenaRef> {
     match world.heap.arena.alloc(Value::Bottom) {
         Ok(b) => Some(b),
@@ -2163,7 +2160,7 @@ fn try_alloc_bottom<T: Transcendental, const BUF: usize>(
 /// Write `Value::Bottom` into `dst`, releasing the previous occupant.
 fn write_bottom<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     dst: usize,
     drops: &mut Vec<ArenaRef>,
 ) {
@@ -2177,7 +2174,7 @@ fn write_bottom<T: Transcendental, const BUF: usize>(
 /// into a destination register.
 fn write_bottom_value<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     _drops: &mut Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
     try_alloc_bottom(ir, world)
@@ -2191,7 +2188,7 @@ fn write_bottom_value<T: Transcendental, const BUF: usize>(
 /// unbound.
 fn forced_operand<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     reg: usize,
     drops: &mut Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
@@ -2201,7 +2198,7 @@ fn forced_operand<T: Transcendental, const BUF: usize>(
 
 fn exec_stmt<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     stmt: &Stmt,
     base: usize,
     drops: &mut Vec<ArenaRef>,
@@ -3439,7 +3436,7 @@ fn atom_reg(a: &Atom) -> usize {
 /// exhaustion; the full lazy producer/consumer work is Task 5.
 fn pooled_elems_of<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
     what: &str,
 ) -> Option<Vec<ArenaRef>> {
@@ -3483,7 +3480,7 @@ fn pooled_elems_of<T: Transcendental, const BUF: usize>(
 /// empty pooled buffer is returned. A trailing empty list is `Value::Nil`.
 fn alloc_cons_chain<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     mut elems: Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
     // Build tail-first so each cell owns its tail.
@@ -3522,7 +3519,7 @@ fn alloc_cons_chain<T: Transcendental, const BUF: usize>(
 /// [`chain_to_text`] is the way back.
 fn chars_to_chain<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     text: &str,
 ) -> Option<ArenaRef> {
     let mut elems: Vec<ArenaRef> = Vec::with_capacity(text.chars().count());
@@ -3547,7 +3544,7 @@ fn chars_to_chain<T: Transcendental, const BUF: usize>(
 ///
 /// The FFI-boundary conversion, and the mirror of [`chars_to_chain`].
 fn chain_to_text<T: Transcendental, const BUF: usize>(
-    world: &WorldState<T, BUF>,
+    world: &Vm<T, BUF>,
     r: ArenaRef,
 ) -> Option<String> {
     match world.heap.arena.get(r) {
@@ -3589,7 +3586,7 @@ fn chain_to_text<T: Transcendental, const BUF: usize>(
 /// slot capacity is a fault (an infinite list), never an endless loop.
 fn collect_cons_chain<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     start: ArenaRef,
     what: &str,
 ) -> Option<Vec<ArenaRef>> {
@@ -3645,7 +3642,7 @@ fn collect_cons_chain<T: Transcendental, const BUF: usize>(
 /// dropped (`concatMap (\x -> [x, x]) [1.0, 2.0]` produced the empty list).
 fn pooled_elems_of_ref<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
 ) -> Option<Vec<ArenaRef>> {
     // An empty list needs no walk: answer with an empty pooled buffer. The pool
@@ -3668,7 +3665,7 @@ fn pooled_elems_of_ref<T: Transcendental, const BUF: usize>(
 /// non-array register) when there is nothing usable.
 fn pooled_array_elems_of<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
 ) -> Option<Vec<ArenaRef>> {
     let len = match world.heap.arena.get(r) {
@@ -3700,7 +3697,7 @@ fn pooled_array_elems_of<T: Transcendental, const BUF: usize>(
 /// `Value::Array`).
 fn copy_array_elems<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
 ) -> Option<Vec<ArenaRef>> {
     let out = pooled_array_elems_of(ir, world, r)?;
@@ -3719,7 +3716,7 @@ fn copy_array_elems<T: Transcendental, const BUF: usize>(
 /// reason rather than a panic, so the caller can name the actual cause. The
 /// index itself is resolved against the bounds shape by the caller.
 fn indexed_assoc<T: Transcendental, const BUF: usize>(
-    world: &WorldState<T, BUF>,
+    world: &Vm<T, BUF>,
     pair: ArenaRef,
 ) -> Result<(ArenaRef, ArenaRef), &'static str> {
     let fields = match world.heap.arena.get(pair) {
@@ -3742,7 +3739,7 @@ fn flat_index_in_range(offset: i64, len: usize) -> Option<usize> {
 /// pool exhaustion.
 fn alloc_int_bounds<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     lo: i64,
     hi: i64,
 ) -> Option<ArenaRef> {
@@ -3787,7 +3784,7 @@ fn alloc_int_bounds<T: Transcendental, const BUF: usize>(
 /// integral pair arrive on the `Integer` track.
 fn forced_bigint<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
     drops: &mut Vec<ArenaRef>,
 ) -> Option<BigInt> {
@@ -3820,7 +3817,7 @@ enum IntegralTrack {
 /// kernel's `BigInt` body and remembered on which track it arrived.
 fn integral_operand<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: Option<ArenaRef>,
     what: &'static str,
     drops: &mut Vec<ArenaRef>,
@@ -3891,7 +3888,7 @@ fn ratio_normalized(num: BigInt, den: BigInt) -> Result<(BigInt, BigInt), &'stat
 /// exhausts it.
 fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     op: ValueBuiltinOp,
     env: ArenaRef,
     drops: &mut Vec<ArenaRef>,
@@ -5692,7 +5689,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
                     return None;
                 }
             };
-            let mk = |ir: &Ir, world: &mut WorldState<T, BUF>, v: BigInt| match field_track {
+            let mk = |ir: &Ir, world: &mut Vm<T, BUF>, v: BigInt| match field_track {
                 IntegralTrack::Int => {
                     alloc_owned(ir, world, Value::IntHash(v.to_i64().unwrap_or(0)))
                 }
@@ -5737,7 +5734,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
 /// releasing the old ref.
 fn call_closure_args<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     closure: ArenaRef,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
@@ -5776,7 +5773,7 @@ fn call_closure_args<T: Transcendental, const BUF: usize>(
 /// Thin wrapper over [`call_closure_args`] for a one-argument closure.
 fn call_closure_single<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     closure: ArenaRef,
     elem: ArenaRef,
     drops: &mut Vec<ArenaRef>,
@@ -5836,10 +5833,7 @@ enum NilKind {
 }
 
 /// How many fields a callable's argument record holds.
-fn fields_len_of<T: Transcendental, const BUF: usize>(
-    world: &WorldState<T, BUF>,
-    env: ArenaRef,
-) -> usize {
+fn fields_len_of<T: Transcendental, const BUF: usize>(world: &Vm<T, BUF>, env: ArenaRef) -> usize {
     match world.heap.arena.get(env) {
         Some(Value::Sum(_, fs)) => fs.len(),
         _ => 0,
@@ -5848,7 +5842,7 @@ fn fields_len_of<T: Transcendental, const BUF: usize>(
 
 fn apply_callable<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     callee: crate::arena::ArenaRef,
     arg: crate::arena::ArenaRef,
     drops: &mut Vec<crate::arena::ArenaRef>,
@@ -5937,7 +5931,7 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
 /// (then it stays the owner) or a borrowed memoized value (then it is copied).
 fn force_owned<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: crate::arena::ArenaRef,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) -> Option<crate::arena::ArenaRef> {
@@ -5958,7 +5952,7 @@ fn force_owned<T: Transcendental, const BUF: usize>(
 /// `STArray` cell, which typed code cannot produce.
 fn st_ref_cell_value<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     h: usize,
 ) -> Option<Option<ArenaRef>> {
     match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
@@ -5979,7 +5973,7 @@ fn st_ref_cell_value<T: Transcendental, const BUF: usize>(
 /// cannot produce either handle.
 fn st_ref_cell_store<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     h: usize,
     stored: ArenaRef,
 ) {
@@ -6012,7 +6006,7 @@ fn st_ref_cell_store<T: Transcendental, const BUF: usize>(
 /// wrong-kind/released-cell fault (typed code cannot reach either).
 fn st_array_len<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     h: usize,
 ) -> Option<usize> {
     match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
@@ -6031,7 +6025,7 @@ fn st_array_len<T: Transcendental, const BUF: usize>(
 /// The stored bounds ref of an `STArray` cell (`None` latches a fault).
 fn st_array_bounds<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     h: usize,
 ) -> Option<ArenaRef> {
     match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
@@ -6054,7 +6048,7 @@ fn st_array_bounds<T: Transcendental, const BUF: usize>(
 /// run first, but the message must not depend on that ordering).
 fn st_array_elem<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     h: usize,
     pos: usize,
 ) -> Option<ArenaRef> {
@@ -6079,7 +6073,7 @@ fn st_array_elem<T: Transcendental, const BUF: usize>(
 /// SILENT no-op (unreachable through typed code).
 fn st_array_elem_store<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     h: usize,
     pos: usize,
     stored: ArenaRef,
@@ -6119,7 +6113,7 @@ fn st_array_elem_store<T: Transcendental, const BUF: usize>(
 /// the ones its result claims.
 fn st_array_elems_of<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     h: usize,
 ) -> Option<Vec<ArenaRef>> {
     let len = match world.heap.st_cells.get(h).and_then(|slot| slot.as_ref()) {
@@ -6154,7 +6148,7 @@ fn st_array_elems_of<T: Transcendental, const BUF: usize>(
 /// balanced across ticks.
 fn release_st_cell<T: Transcendental, const BUF: usize>(
     _ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     cell: StCell,
 ) {
     match cell {
@@ -6184,7 +6178,7 @@ fn release_st_cell<T: Transcendental, const BUF: usize>(
 /// `Sum(D#, [Double#])` and its payload is one projection down.
 fn sample_of_ref<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
     drops: &mut Vec<ArenaRef>,
 ) -> Option<f64> {
@@ -6199,7 +6193,7 @@ fn sample_of_ref<T: Transcendental, const BUF: usize>(
 
 fn forced_i64<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: ArenaRef,
     drops: &mut Vec<ArenaRef>,
 ) -> Option<i64> {
@@ -6244,7 +6238,7 @@ fn forced_i64<T: Transcendental, const BUF: usize>(
 /// - `StreamWrite` → `Void`.
 fn exec_effect<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     op: crate::ir::ValueEffectOp,
     env: crate::arena::ArenaRef,
     // The region token. `World`/`STState` is the ARENA ITSELF — GHC measures
@@ -6270,14 +6264,13 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
     // The cell handle is the first captured operand of the ref operations. A
     // `do`-bound `r <- newSTRef …` is bound lazily, so the captured operand may
     // still be an unforced thunk: force it to WHNF before reading its payload.
-    let handle =
-        |ir: &Ir, world: &mut WorldState<T, BUF>, drops: &mut Vec<ArenaRef>| -> Option<usize> {
-            let r = force(ir, world, *args.first()?, drops);
-            match world.heap.arena.get(r) {
-                Some(Value::Opaque(h)) => Some(*h as usize),
-                _ => None,
-            }
-        };
+    let handle = |ir: &Ir, world: &mut Vm<T, BUF>, drops: &mut Vec<ArenaRef>| -> Option<usize> {
+        let r = force(ir, world, *args.first()?, drops);
+        match world.heap.arena.get(r) {
+            Some(Value::Opaque(h)) => Some(*h as usize),
+            _ => None,
+        }
+    };
     let result: Option<crate::arena::ArenaRef> = match op {
         // `retry`: raise the signal. The block walker checks it right after the
         // instruction, so nothing after this point in the block runs — the
@@ -6804,7 +6797,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
 /// latched as a user-facing capacity error rather than looping forever.
 fn exec_stream_from_list<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
@@ -6868,7 +6861,7 @@ fn exec_stream_from_list<T: Transcendental, const BUF: usize>(
 /// handle that cannot be registered releases the refs it owns.
 fn alloc_stream<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     handle: StreamHandle,
 ) -> Option<usize> {
     let idx = world.streams.len();
@@ -6897,7 +6890,7 @@ fn alloc_stream<T: Transcendental, const BUF: usize>(
 /// element, and the stream is spent afterwards.
 fn exec_stream_to_list<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     token: u32,
     drops: &mut Vec<ArenaRef>,
@@ -6983,7 +6976,7 @@ fn exec_stream_to_list<T: Transcendental, const BUF: usize>(
 /// `Nothing`. The stdio targets append the string to the captured console.
 fn exec_stream_write<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     token: u32,
     drops: &mut Vec<ArenaRef>,
@@ -7031,7 +7024,7 @@ fn exec_stream_write<T: Transcendental, const BUF: usize>(
 /// Perform `read s`: pull the next element (`Just`) or report EOF (`Nothing`).
 fn exec_stream_read<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     token: u32,
     drops: &mut Vec<ArenaRef>,
@@ -7051,7 +7044,7 @@ fn exec_stream_read<T: Transcendental, const BUF: usize>(
 /// is a wrapped source; a memory stream is checked by its cursor).
 fn exec_stream_at_end<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     token: u32,
     drops: &mut Vec<ArenaRef>,
@@ -7116,7 +7109,7 @@ fn exec_stream_at_end<T: Transcendental, const BUF: usize>(
 /// `read` returns it.
 fn exec_stream_unread<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
@@ -7135,7 +7128,7 @@ fn exec_stream_unread<T: Transcendental, const BUF: usize>(
 /// end cleanly at input EOF.
 fn exec_stream_connect<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     token: u32,
     drops: &mut Vec<ArenaRef>,
@@ -7167,7 +7160,7 @@ fn exec_stream_connect<T: Transcendental, const BUF: usize>(
 /// `World` token on every `read`.
 fn exec_stream_make_input<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
@@ -7190,7 +7183,7 @@ fn exec_stream_make_input<T: Transcendental, const BUF: usize>(
 /// applied to every written element (and to the closing `Nothing`).
 fn exec_stream_make_output<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     args: &[ArenaRef],
     drops: &mut Vec<ArenaRef>,
 ) -> Option<ArenaRef> {
@@ -7221,7 +7214,7 @@ enum ReadOutcome {
 /// `makeInputStream` action when the stream is a closure-backed source.
 fn stream_read<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     idx: usize,
     token: u32,
     drops: &mut Vec<ArenaRef>,
@@ -7349,7 +7342,7 @@ fn stream_read<T: Transcendental, const BUF: usize>(
 /// whether the push succeeded; a non-input stream is a latched fault.
 fn push_back<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     idx: usize,
     value: ArenaRef,
 ) -> bool {
@@ -7379,7 +7372,7 @@ fn push_back<T: Transcendental, const BUF: usize>(
 /// output stream at `idx`. Returns false on a latched fault.
 fn stream_write<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     idx: usize,
     item: Option<ArenaRef>,
     token: u32,
@@ -7480,7 +7473,7 @@ fn stream_write<T: Transcendental, const BUF: usize>(
 /// writes still appear. Module-owned sinks (`makeOutputStream`) do close.
 fn write_console<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     item: Option<ArenaRef>,
     stderr: bool,
 ) -> bool {
@@ -7508,7 +7501,7 @@ fn write_console<T: Transcendental, const BUF: usize>(
 /// return its payload as a fresh owner.
 fn run_io_action<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     action: ArenaRef,
     token: u32,
     drops: &mut Vec<ArenaRef>,
@@ -7548,7 +7541,7 @@ fn run_io_action<T: Transcendental, const BUF: usize>(
 /// Resolve an opaque stream-handle value to its stream-table index.
 fn stream_handle_index<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     value: ArenaRef,
 ) -> Option<usize> {
     match world.heap.arena.get(value) {
@@ -7576,7 +7569,7 @@ fn stream_handle_index<T: Transcendental, const BUF: usize>(
 /// Anything else IS the computation: a newtype has no representation, so there
 /// is no wrapper node to strip.
 fn newtype_payload<T: Transcendental, const BUF: usize>(
-    world: &WorldState<T, BUF>,
+    world: &Vm<T, BUF>,
     r: crate::arena::ArenaRef,
 ) -> Option<crate::arena::ArenaRef> {
     match world.heap.arena.get(r) {
@@ -7600,7 +7593,7 @@ fn newtype_payload<T: Transcendental, const BUF: usize>(
 /// may not cross a thread boundary.
 fn shared_of<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: crate::arena::ArenaRef,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) -> Option<crate::shared_value::SharedValue> {
@@ -7619,7 +7612,7 @@ fn shared_of<T: Transcendental, const BUF: usize>(
 /// Rebuild a `Send` value in this world's arena.
 fn rebuild_shared<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     v: &crate::shared_value::SharedValue,
 ) -> Option<crate::arena::ArenaRef> {
     let mut built: Vec<crate::arena::ArenaRef> = Vec::new();
@@ -7662,7 +7655,7 @@ fn rebuild_shared<T: Transcendental, const BUF: usize>(
 /// and what a single-threaded interpreter can honestly offer.
 fn run_forked<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     drops: &mut Vec<ArenaRef>,
 ) {
     loop {
@@ -7706,7 +7699,7 @@ fn run_forked<T: Transcendental, const BUF: usize>(
 /// drive a transaction body the same way.
 fn run_stm_value<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     stm_value: crate::arena::ArenaRef,
     state: Option<crate::arena::ArenaRef>,
     drops: &mut Vec<crate::arena::ArenaRef>,
@@ -7742,7 +7735,7 @@ fn run_stm_value<T: Transcendental, const BUF: usize>(
 
 fn exec_atomically<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     st_value: crate::arena::ArenaRef,
     drops: &mut Vec<crate::arena::ArenaRef>,
 ) -> Option<crate::arena::ArenaRef> {
@@ -7827,7 +7820,7 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
 
 fn exec_runst<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     st_value: crate::arena::ArenaRef,
     drops: &mut Vec<crate::arena::ArenaRef>,
     freeze_array: bool,
@@ -7907,7 +7900,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
 /// copied and no value slot is allocated for one.
 fn freeze_starray<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     payload: ArenaRef,
 ) -> Option<ArenaRef> {
     let cell_id = match world.heap.arena.get(payload) {
@@ -7943,7 +7936,7 @@ fn freeze_starray<T: Transcendental, const BUF: usize>(
 /// destroyed — otherwise `release_region` frees what the caller is about to use
 /// (MEASURED: every `ST` test failed with "copy of a DANGLING arena ref").
 fn escape_region<T: Transcendental, const BUF: usize>(
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     r: Option<crate::arena::ArenaRef>,
 ) -> Option<crate::arena::ArenaRef> {
     let r = r?;
@@ -7963,7 +7956,7 @@ fn escape_region<T: Transcendental, const BUF: usize>(
     Some(r)
 }
 
-fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut WorldState<T, BUF>) {
+fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut Vm<T, BUF>) {
     let Some(region) = world.heap.regions.pop() else {
         return;
     };
@@ -8013,7 +8006,10 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut World
         world.heap.arena.drop_ref(val);
     }
     for slot in region.streams {
-        if let Some(h) = world.streams.get_mut(slot as usize) {
+        // Split borrows explicitly: `streams` is external-world state (through
+        // `Vm`'s Deref) and the arena is heap state, so borrowing both through
+        // `world` at once is rejected.
+        if let Some(h) = world.world.streams.get_mut(slot as usize) {
             h.drop_refs(&mut world.heap.arena);
             // Leave a tombstone rather than shrinking the table: stream indices
             // are embedded in `Value::Opaque` handles that may still be alive.
@@ -8065,7 +8061,7 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut World
 /// program's own value blocks directly, so the flag has no site here.
 fn run_call<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     frag: &std::sync::Arc<FragmentIr>,
     env_ref: crate::arena::ArenaRef,
     args: ArgsSource,
@@ -8266,7 +8262,7 @@ fn run_call<T: Transcendental, const BUF: usize>(
 /// the SAME bottom ref is returned on every force, and no slot leaks.
 pub(crate) fn force<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     mut r: ArenaRef,
     drops: &mut Vec<ArenaRef>,
 ) -> ArenaRef {
@@ -8407,7 +8403,7 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
 /// `visit_refs`); the returned ref is borrowed by the caller.
 fn memoize_bottom<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     cell: ArenaRef,
 ) -> ArenaRef {
     match try_alloc_bottom(ir, world) {
@@ -8441,7 +8437,7 @@ fn memoize_bottom<T: Transcendental, const BUF: usize>(
 #[allow(clippy::too_many_arguments)]
 fn exec_value_foreign<T: Transcendental, const BUF: usize>(
     ir: &Ir,
-    world: &mut WorldState<T, BUF>,
+    world: &mut Vm<T, BUF>,
     first_dst: usize,
     arg: Option<usize>,
     instance: usize,
@@ -8564,7 +8560,8 @@ fn apply_bin_slice<T: Transcendental>(op: BinArith, a: &[T], b: &[T], out: &mut 
 mod closure_dispatch_tests {
     use crate::backend::interp::exec_entry;
     use crate::ir::{Atom, FragmentIr, Ir, Lit, Op, Rhs, Stmt, Term, ValueBlock, ValueLayout};
-    use crate::program::{WorldConfig, WorldState};
+    use crate::program::WorldConfig;
+    use crate::vm::Vm;
 
     /// The module id these fixtures stand for. A hand-built `Ir` has no
     /// compilation behind it, so it has no module of its own; the value is a
@@ -8643,7 +8640,7 @@ mod closure_dispatch_tests {
             ))],
             array_hole_frag: None,
         };
-        let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
+        let mut world = Vm::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).unwrap();
         exec_entry(&ir, &mut world, "main").unwrap();
         let v = world.result().unwrap();
@@ -8760,7 +8757,7 @@ mod closure_dispatch_tests {
             ],
             array_hole_frag: None,
         };
-        let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
+        let mut world = Vm::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).unwrap();
         exec_entry(&ir, &mut world, "main").unwrap();
         let v = world.result().expect("the lazy call must produce a value");
@@ -8780,12 +8777,13 @@ mod value_track_tests {
     const TEST_MODULE: crate::types::ty::ModuleId = 0;
     use crate::ir::{Atom, Ir, Lit, Op, Rhs, StateLayout, Stmt, Term, ValueBlock, ValueLayout};
     use crate::program::WorldConfig;
+    use crate::vm::Vm;
 
     fn prog_with(
         value_blocks: Vec<ValueBlock>,
         entry: usize,
         num_value_regs: usize,
-    ) -> (Ir, WorldState<f32, 256>) {
+    ) -> (Ir, Vm<f32, 256>) {
         let decls = vec![crate::ir::DeclIr {
             name: "main".to_string(),
             ty: unnamed_ty(),
@@ -8818,7 +8816,7 @@ mod value_track_tests {
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };
-        let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
+        let mut world = Vm::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).unwrap();
         (ir, world)
     }
@@ -8977,7 +8975,7 @@ mod value_track_tests {
     ///
     /// `data Double = D# Double#`, so a value-track arithmetic result is
     /// `Sum(D#, [Double#])` — the payload is one projection down.
-    fn reg_double(world: &WorldState<f32, 256>, reg: usize) -> f64 {
+    fn reg_double(world: &Vm<f32, 256>, reg: usize) -> f64 {
         let v = world
             .heap
             .arena
@@ -9688,13 +9686,14 @@ mod lazy_track_tests {
         Atom, FragmentIr, Ir, Lit, Op, Rhs, StateLayout, Stmt, Term, ValueBlock, ValueLayout,
     };
     use crate::program::WorldConfig;
+    use crate::vm::Vm;
     use std::sync::Arc;
 
     /// The `Double#` payload of a value register's LIFTED `Double`.
     ///
     /// `data Double = D# Double#`, so a value-track arithmetic result is
     /// `Sum(D#, [Double#])` — the payload is one projection down.
-    fn reg_double(world: &WorldState<f32, 256>, reg: usize) -> f64 {
+    fn reg_double(world: &Vm<f32, 256>, reg: usize) -> f64 {
         let v = world
             .heap
             .arena
@@ -9741,7 +9740,7 @@ mod lazy_track_tests {
         // register" while the walk gets it from the terminator itself.
         _legacy_result_reg: usize,
         fragments: Vec<Arc<FragmentIr>>,
-    ) -> (Ir, WorldState<f32, 256>) {
+    ) -> (Ir, Vm<f32, 256>) {
         let (decls, exports) =
             crate::backend::interp::entry_decl("main", value_blocks, num_value_regs);
         let ir = Ir {
@@ -9765,20 +9764,16 @@ mod lazy_track_tests {
             dicts: Vec::new(),
             dict_gaps: Vec::new(),
         };
-        let mut world = WorldState::<f32, 256>::new(WorldConfig::default());
+        let mut world = Vm::<f32, 256>::new(WorldConfig::default());
         world.seat(&ir).unwrap();
         (ir, world)
     }
 
-    fn empty_env(_ir: &Ir, world: &mut WorldState<f32, 256>) -> ArenaRef {
+    fn empty_env(_ir: &Ir, world: &mut Vm<f32, 256>) -> ArenaRef {
         world.heap.arena.alloc(Value::Sum(0, vec![])).unwrap()
     }
 
-    fn alloc_thunk(
-        ir: &Ir,
-        world: &mut WorldState<f32, 256>,
-        state: ThunkState,
-    ) -> (ArenaRef, ArenaRef) {
+    fn alloc_thunk(ir: &Ir, world: &mut Vm<f32, 256>, state: ThunkState) -> (ArenaRef, ArenaRef) {
         let env = empty_env(ir, world);
         let cell = world.heap.arena.alloc(Value::ThunkCell(state)).unwrap();
         let t = world

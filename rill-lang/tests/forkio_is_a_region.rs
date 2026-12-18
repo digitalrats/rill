@@ -24,7 +24,6 @@
 //! exhaustion). A real scheduler promises no order; this is deterministic so a
 //! program — and a test — can rely on it.
 
-pub mod common;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 
@@ -38,7 +37,7 @@ fn run(src: &str) -> (Vec<String>, (u32, usize)) {
     )
     .expect("compile");
     runner.run().expect("run");
-    (runner.stdout().to_vec(), runner.world().region_counters())
+    (runner.stdout().to_vec(), runner.region_counters())
 }
 
 /// The forked action RUNS — after `main`, not before it.

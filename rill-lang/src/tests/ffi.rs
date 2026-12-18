@@ -1584,7 +1584,7 @@ fn an_exhausted_page_pool_latches_a_fault_instead_of_panicking() {
     let expr = expr.trim().trim_end_matches(';');
     let ir =
         crate::compile_eval::<f32, 256>(decls, expr, crate::mode::Mode::Complete).expect("lowers");
-    let mut world = crate::WorldState::<f32, 256>::new(crate::WorldConfig {
+    let mut world = crate::vm::Vm::<f32, 256>::new(crate::WorldConfig {
         ffi: Some(ffi),
         page_limit_bytes: 8192,
         ..Default::default()

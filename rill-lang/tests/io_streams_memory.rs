@@ -51,7 +51,7 @@ fn run_many(src: &str, runs: usize) -> (Vec<String>, usize, usize) {
             r.run()
                 .unwrap_or_else(|e| panic!("run {i} must succeed: {e}\nsource:\n{src}"));
         }
-        let arena = r.world().arena();
+        let arena = r.arena();
         (r.stdout().to_vec(), arena.live(), arena.capacity())
     })
 }

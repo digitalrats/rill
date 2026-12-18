@@ -15,7 +15,6 @@
 //! failed with "thunk body produced no result" while the retry path happened to
 //! work.
 
-pub mod common;
 use rill_lang::ffi::ForeignRegistry;
 use rill_lang::program_runner::ProgramRunner;
 

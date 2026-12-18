@@ -119,7 +119,7 @@ fn a_repeated_seat_does_not_accumulate_instances() {
     t2.ast = reduced;
     let ir = crate::lower::lower_with_cafs(&t2).unwrap();
 
-    let mut w = crate::program::WorldState::<f32, 256>::new(crate::program::WorldConfig {
+    let mut w = crate::vm::Vm::<f32, 256>::new(crate::program::WorldConfig {
         ffi: Some(ffi()),
         ..Default::default()
     });
