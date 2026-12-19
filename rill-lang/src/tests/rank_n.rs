@@ -333,3 +333,126 @@ fn constrained_lambda_at_num_forall() {
         "a Num-constrained lambda at a rank-2 Num parameter must be accepted"
     );
 }
+
+// Task 3: runST/runSTArray through the general signature path.
+
+/// Compile `src` and evaluate `probe` in `Mode::Complete`, returning the error
+/// or the materialized result's `Double` when it is one.
+fn eval_probe_double(src: &str) -> Result<Option<f64>, crate::CompileError> {
+    use crate::ffi::ForeignRegistry;
+    let (decls, expr) = src.rsplit_once("probe = ").expect("source must bind probe");
+    let expr = expr.trim().trim_end_matches(';');
+    let decls = if decls.trim_start().starts_with("{-#") {
+        decls.to_string()
+    } else {
+        format!("{{-# MODE complete #-}}\n{decls}")
+    };
+    let ir = crate::compile_eval::<f32, 256>(&decls, expr, Mode::Complete)?;
+    let mut world = crate::vm::Vm::<f32, 256>::new(crate::program::WorldConfig {
+        ffi: Some(ForeignRegistry::new()),
+        params: rill_core::Params::new(common::RATE),
+        ..Default::default()
+    });
+    crate::test_eval(&ir, &mut world)?;
+    let v = world.result().expect("the run must produce a result");
+    let value = world.arena().get(v).cloned().expect("result ref resolves");
+    Ok(common::un_double(&world, &value))
+}
+
+fn eval_err_msg(src: &str) -> String {
+    match eval_probe_double(src) {
+        Ok(_) => panic!("`{src}` must be rejected"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn runst_ok_through_general_path() {
+    let got = eval_probe_double(
+        "probe = runST (do { r <- newSTRef 1.0; writeSTRef r 42.0; readSTRef r });",
+    )
+    .unwrap_or_else(|e| panic!("runST must typecheck through the general path: {e}"));
+    assert_eq!(got, Some(42.0));
+}
+
+#[test]
+fn runst_non_st_rejected_general() {
+    let msg = eval_err_msg("probe = runST (1.0 :: Double);");
+    assert!(
+        msg.contains("cannot unify") && msg.contains("Double") && msg.contains("ST"),
+        "expected an ordinary ST-vs-Double mismatch, got: {msg}"
+    );
+}
+
+#[test]
+fn runst_lambda_rejected_general() {
+    let msg = eval_err_msg("probe = runST (\\s -> 1.0);");
+    assert!(
+        msg.contains("cannot unify") && msg.contains("ST"),
+        "expected an ordinary arrow-vs-ST mismatch, got: {msg}"
+    );
+    assert!(
+        !msg.contains("takes the `ST s a` computation directly"),
+        "no ST-specific wording may remain, got: {msg}"
+    );
+}
+
+#[test]
+fn runst_escape_rejected_general() {
+    let msg = eval_err_msg("probe = runST (do { r <- newSTRef 0.0; return r });");
+    assert!(
+        msg.contains("rigid") && msg.contains("`s`") && msg.contains("STRef"),
+        "expected the general rigid-variable escape diagnostic naming s and STRef, got: {msg}"
+    );
+}
+
+#[test]
+fn runst_nested_region_rejected_general() {
+    let msg = eval_err_msg(
+        "probe = runST (do { r <- newSTRef 1.0; c <- newSTRef (runST (writeSTRef r 99.0)); v <- readSTRef r; return v });",
+    );
+    assert!(
+        msg.contains("rigid") && msg.contains("`s`"),
+        "expected a general rigid-variable diagnostic naming s, got: {msg}"
+    );
+    assert!(
+        !msg.contains("ENCLOSING"),
+        "the ST-specific nested-region wording must be gone, got: {msg}"
+    );
+}
+
+#[test]
+fn runst_nested_independent_regions_ok() {
+    let got = eval_probe_double(
+        "probe = runST (do { a <- newSTRef 1.0; let { i = runST (do { b <- newSTRef 2.0; readSTRef b }) }; readSTRef a });",
+    )
+    .unwrap_or_else(|e| panic!("nested independent regions must typecheck: {e}"));
+    assert_eq!(got, Some(1.0));
+}
+
+#[test]
+fn runst_esc_param_accepted() {
+    // `esc :: ST s Int` is a polymorphic ST computation whose region variable
+    // is the SAME outer variable; instantiating `runST`'s `forall s.` at the
+    // call site creates a meta inside the scope, so `runST esc` is accepted.
+    assert!(
+        infer_err(
+            "esc :: ST s Int;\nesc = do { r <- newSTRef 1; readSTRef r };\nprobe = runST esc;"
+        )
+        .is_none(),
+        "runST applied to a definition of type ST s Int must typecheck"
+    );
+}
+
+#[test]
+fn runst_array_non_starray_rejected_general() {
+    let msg = eval_err_msg("probe = runSTArray (do { return 1.0 });");
+    assert!(
+        msg.contains("STArray") && (msg.contains("cannot unify") || msg.contains("no instance")),
+        "expected an ordinary mismatch naming STArray, got: {msg}"
+    );
+    assert!(
+        !msg.contains("runSTArray body must produce"),
+        "the ST-specific runSTArray wording must be gone, got: {msg}"
+    );
+}

@@ -325,8 +325,12 @@ fn escaping_starray_is_a_compile_error() {
     };
     let msg = format!("{err}");
     assert!(
-        msg.contains("ST region result escapes the phantom type s"),
-        "expected the escaping-region type error, got: {msg}"
+        msg.contains("rigid type variable `s`") && msg.contains("escapes its scope"),
+        "expected the general rigid-variable escape error, got: {msg}"
+    );
+    assert!(
+        msg.contains("STArray"),
+        "the escaping result must name the STArray handle, got: {msg}"
     );
 }
 
@@ -347,8 +351,8 @@ fn runst_array_rejects_a_non_starray_result() {
     };
     let msg = format!("{err}");
     assert!(
-        msg.contains("runSTArray body must produce"),
-        "expected the runSTArray body-shape error, got: {msg}"
+        msg.contains("cannot unify") || msg.contains("no instance"),
+        "expected an ordinary type mismatch for the non-STArray runSTArray body, got: {msg}"
     );
 }
 

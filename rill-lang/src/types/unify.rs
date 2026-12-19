@@ -159,6 +159,7 @@ fn value_contains_var_impl(
 /// becoming `STRef s a`). A meta created inside the scope has the same level,
 /// so `f id` and `runST esc` remain legal.
 fn check_skolem_escape(
+    env: &crate::types::ty::TypeEnv,
     subst: &Subst,
     v: TypeVarId,
     ty: &ValueTy,
@@ -178,9 +179,7 @@ fn check_skolem_escape(
                 msg: format!(
                     "the rigid type variable `{name}` bound by {label} escapes its scope: \
                      it cannot appear in the type `{}`",
-                    // Spell the offending type without the environment: the
-                    // message names the rigid variable and where it came from.
-                    "a type from an outer scope"
+                    env.type_spelling(ty)
                 ),
                 span,
             });
@@ -483,7 +482,7 @@ pub fn unify_value(
                     }
                     // SKOLEM ESCAPE: `other` may not mention a rigid variable
                     // created inside a deeper skolem scope than `v`.
-                    check_skolem_escape(subst, *v, other, span)?;
+                    check_skolem_escape(env, subst, *v, other, span)?;
                     subst.value_map.insert(*v, other.clone());
                     Ok(())
                 }
@@ -722,7 +721,7 @@ pub fn unify_value(
                     span,
                 });
             }
-            check_skolem_escape(subst, *f, other, span)?;
+            check_skolem_escape(env, subst, *f, other, span)?;
             subst.value_map.insert(*f, other.clone());
             Ok(())
         }
@@ -773,6 +772,7 @@ pub fn unify_value(
                 });
             };
             check_skolem_escape(
+                env,
                 subst,
                 *f,
                 &ValueTy::Con(c.clone(), *co, extra.clone()),

@@ -177,20 +177,6 @@ pub(crate) struct Ctx {
     /// The regions the `runST` calls of the FINAL pass are running, as
     /// `(call span, region)`.
     ///
-    /// ONE REGION HAS ONE RUNNER. `runST :: (forall s. ST s a) -> a` supplies a
-    /// fresh region, so two `runST`s running the same region means one of them
-    /// was built inside the other — an outer `STRef` reached into a nested
-    /// region. GHC refuses that statically (`Couldn't match type 's1' with
-    /// 's'; 's1' is a rigid type variable bound by a type expected by the
-    /// context: forall s1. ST s1 Double`).
-    ///
-    /// The ORDER is what makes the check work: typing is depth-first, so the
-    /// INNER call reaches this ledger first and claims the region; the ENCLOSING
-    /// call then arrives at the region its own body already carries and finds it
-    /// taken. MEASURED on the violating program — outer `do`-block and inner
-    /// `readSTRef r` are BOTH `TyConVar(66)` — while the legal nested program
-    /// gives the two blocks distinct regions (`86` and `103`).
-    region_runs: Vec<(Span, ValueTy)>,
     subst: Subst,
     decls: HashMap<String, Scheme>,
     /// Names that came from an already-compiled MODULE (the schemes seeded by
@@ -604,7 +590,6 @@ impl Ctx {
     ) -> Ctx {
         let mut ctx = Ctx {
             next: std::cell::Cell::new(next),
-            region_runs: Vec::new(),
             subst: Subst::default(),
             decls: HashMap::new(),
             imported_names: HashSet::new(),
@@ -6343,10 +6328,9 @@ fn builtin_sig_vty(
             // every bound name gets one variable per spelling, shared across
             // the whole signature. A `Constrained` directly under the forall
             // is transparent here (builtin signatures are unconstrained in
-            // the value-type layer today). The `runST`/`runSTArray` nested
-            // `forall s.` is converted by the builtin-signature instantiation
-            // in `infer_apply_impl_scoped`, which builds a `ValueTy::Forall`
-            // for a nested binder.
+            // the value-type layer today). A nested `forall` (the argument of
+            // `runST`/`runSTArray`) is a `ValueTy::Forall` polytype created by
+            // `instantiate_builtin_sig_vty_inner`.
             for b in bound {
                 seen.entry(b.clone()).or_insert_with(|| {
                     let v = vars.len() as TypeVarId;
@@ -7722,9 +7706,6 @@ fn infer_decl_group_inner(
     // program does not carry; drop them so only the final pass's constraints are
     // discharged and defaulted.
     ctx.residual.clear();
-    // The placeholder pass's regions are not the finished program's, so the
-    // ledger starts empty here — the same reason `residual` is cleared.
-    ctx.region_runs.clear();
     ctx.final_pass = true;
     // INSTANCE METHOD BODIES ARE TYPED AFTER THE GROUP.
     //
@@ -9136,50 +9117,6 @@ fn arm_result_vty(
     }
 }
 
-/// Whether a resolved value type carries a REGION-SCOPED HANDLE (`STRef` or
-/// `STArray`) anywhere inside it.
-///
-/// This is the escape question `runST` has to answer, and it is about the
-/// HANDLE rather than about the phantom variable id. Measured on GHC 9.10.3:
-///
-/// ```text
-/// runST (do { r <- newSTRef 1.0; readSTRef r })     -- Double        → accepted
-/// runST (do { r <- newSTRef 1.0; return r })        -- STRef s Double → rejected
-/// runST (newSTRef 1.0)                              -- STRef s Double → rejected
-/// ```
-///
-/// The payloads rill's inference actually produces for those three spellings
-/// are `Var(30)`, `Con(STRef, [Var(33), Var(34)])` and
-/// `Con(STRef, [TyConVar(1), Var(3)])`, so an id test answers `false` for the
-/// first two and `true` only for the third: it accepts the escaping `STRef`
-/// and refuses the legal `Double` if it is asked for the other polarity.
-///
-/// The region argument is deliberately NOT compared with the phantom: the
-/// handle in the payload carries `Var(33)` while the region variable is
-/// `Var(1)`, because the link between them lives in a different representation.
-/// Any region handle in the result escapes *some* region and the only candidate
-/// here is the one `runST` is closing, so the head name is the whole rule.
-///
-/// Nested positions count, because a handle under a constructor or a lambda is
-/// just as untouchable: `runST (return (\r -> r))` would be
-/// `STRef s a -> STRef s a`, which GHC rejects as well.
-fn escapes_the_region(env: &crate::types::ty::TypeEnv, t: &ValueTy) -> bool {
-    match t {
-        // `STRef`/`STArray` are plain `data` declarations in the PRELUDE, so a
-        // handle is an ordinary `Con` whose head is that declared name. A
-        // `newtype` needs no separate arm: `ValueTy` has ONE application shape
-        // (`Con`), and whether a head is a newtype is a registry question.
-        ValueTy::Con(head, _, args) => {
-            env.names.sym_is(*head, "STRef")
-                || env.names.sym_is(*head, "STArray")
-                || args.iter().any(|a| escapes_the_region(env, a))
-        }
-        ValueTy::TyConApp(_, args) => args.iter().any(|a| escapes_the_region(env, a)),
-        ValueTy::Thunk(arg, ret) => escapes_the_region(env, arg) || escapes_the_region(env, ret),
-        _ => false,
-    }
-}
-
 /// Collect every free value-type variable id in `t` — a free `Var(v)` /
 /// `TyConVar(v)` occurrence or a `TyConApp(v, ..)` head, plus `Func`
 /// arguments/results and `Data`·`Newtype`·`App` arguments — resolved through
@@ -10150,7 +10087,11 @@ fn infer_against_forall(
     let mut unentailed: Option<(String, TypeVarId)> = None;
     if checked.is_ok() {
         let mut kept = Vec::new();
-        let body_residuals: Vec<Residual> = ctx.residual.drain(residual_mark..).collect();
+        // A nested check (e.g. a deferred definition body or an inlined
+        // instance) may have restored the residual store below our mark, so
+        // clamp: there are simply no residuals of ours to inspect in that case.
+        let start = residual_mark.min(ctx.residual.len());
+        let body_residuals: Vec<Residual> = ctx.residual.drain(start..).collect();
         for r in body_residuals {
             let resolved = ctx.subst.resolve_value(&ValueTy::Var(r.var));
             let sk = match &resolved {
@@ -12057,11 +11998,19 @@ fn infer_ref_inner_owned(
     }
     // A NULLARY builtin signature (`stdout : () -> OutputStream String`):
     // a bare reference is a zero-argument call, returning the signature's
-    // result. (`write` takes arguments, so it only appears as Apply.)
-    if let Some(crate::ast::TypeExpr::TFunc(params, ret)) = ctx.env.signature(name).cloned() {
-        if params.is_empty() {
-            let v = type_expr_to_vty(ctx, &ret)?;
-            return Ok(ArrowTy::value_channel(v));
+    // result. (`write` takes arguments, so it only appears as Apply.) An outer
+    // `forall` prefix is stripped first, since those binders are the
+    // scheme's.
+    if let Some(sig) = ctx.env.signature(name).cloned() {
+        let mut cur = &sig;
+        while let crate::ast::TypeExpr::TForall(_, inner) = cur {
+            cur = inner;
+        }
+        if let crate::ast::TypeExpr::TFunc(params, ret) = cur {
+            if params.is_empty() {
+                let v = type_expr_to_vty(ctx, ret)?;
+                return Ok(ArrowTy::value_channel(v));
+            }
         }
     }
     if let Some(t) = ctx.locals.get(name) {
@@ -12308,56 +12257,6 @@ fn is_builtin_sig_var(ctx: &Ctx, name: &str) -> bool {
             .chars()
             .next()
             .is_some_and(|c| c.is_lowercase() || c == '_')
-}
-
-/// Collect every `forall`-bound name in a type expression, nested ones
-/// included, in source order (duplicates are harmless — the binder map is
-/// keyed by name).
-fn collect_forall_binders(te: &crate::ast::TypeExpr, out: &mut Vec<String>) {
-    use crate::ast::TypeExpr;
-    match te {
-        TypeExpr::TForall(bound, inner) => {
-            out.extend(bound.iter().cloned());
-            collect_forall_binders(inner, out);
-        }
-        TypeExpr::TApp(_, args) => {
-            for a in args {
-                collect_forall_binders(a, out);
-            }
-        }
-        TypeExpr::TFunc(args, ret) => {
-            for a in args {
-                collect_forall_binders(a, out);
-            }
-            collect_forall_binders(ret, out);
-        }
-        TypeExpr::TName(_) => {}
-        TypeExpr::TConstrained(_, inner) => collect_forall_binders(inner, out),
-    }
-}
-
-/// Pre-bind every `forall` binder of a builtin signature into `vars`.
-///
-/// A `TForall` quantifies over the WHOLE signature, not just the sub-expression
-/// it is written on, so the binder must exist before the parameter types are
-/// instantiated. Without this hoist, a signature whose binders appear in result
-/// position (`readSTRef :: STRef s a -> forall s. ST s a`) binds the result's
-/// `s` to a var unrelated to the argument's: the region phantom is then severed
-/// and a cell from one region can be written inside another region.
-fn hoist_forall_binders(
-    ctx: &mut Ctx,
-    params: &[crate::ast::TypeExpr],
-    ret: &crate::ast::TypeExpr,
-    vars: &mut HashMap<String, ValueTy>,
-) {
-    let mut binders: Vec<String> = Vec::new();
-    for p in params {
-        collect_forall_binders(p, &mut binders);
-    }
-    collect_forall_binders(ret, &mut binders);
-    for name in binders {
-        vars.entry(name).or_insert_with(|| ctx.fresh_vty());
-    }
 }
 
 /// Convert a builtin signature to a `ValueTy`, INSTANTIATING its type variables.
@@ -13091,332 +12990,46 @@ fn infer_apply_impl_scoped(
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
     let from = owner;
-    // `runST` / `runSTArray` — built-in functions whose signatures
-    // (`(forall s. ST s a) -> a` and
-    // `(forall s. ST s (STArray s i e)) -> Array i e`) are registered in
-    // [`TypeEnv::builtin_sigs`]. Each single argument is a lambda `fn s -> body`
-    // where `s` is a PHANTOM type token: a fresh quantified type-constructor
-    // variable. This is rank-N application — implemented specifically for these
-    // two; a generic mechanism for any callee signature with a `TForall`-headed
-    // argument would iterate the registered `TypeExpr`'s `TForall`-bound
-    // parameters.
-    //
-    // The phantom is bound in `ctx.locals` as a VALUE channel whose vty is
-    // `TyConVar(s_id)` (save/restore like the `Expr::Lambda` arm), so
-    // `Ref("s")` resolves to the phantom AND the phantom shadows any outer
-    // value binder named `s` (locals take precedence over decls in
-    // `infer_ref_inner`). The lambda BODY is inferred with `s` visible. The
-    // result `a` must not mention `s`: because `s` is quantified (a fresh var,
-    // not free in the enclosing scope), a result that unified with the phantom
-    // is rejected — both when `s_id` survives in the RESOLVED result type and
-    // when cross-kind unification bound the phantom away into an outer
-    // variable (an `s_id` entry in `subst.value_map`). The phantom is erased,
-    // so the region types as `ArrowTy::value_channel(a)`.
-    //
-    // `runSTArray` differs in ONE place: its payload is BY DESIGN an
-    // `STArray s i e`, so the payload's phantom is unified with the region's
-    // (rather than rejected) and the region result becomes the frozen
-    // `Array i e` — which must still not mention the phantom.
-    // The KIND comes from the ONE effect table, not from comparing names here:
-    // `runST`/`runSTArray` are EFFECT primitives with their own typing rule
-    // (rank-2 application, the region phantom `s`, the escape check), which no
-    // generic call rule provides.
-    let is_runst_array = matches!(
-        crate::ir::effect_op_of(name),
-        Some(crate::ir::ValueEffectOp::RunSTArray)
-    );
-    // The signature's shape, read THROUGH an outer quantifier. `runST` and
-    // `runSTArray` quantify the phantom `s` inside their argument
-    // (`(forall s. ST s a) -> a`), and `runSTArray` ALSO quantifies its `i`/`e`
-    // over the whole arrow so the frozen `Array i e` names the argument's `i`.
-    // Only the INNER quantifier is the shape this test is about, so an outer
-    // `TForall` is stripped first — otherwise adding a correct outer binder
-    // silently disabled the rank-2 path.
-    let sig_shape = ctx.env.signature(name).map(|sig| {
-        let mut cur = sig;
-        while let crate::ast::TypeExpr::TForall(_, inner) = cur {
-            cur = inner;
-        }
-        cur
-    });
-    // RANK-2 IS A PROPERTY OF THE SIGNATURE, NOT OF THE FUNCTION (§4.1.2: a
-    // type may carry a `forall` in argument position once rank-N is available).
-    // This test reads ONLY the declared type: its first argument is
-    // `TForall`-headed. MEASURED: `runST :: (forall s. ST s a) -> a` and
-    // `runSTArray :: (forall s. ST s (STArray s i e)) -> Array i e` are the two
-    // such signatures in the registered surface, and the old test ALSO required
-    // `effect_op_of(name)` to name one of them — a name table that could only
-    // ever agree with this check, never add to it.
-    let is_rank2 = sig_shape.is_some_and(|sig| {
-        matches!(
-            sig,
-            crate::ast::TypeExpr::TFunc(args, _)
-                if args
-                    .first()
-                    .is_some_and(|a| matches!(a, crate::ast::TypeExpr::TForall(_, _)))
-        )
-    });
-    if is_rank2 {
-        if args.len() != 1 {
-            return Err(CompileError::Type {
-                msg: format!("`{name}` expects 1 argument, got {}", args.len()),
-                span,
-            });
-        }
-        // GHC 9.10.3's signature is `(forall s. ST s a) -> a` (and
-        // `(forall s. ST s (STArray s i e)) -> Array i e`): the quantifier binds
-        // `s` INSIDE the argument, so the ACTION is passed directly. A
-        // `\s -> …` lambda is a type error in GHC (measured: "Couldn't match
-        // expected type: ST s Int with actual type: t0 -> ST s0 Int"), so it is
-        // not accepted here either.
-        let body = &args[0];
-        if let Expr::Lambda { span: lspan, .. } = body {
-            return Err(CompileError::Type {
-                msg: format!(
-                    "`{name}` takes the `ST s a` computation directly, not a lambda: its \
-                     `forall s.` binds the phantom inside the argument"
-                ),
-                span: *lspan,
-            });
-        }
-        // A fresh quantified phantom id for `s`.
-        let s_id = ctx.fresh_id();
-        // A lambda body is a DEFERRED computation: clear the method-inlining
-        // recursion guard so nested calls of the same method resolve here.
-        let saved = ctx.locals.clone();
-        let saved_lifting = ctx.method_lifting.clone();
-        ctx.method_lifting.clear();
-        // The body of a real `runST` is an `ST s a` computation, not the
-        // region's result: infer it WITHOUT threading the call's expected type
-        // (which is the payload type `a`, a different shape). A legacy body
-        // that is not `ST`-headed is the erased region value itself; its
-        // expected type is threaded below.
-        let bt = infer_expr_expected(ctx, body, None);
-        ctx.locals = saved;
-        ctx.method_lifting = saved_lifting;
-        let bt = bt?;
-        if bt.arity_in() != 0 || bt.arity_out() != 1 {
-            return Err(CompileError::Type {
-                msg: format!("{name} body must produce one value"),
-                span,
-            });
-        }
-        // Real ST (`data ST s a = ST { unST: STState -> Tuple2 STState a }`): the
-        // body's type is `ST s a`, so its state parameter must be THIS region's
-        // phantom and the region's result is the payload `a`. Unifying the
-        // parameter with `TyConVar(s_id)` links every `STRef` the body created
-        // (their `s` was instantiated fresh and unified with the same phantom
-        // through the `monad` chain) to this region.
-        let body_vty = bt.vty.clone();
-        let resolved_body = ctx.subst.resolve_value(&body_vty);
-        // A body whose result is a `Forall` (e.g. `newListArray :: ... ->
-        // forall s. ST s (STArray s i e)`) is instantiated before its shape is
-        // read; the legacy ST branch is removed in Task 3, which makes this an
-        // ordinary expected-`Forall` check in the caller's argument position.
-        let resolved_body = match resolved_body {
-            ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
-            other => other,
-        };
-        // The argument MUST be `ST s a`: that is what the signature says
-        // (`(forall s. ST s a) -> a`), and GHC 9.10.3 rejects anything else
-        // ("Couldn't match expected type 'ST s a0' with actual type 'Double'").
-        // There is no legacy form — an earlier version typed the body as the
-        // region result whatever it was, which let `runST 1.0` and
-        // `runST (outer Double)` compile here and nowhere else.
-        let (ret_vty, is_st) = match &resolved_body {
-            ValueTy::Con(n, _, st_args) if n.is(&ctx.env, "ST") && st_args.len() == 2 => {
-                // ONE REGION HAS ONE RUNNER.
-                //
-                // This call is about to supply a region for the computation it
-                // runs. The computation's own region must therefore be NEW — if
-                // it is already claimed by another `runST`, that run is nested
-                // inside this one and reached into its region. Typing is
-                // depth-first, so the INNER call claims first and the ENCLOSING
-                // one finds it taken; MEASURED on the violating program, the
-                // outer `do`-block and the inner `readSTRef r` are the SAME
-                // `TyConVar(66)`, while the legal nested program gives `86` and
-                // `103`.
-                //
-                // FINAL pass only: a definition group types every body twice and
-                // the placeholder pass's variables die with it, so its claims
-                // describe regions that no longer exist. Never against the same
-                // span either: one call is typed more than once within the final
-                // pass (a probe, then the real application — see `literal_vars`).
-                let region = ctx.subst.resolve_value(&st_args[0]);
-                let taken = ctx.final_pass
-                    && ctx.region_runs.iter().any(|(other, claimed)| {
-                        other != &span && ctx.subst.resolve_value(claimed) == region
-                    });
-                if taken {
-                    return Err(CompileError::Type {
-                        msg: format!(
-                            "`{name}`: this region is already being run by an ENCLOSING \
-                             `{name}`. A region belongs to one runner — the outer cell would \
-                             otherwise be reachable from the nested computation, which \
-                             `runST :: (forall s. ST s a) -> a` exists to prevent"
-                        ),
-                        span,
-                    });
-                }
-                unify_value(
-                    &ctx.env,
-                    &st_args[0],
-                    &ValueTy::TyConVar(s_id),
-                    &mut ctx.subst,
-                    span,
-                )?;
-                if ctx.final_pass {
-                    // One claim per CALL, not per typing of it.
-                    if let Some(slot) = ctx.region_runs.iter_mut().find(|(sp, _)| sp == &span) {
-                        slot.1 = region;
-                    } else {
-                        ctx.region_runs.push((span, region));
-                    }
-                }
-                (st_args[1].clone(), true)
-            }
-            other => {
-                return Err(CompileError::Type {
-                    msg: format!(
-                        "`{name}` expects an `ST s a` computation, got {}",
-                        crate::types::ty::value_type_key(&ctx.env, other)
-                            .or_else(|| ctx.env.type_name_of_vty(other))
-                            .unwrap_or_else(|| "an unknown type".to_string())
-                    ),
-                    span,
-                });
-            }
-        };
-        // `runSTArray` freezes an `STArray`, so its body has no legacy erasure:
-        // the region result must be an `STArray s i e` of THIS region. The
-        // payload is the one type allowed to mention the phantom (it is what the
-        // freeze consumes), and unifying its `s` with the region's keeps an
-        // array allocated in a nested region from being frozen here.
-        if is_runst_array {
-            let payload = ctx.subst.resolve_value(&ret_vty);
-            let (index, elem) = match (is_st, &payload) {
-                (true, ValueTy::Con(n, _, args))
-                    if n.is(&ctx.env, "STArray") && args.len() == 3 =>
-                {
-                    unify_value(
-                        &ctx.env,
-                        &args[0],
-                        &ValueTy::TyConVar(s_id),
-                        &mut ctx.subst,
-                        span,
-                    )?;
-                    (args[1].clone(), args[2].clone())
-                }
-                _ => {
-                    return Err(CompileError::Type {
-                        msg: "runSTArray body must produce an `ST s (STArray s i e)` computation"
-                            .into(),
-                        span,
-                    })
-                }
-            };
-            // The frozen `Array i e` LEAVES the region: no handle may survive in
-            // either half (the same rule as `runST`, see
-            // [`escapes_the_region`]). The phantom id itself is not the test —
-            // linking the body's region to `s_id` is what puts `s_id` in
-            // `value_map`, so requiring that key to be absent refused every
-            // legal `runSTArray` whose body used its own region.
-            let frozen = ctx.subst.resolve_value(&ValueTy::Con(
-                ctx.env.intern("Array"),
-                ctx.env.builtin_owner("Array"),
-                vec![index, elem],
-            ));
-            if escapes_the_region(&ctx.env, &frozen) {
-                return Err(CompileError::Type {
-                    msg: "ST region result escapes the phantom type s".into(),
-                    span,
-                });
-            }
-            return Ok(ArrowTy::value_channel(frozen));
-        }
-        // Check-escaping. See `escapes_the_region`: what escapes a region is a
-        // region-scoped HANDLE in the result, not a mention of the phantom id.
-        // `s_id` being bound by `value_map` is the LINK that ties the body's
-        // region to this one, so it carries no information about escaping;
-        // requiring that key to be absent refused every legal `runST` whose body
-        // used its own region, which GHC 9.10.3 accepts.
-        let resolved = ctx.subst.resolve_value(&ret_vty);
-        if escapes_the_region(&ctx.env, &resolved) {
-            return Err(CompileError::Type {
-                msg: "ST region result escapes the phantom type s".into(),
-                span,
-            });
-        }
-        if is_st {
-            // The region computes an `a`: the phantom and the state token are
-            // erased from the static type, leaving a plain value channel. This
-            // result IS the payload lowering reads — `value_tys` records it at
-            // this span by the ordinary path, so no separate record is kept.
-            return Ok(ArrowTy::value_channel(resolved));
-        }
-        // Legacy erasure (a body that is not an `ST` computation, e.g. the
-        // literal `runST (fn s -> 1.0)`): the phantom has no representation and
-        // the region types as its body. Honor the call site's expected type.
-        if let Some(exp) = &expected {
-            let exp = ctx.subst.resolve_value(exp);
-            if matches!(exp, ValueTy::Con(..) | ValueTy::Thunk(..)) {
-                unify_value(&ctx.env, &resolved, &exp, &mut ctx.subst, span)?;
-            }
-        }
-        return Ok(bt);
-    }
+    // `runST :: (forall s. ST s a) -> a` and `runSTArray ::
+    // forall i e. (forall s. ST s (STArray s i e)) -> Array i e` are ORDINARY
+    // signatures in [`TypeEnv::builtin_sigs`]: their argument is a nested
+    // `ValueTy::Forall`, so the expected-type hook skolemizes the region
+    // variable and checks the argument under its body — no ST-specific
+    // inference branch exists here.
     // Builtin functions with an ordinary signature registered in
     // `TypeEnv::builtin_sigs`: `write : Maybe a -> OutputStream a -> IO ()`,
     // `stdout : OutputStream String`. A leading `forall` quantifies the whole
     // signature (the polymorphic io-streams operations), so it is stripped here
     // and its binders instantiated once for the call, sharing the element type
-    // between arguments and result. This runs AFTER the `runST` special case
-    // (its rank-2 signature is handled above) and BEFORE user
+    // between arguments and result. This runs BEFORE user
     // definitions/typeclass methods — so every `builtin_sigs` name (the STRef
     // and STArray effects included: `newSTRef`, `getBounds`, `getElems`, …) is a
     // PERMANENTLY RESERVED identifier that shadows a user definition of the same
     // name. Lowering reserves exactly the same set; the two must stay in step.
-    let builtin_sig = ctx.env.signature(name).cloned().map(|sig| {
-        let mut binders = Vec::new();
-        collect_forall_binders(&sig, &mut binders);
-        let inner = match sig {
-            crate::ast::TypeExpr::TForall(_, inner) => *inner,
-            other => other,
-        };
-        (inner, binders)
-    });
-    if let Some((crate::ast::TypeExpr::TFunc(params, ret), binders)) = builtin_sig {
-        // Instantiate the signature's type variables ONCE for the whole call,
-        // so the arguments and the result share them (a `forall`-bound region
-        // variable in the STRef signatures, plus the free element variable).
-        // The binders are hoisted over the WHOLE signature first: those
-        // signatures quantify `s` in result position, so binding it lazily
-        // while instantiating the result would leave the already-instantiated
-        // parameter's `s` unrelated — severing the region phantom.
+    // A LANGUAGE PRIMITIVE with a registered signature. The signature's
+    // outermost `forall` prefix (and any implicit free lowercase variables)
+    // is the call-site instantiation: one fresh meta per name, shared between
+    // every parameter and the result. A `forall` NESTED inside the type (the
+    // argument of `runST`/`runSTArray`) stays a `ValueTy::Forall` polytype and
+    // is checked by the expected-type hook.
+    if let Some(sig) = ctx.env.signature(name).cloned() {
         let mut sig_vars: HashMap<String, ValueTy> = HashMap::new();
-        for n in binders {
-            sig_vars.entry(n).or_insert_with(|| ctx.fresh_vty());
+        let mut cur = &sig;
+        while let crate::ast::TypeExpr::TForall(bound, inner) = cur {
+            for n in bound {
+                sig_vars.entry(n.clone()).or_insert_with(|| ctx.fresh_vty());
+            }
+            cur = inner;
         }
-        hoist_forall_binders(ctx, &params, &ret, &mut sig_vars);
-        let param_tys: Vec<ValueTy> = params
-            .iter()
-            .map(|p| instantiate_builtin_sig_vty(ctx, p, &mut sig_vars))
-            .collect::<Result<_, _>>()?;
-        let ret_ty = instantiate_builtin_sig_vty(ctx, &ret, &mut sig_vars)?;
-        // A builtin signature is an ordinary curried function type, so its
-        // arity is the shared rule's judgement: `write (Just 1.0)` is a partial
-        // application (GHC accepts it) and yields `OutputStream a -> IO ()`.
-        // Every argument is inferred AT its declared parameter type, which is
-        // what teaches a result-directed method inside the argument (`show_int
-        // (fromInteger 2)`) its instance: `fromInteger : Int -> a` has nothing
-        // in its own arguments to solve `a`.
-        //
-        // A `Buffer` parameter is an ordinary argument position: a numeric
-        // literal there does NOT fill the block, because `FixedBuffer Double`
-        // has no `Num`/`Fractional` instance — the conversion has a name
-        // (`bufferFromDouble`), exactly as GHC requires.
-        let what = format!("`{name}`");
-        return apply_args_curried(ctx, &param_tys, &ret_ty, args, span, &what);
+        if let crate::ast::TypeExpr::TFunc(params, ret) = cur {
+            let param_tys: Vec<ValueTy> = params
+                .iter()
+                .map(|p| instantiate_builtin_sig_vty_inner(ctx, p, &mut sig_vars))
+                .collect::<Result<_, _>>()?;
+            let ret_ty = instantiate_builtin_sig_vty_inner(ctx, ret, &mut sig_vars)?;
+            let what = format!("`{name}`");
+            return apply_args_curried(ctx, &param_tys, &ret_ty, args, span, &what);
+        }
     }
     // Binary elementwise buffer ops (`atan2 y x`, `min a b`, `max a b`): each
     // operand may be a Buffer computation or a scalar constant (broadcast), so
@@ -15976,7 +15589,6 @@ mod tests {
         };
         let mut ctx = Ctx {
             next: std::cell::Cell::new(0),
-            region_runs: Vec::new(),
             subst: Subst::default(),
             decls: HashMap::new(),
             imported_names: HashSet::new(),

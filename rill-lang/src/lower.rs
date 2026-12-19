@@ -3834,13 +3834,11 @@ impl<'a> Lowerer<'a> {
                 }
                 // `runST (fn s -> body)`: `runST` is a built-in function whose
                 // signature `(forall s. ST s a) -> a` carries a type-level-only
-                // phantom — inference (the rank-2 application in `infer_apply`)
+                // phantom — inference's general expected-`forall` hook
                 // rejected any body whose result mentions `s`, so the phantom
-                // cannot escape the region. Lower the lambda BODY directly (the
-                // phantom has no runtime representation): a body that is an
-                // `ST s a` computation becomes a `RunST` effect instruction; a
-                // legacy body that is not `ST`-headed is the erased region
-                // result itself.
+                // cannot escape the region. Lower the argument directly (the
+                // phantom has no runtime representation): an `ST s a`
+                // computation becomes a `RunST` effect instruction.
                 if name == "runST" {
                     if call_args.len() != 1 {
                         return Err(CompileError::Type {

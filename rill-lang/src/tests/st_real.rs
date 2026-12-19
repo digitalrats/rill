@@ -99,8 +99,12 @@ fn stref_escaping_region_is_compile_error() {
     };
     let msg = format!("{err}");
     assert!(
-        msg.contains("ST region result escapes the phantom type s"),
-        "expected the escaping-region type error, got: {msg}"
+        msg.contains("rigid type variable `s`") && msg.contains("escapes its scope"),
+        "expected the general rigid-variable escape error, got: {msg}"
+    );
+    assert!(
+        msg.contains("STRef"),
+        "the escaping result must name the STRef handle, got: {msg}"
     );
 }
 
@@ -131,8 +135,8 @@ fn nested_region_cannot_use_an_outer_region_cell() {
     };
     let msg = format!("{err}");
     assert!(
-        msg.contains("already being run by an ENCLOSING"),
-        "expected the region-isolation type error, got: {msg}"
+        msg.contains("rigid type variable `s`") && msg.contains("escapes its scope"),
+        "expected the general rigid-variable scope error, got: {msg}"
     );
 }
 

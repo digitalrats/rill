@@ -901,19 +901,19 @@ impl Compiler {
                 )),
             ),
         ));
-        // `runSTArray` — the freeze. Its signature is the rank-N shape of
-        // `runST` with the region's payload pinned to an `STArray`:
+        // `runSTArray` — the freeze. Its signature is the GHC shape: `i` and
+        // `e` are outer/implicit signature variables, and `forall s.` binds the
+        // region variable INSIDE the argument, so the body's `s` cannot escape
+        // into `Array i e`:
         //
-        //   runSTArray :: (forall s. ST s (STArray s i e)) -> Array i e
+        //   runSTArray :: forall i e. (forall s. ST s (STArray s i e)) -> Array i e
         //
-        // The region phantom is quantified in the ARGUMENT (like `runST`), so
-        // the body's `s` cannot escape into `Array i e`. The rank-2 application
-        // itself lives in `infer_apply_impl` (mirroring `runST`); this entry is
-        // the signature of record and the shape the application detects.
+        // The nested `forall s.` converts to a `ValueTy::Forall`; the expected-
+        // type hook skolemizes it like any other rank-N argument.
         out.push((
             "runSTArray".to_string(),
             crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "i".to_string(), "e".to_string()],
+                vec!["i".to_string(), "e".to_string()],
                 Box::new(crate::ast::TypeExpr::TFunc(
                     vec![crate::ast::TypeExpr::TForall(
                         vec!["s".to_string()],
