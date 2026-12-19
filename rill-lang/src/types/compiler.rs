@@ -1109,10 +1109,10 @@ impl Compiler {
         // result: bounds carry no element, so `Array i e -> Tuple2 i i` is the
         // whole truth.
         // Construction and update associations (`arrayFromAssocs`,
-        // `arrayUpdate`, `arrayAccum`) are INDEX-TYPED — the interpreter
-        // resolves each one against the bounds shape shared by every arm
-        // (`array_shape`/`ArrayShape::offset`), reproducing the prelude `Ix`
-        // instances for the two supported shapes. Reads stay language-side:
+        // `arrayUpdate`, `arrayAccum`) carry FLAT `Int` offsets computed in the
+        // language by `checkedOffset` (`Ix.index`), exactly like
+        // `Data.Array.Base`'s `unsafeArray`/`unsafeReplace`; the bounds travel
+        // only so the array can store them. Reads stay language-side too:
         // `checkedOffset`/`index` go through `arrayIndexFlat` with a flat
         // offset computed by the `Ix` instances.
         // The accumulator of `arrayAccum` is written CURRIED (`e -> e -> e`
@@ -1130,8 +1130,12 @@ impl Compiler {
             crate::ast::TypeExpr::TApp(crate::types::ty::LIST_TY.to_string(), vec![arg])
         };
         let arr_ie = || array(vec![tv("i"), tv("e")]);
-        // `List (Tuple2 i e)`: the index-typed (cell, value) association list.
-        let assocs_ie = || list(pair(vec![tv("i"), tv("e")]));
+        // `List (Tuple2 Int e)`: the FLAT (offset, value) association list the
+        // language computes with `checkedOffset` (`Ix.index`); the interpreter
+        // never inspects the bounds' shape. (These are rill-internal storage
+        // primitives, not Haskell 2010 names; the array redesign replaces them
+        // with hidden primitives over `Array#`/`MutableArray#`.)
+        let assocs_flat = || list(pair(vec![tv("Int"), tv("e")]));
         // ---- The STORAGE primitives, as `Decl::Builtin` declarations ----
         //
         // These thirteen used to be `NameKind::Signature` entries ONLY. A
@@ -1222,7 +1226,7 @@ impl Compiler {
             (
                 "arrayUpdate",
                 forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![arr_ie(), assocs_ie()],
+                    vec![arr_ie(), assocs_flat()],
                     Box::new(arr_ie()),
                 )),
             ),
@@ -1238,7 +1242,7 @@ impl Compiler {
                                 Box::new(tv("e")),
                             )),
                         ),
-                        assocs_ie(),
+                        assocs_flat(),
                     ],
                     Box::new(arr_ie()),
                 )),

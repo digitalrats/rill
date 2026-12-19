@@ -76,6 +76,16 @@ pub enum BoundTy {
     /// as the other would make a receiver treat a never-returns expression as
     /// an unknown type.
     Bottom,
+    /// A nested `forall` polytype: bound variables (ids and source names),
+    /// its class constraints, and the body.
+    Forall {
+        /// Bound variables, in dependency order.
+        vars: Vec<(TypeVarId, String)>,
+        /// Class constraints over the bound or outer variables.
+        constraints: Vec<(String, TypeVarId)>,
+        /// The body.
+        body: Box<BoundTy>,
+    },
 }
 
 impl BoundTy {
@@ -102,6 +112,23 @@ impl BoundTy {
             BoundTy::TyConApp(v, args) => {
                 let inner: Vec<String> = args.iter().map(|a| a.render()).collect();
                 format!("k{v} {}", inner.join(" "))
+            }
+            BoundTy::Forall {
+                vars,
+                constraints,
+                body,
+            } => {
+                let names: Vec<String> = vars.iter().map(|(_, n)| n.clone()).collect();
+                let cs = if constraints.is_empty() {
+                    String::new()
+                } else {
+                    let list: Vec<String> = constraints
+                        .iter()
+                        .map(|(c, v)| format!("{c} v{v}"))
+                        .collect();
+                    format!("{} => ", list.join(", "))
+                };
+                format!("forall {}. {cs}{}", names.join(" "), body.render())
             }
         }
     }
@@ -135,6 +162,11 @@ pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
         ValueTy::TyConApp(v, args) => {
             BoundTy::TyConApp(*v, args.iter().map(|a| export_ty(a, names)).collect())
         }
+        ValueTy::Forall(p) => BoundTy::Forall {
+            vars: p.vars.clone(),
+            constraints: p.constraints.clone(),
+            body: Box::new(export_ty(&p.body, names)),
+        },
     }
 }
 
@@ -163,6 +195,15 @@ pub fn import_ty(ty: &BoundTy, names: &Interner) -> ValueTy {
         BoundTy::TyConApp(v, args) => {
             ValueTy::TyConApp(*v, args.iter().map(|a| import_ty(a, names)).collect())
         }
+        BoundTy::Forall {
+            vars,
+            constraints,
+            body,
+        } => ValueTy::Forall(Box::new(crate::types::ty::PolyTy {
+            vars: vars.clone(),
+            constraints: constraints.clone(),
+            body: import_ty(body, names),
+        })),
     }
 }
 

@@ -1,9 +1,56 @@
 //! Value unification with occurs check.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::ty::{Subst, TypeVarId, ValueTy};
 use crate::error::{CompileError, Span};
+
+/// Rename the bound ids of a polytype body (and of any nested forall that
+/// shadows them): an id in `ren` is replaced by its counterpart, and a nested
+/// forall that rebinds one of those ids stops shadowing it.
+fn rename_bound_ids(ty: &ValueTy, ren: &HashMap<TypeVarId, TypeVarId>) -> ValueTy {
+    match ty {
+        ValueTy::Var(v) => ren
+            .get(v)
+            .map(|n| ValueTy::Var(*n))
+            .unwrap_or_else(|| ty.clone()),
+        ValueTy::TyConVar(v) => ren
+            .get(v)
+            .map(|n| ValueTy::TyConVar(*n))
+            .unwrap_or_else(|| ty.clone()),
+        ValueTy::TyConApp(f, args) => ValueTy::TyConApp(
+            ren.get(f).copied().unwrap_or(*f),
+            args.iter().map(|a| rename_bound_ids(a, ren)).collect(),
+        ),
+        ValueTy::Thunk(a, r) => ValueTy::thunk(rename_bound_ids(a, ren), rename_bound_ids(r, ren)),
+        ValueTy::Con(n, owner, args) => ValueTy::Con(
+            *n,
+            *owner,
+            args.iter().map(|a| rename_bound_ids(a, ren)).collect(),
+        ),
+        ValueTy::Forall(p) => {
+            let mut inner = ren.clone();
+            let mut vars = Vec::with_capacity(p.vars.len());
+            for (i, (id, name)) in p.vars.iter().enumerate() {
+                let fresh = 0x9000_0000u32.wrapping_add(i as u32);
+                // A nested binder shadows an outer rename of the same id.
+                inner.insert(*id, fresh);
+                vars.push((*id, name.clone()));
+            }
+            let constraints = p
+                .constraints
+                .iter()
+                .map(|(c, v)| (c.clone(), inner.get(v).copied().unwrap_or(*v)))
+                .collect();
+            ValueTy::Forall(Box::new(super::ty::PolyTy {
+                vars,
+                constraints,
+                body: rename_bound_ids(&p.body, &inner),
+            }))
+        }
+        _ => ty.clone(),
+    }
+}
 
 /// Whether the (resolved) value type `ty` transitively contains the variable
 /// `v` (a `Var` or `TyConVar` id) — the occurs-check. A variable chain is
@@ -73,7 +120,96 @@ fn value_contains_var_impl(
         }
         // The element is part of the buffer type: an occurs-check must look
         // inside it, or `a ~ FixedBuffer a` would be accepted.
+        // A polytype's body is part of the type; a variable bound by the
+        // forall is NOT free in it, so it cannot be the occurs target.
+        ValueTy::Forall(p) => {
+            !p.vars.iter().any(|(id, _)| *id == v)
+                && value_contains_var_impl(subst, &p.body, v, occurs_is_ctor, seen)
+        }
         _ => false,
+    }
+}
+
+/// Reject binding a flexible variable `v` to a type `ty` that mentions a rigid
+/// skolem created in a DEEPER skolem scope than `v` (the skolem-escape rule).
+///
+/// A flexible meta created before a `forall` is skolemized sits at a shallower
+/// level than the skolems; binding it to a type containing one would let the
+/// skolem escape the scope it was quantified over (e.g. the result of `runST`
+/// becoming `STRef s a`). A meta created inside the scope has the same level,
+/// so `f id` and `runST esc` remain legal.
+fn check_skolem_escape(
+    subst: &Subst,
+    v: TypeVarId,
+    ty: &ValueTy,
+    span: Span,
+) -> Result<(), CompileError> {
+    let level = subst.level_of(v);
+    let mut free = Vec::new();
+    collect_skolems(subst, ty, &mut free);
+    for (sk, name) in free {
+        if subst.level_of(sk) > level {
+            let label = subst
+                .skolem_name
+                .get(&sk)
+                .map(|(_, ctx)| ctx.clone())
+                .unwrap_or_else(|| "a forall".to_string());
+            return Err(CompileError::Type {
+                msg: format!(
+                    "the rigid type variable `{name}` bound by {label} escapes its scope: \
+                     it cannot appear in the type `{}`",
+                    // Spell the offending type without the environment: the
+                    // message names the rigid variable and where it came from.
+                    "a type from an outer scope"
+                ),
+                span,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Collect every free skolem variable in `ty` (bound ids of nested foralls are
+/// not free).
+fn collect_skolems(subst: &Subst, ty: &ValueTy, out: &mut Vec<(TypeVarId, String)>) {
+    match ty {
+        ValueTy::Var(v) | ValueTy::TyConVar(v) => {
+            if let Some((name, _)) = subst.skolem_name.get(v) {
+                if !out.iter().any(|(id, _)| id == v) {
+                    out.push((*v, name.clone()));
+                }
+            }
+        }
+        ValueTy::TyConApp(f, args) => {
+            if let Some((name, _)) = subst.skolem_name.get(f) {
+                if !out.iter().any(|(id, _)| id == f) {
+                    out.push((*f, name.clone()));
+                }
+            }
+            for a in args {
+                collect_skolems(subst, a, out);
+            }
+        }
+        ValueTy::Thunk(a, r) => {
+            collect_skolems(subst, a, out);
+            collect_skolems(subst, r, out);
+        }
+        ValueTy::Con(_, _, args) => {
+            for a in args {
+                collect_skolems(subst, a, out);
+            }
+        }
+        ValueTy::Forall(p) => {
+            // Bound ids are not free; outer skolems in the body still are.
+            let mut inner = Vec::new();
+            collect_skolems(subst, &p.body, &mut inner);
+            for (id, name) in inner {
+                if !p.vars.iter().any(|(b, _)| *b == id) && !out.iter().any(|(o, _)| *o == id) {
+                    out.push((id, name));
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -138,6 +274,95 @@ pub fn unify_value(
     if matches!(a, ValueTy::Bottom) || matches!(b, ValueTy::Bottom) {
         return Ok(());
     }
+    // RIGID VARIABLES (signature variables and checked-forall skolems).
+    //
+    // A rigid variable may not unify with a concrete type or with another
+    // (different) rigid variable. A FLEXIBLE variable may bind to a rigid one
+    // only when the rigid variable is not from a deeper skolem scope (the
+    // skolem-escape rule), and the rigid side stays the representative: a
+    // rigid id is never chained away by union-find.
+    {
+        let var_like = |t: &ValueTy| -> Option<(TypeVarId, bool)> {
+            match t {
+                ValueTy::Var(v) => Some((*v, false)),
+                ValueTy::TyConVar(v) => Some((*v, true)),
+                _ => None,
+            }
+        };
+        let ra = var_like(&a).filter(|(v, _)| subst.is_rigid(*v));
+        let rb = var_like(&b).filter(|(v, _)| subst.is_rigid(*v));
+        if let (Some((va, _)), Some((vb, _))) = (ra, rb) {
+            if va == vb {
+                return Ok(());
+            }
+            if let (Some(x), Some(y)) = (subst.rigid_name.get(&va), subst.rigid_name.get(&vb)) {
+                if x != y {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "cannot unify signature type variable `{}` with `{}`: the \
+                             signature of `{}` declares them as different types",
+                            x.1, y.1, x.0
+                        ),
+                        span,
+                    });
+                }
+            }
+            let lv = subst.rigid_label(va).unwrap_or_else(|| format!("`{va}`"));
+            let lw = subst.rigid_label(vb).unwrap_or_else(|| format!("`{vb}`"));
+            return Err(CompileError::Type {
+                msg: format!("cannot unify rigid type variable {lv} with rigid type variable {lw}"),
+                span,
+            });
+        }
+        if let Some((r, is_con)) = ra.or(rb) {
+            let other = if ra.is_some() { &b } else { &a };
+            match var_like(other) {
+                // A flexible variable binds to the rigid one, provided the
+                // rigid variable is not from a deeper skolem scope.
+                Some((f, f_con)) => {
+                    if subst.level_of(r) > subst.level_of(f) {
+                        let name = subst
+                            .skolem_name
+                            .get(&r)
+                            .map(|(n, _)| n.clone())
+                            .unwrap_or_else(|| format!("{r}"));
+                        let label = subst
+                            .skolem_name
+                            .get(&r)
+                            .map(|(_, ctx)| ctx.clone())
+                            .unwrap_or_else(|| "a forall".to_string());
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "the rigid type variable `{name}` bound by {label} escapes its \
+                                 scope: it cannot appear in the type of an outer variable"
+                            ),
+                            span,
+                        });
+                    }
+                    let target = if is_con {
+                        ValueTy::TyConVar(r)
+                    } else if f_con {
+                        // Preserve the flexible variable's kind for the head.
+                        ValueTy::Var(r)
+                    } else {
+                        ValueTy::Var(r)
+                    };
+                    subst.value_map.insert(f, target);
+                    return Ok(());
+                }
+                None => {
+                    let lv = subst.rigid_label(r).unwrap_or_else(|| format!("`{r}`"));
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "cannot unify rigid type variable {lv} with {}",
+                            env.type_spelling(other)
+                        ),
+                        span,
+                    });
+                }
+            }
+        }
+    }
     match (&a, &b) {
         (ValueTy::TyConVar(v), ValueTy::TyConVar(w)) => {
             if v == w {
@@ -146,9 +371,7 @@ pub fn unify_value(
             // Union-find by lower id, exactly like the Var↔Var arm: kind
             // variables chain in `value_map`, so `TyConVar(7) ~ TyConVar(3)`
             // followed by `TyConVar(3) ~ Con(..)` makes `TyConVar(7)` resolve
-            // to the concrete constructor. Kind-aware unification (which would
-            // reject a kind variable chained to a plain `*` variable) is
-            // refined in Phase 8.
+            // to the concrete constructor.
             if *v < *w {
                 subst.value_map.insert(*w, ValueTy::TyConVar(*v));
             } else {
@@ -173,26 +396,6 @@ pub fn unify_value(
                 ValueTy::Var(w) => {
                     if v == w {
                         return Ok(());
-                    }
-                    // Two DIFFERENT variables declared by a `::` signature are
-                    // different types (Haskell 2010 §4.4.1.2), so they may not be
-                    // identified: that is why GHC rejects
-                    // `f :: a -> b -> c; f x y = x`, whose body yields `a` where
-                    // `c` is declared. Provenance decides it — the same
-                    // (definition, letter) IS one variable, any other pair is not.
-                    // A variable with no provenance is an inference variable and
-                    // unifies freely.
-                    if let (Some(x), Some(y)) = (subst.rigid_name.get(v), subst.rigid_name.get(w)) {
-                        if x != y {
-                            return Err(CompileError::Type {
-                                msg: format!(
-                                    "cannot unify signature type variable `{}` with `{}`: the \
-                                     signature of `{}` declares them as different types",
-                                    x.1, y.1, x.0
-                                ),
-                                span,
-                            });
-                        }
                     }
                     // Union-find: point the HIGHER variable id at the lower one
                     // so binding chains stay acyclic (a later reverse unification
@@ -228,6 +431,9 @@ pub fn unify_value(
                             span,
                         });
                     }
+                    // SKOLEM ESCAPE: `other` may not mention a rigid variable
+                    // created inside a deeper skolem scope than `v`.
+                    check_skolem_escape(subst, *v, other, span)?;
                     subst.value_map.insert(*v, other.clone());
                     Ok(())
                 }
@@ -247,6 +453,66 @@ pub fn unify_value(
         // type, so every mixed pair (`Dict` vs `Int`/`Con`/…) falls
         // through to the catch-all and is rejected.
         (ValueTy::Dict(x), ValueTy::Dict(y)) if x == y => Ok(()),
+        // Two polytypes unify by ALPHA-EQUIVALENCE: the same binder count,
+        // the same constraint classes over correspondingly-paired binders, and
+        // bodies that unify after renaming each pair of bound ids to one
+        // placeholder. Directional subsumption (actual `forall` into an
+        // expected `forall` with a different constraint set) is a typing rule
+        // in `infer.rs`, not raw unification; this arm is type EQUALITY.
+        (ValueTy::Forall(x), ValueTy::Forall(y)) => {
+            if x.vars.len() != y.vars.len() {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "cannot unify value type {} with {}: different binder counts",
+                        env.type_spelling(&a),
+                        env.type_spelling(&b)
+                    ),
+                    span,
+                });
+            }
+            // Pair binders onto unique negative-ish placeholder ids so a bound
+            // id can never collide with a live inference variable.
+            let mut ren_x: HashMap<TypeVarId, TypeVarId> = HashMap::new();
+            let mut ren_y: HashMap<TypeVarId, TypeVarId> = HashMap::new();
+            for (i, ((ix, _), (iy, _))) in x.vars.iter().zip(y.vars.iter()).enumerate() {
+                let ph = 0x8000_0000u32.wrapping_add(i as u32);
+                ren_x.insert(*ix, ph);
+                ren_y.insert(*iy, ph);
+            }
+            // The same class must constrain the two paired variables.
+            let map_cs = |p: &super::ty::PolyTy, ren: &HashMap<TypeVarId, TypeVarId>| {
+                let mut out: Vec<(String, TypeVarId)> = p
+                    .constraints
+                    .iter()
+                    .map(|(c, v)| (c.clone(), ren.get(v).copied().unwrap_or(*v)))
+                    .collect();
+                out.sort();
+                out
+            };
+            let cs_x = map_cs(x, &ren_x);
+            let cs_y = map_cs(y, &ren_y);
+            if cs_x != cs_y {
+                return Err(CompileError::Type {
+                    msg: format!(
+                        "cannot unify value type {} with {}: different forall contexts",
+                        env.type_spelling(&a),
+                        env.type_spelling(&b)
+                    ),
+                    span,
+                });
+            }
+            let bx = rename_bound_ids(&x.body, &ren_x);
+            let by = rename_bound_ids(&y.body, &ren_y);
+            unify_value(env, &bx, &by, subst, span)
+        }
+        (ValueTy::Forall(_), _) | (_, ValueTy::Forall(_)) => Err(CompileError::Type {
+            msg: format!(
+                "cannot unify value type {} with {}: a polymorphic type is not a data type",
+                env.type_spelling(&a),
+                env.type_spelling(&b)
+            ),
+            span,
+        }),
         // An unboxed primitive unifies ONLY with the same primitive: `Int#` is
         // not `Int`, not `Double#`, and not a data type. Measured on GHC
         // 9.10.3: `IS` (which carries `Int#`) rejects a boxed `Int`, and
@@ -372,6 +638,7 @@ pub fn unify_value(
                     span,
                 });
             }
+            check_skolem_escape(subst, *f, other, span)?;
             subst.value_map.insert(*f, other.clone());
             Ok(())
         }
@@ -421,6 +688,12 @@ pub fn unify_value(
                     span,
                 });
             };
+            check_skolem_escape(
+                subst,
+                *f,
+                &ValueTy::Con(c.clone(), *co, extra.clone()),
+                span,
+            )?;
             subst
                 .value_map
                 .insert(*f, ValueTy::Con(c.clone(), *co, extra));

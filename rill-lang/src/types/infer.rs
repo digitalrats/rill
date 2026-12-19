@@ -7,8 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::ty::{
-    ArrowTy, Block, DataInfo, Kind, ModuleId, NameSpace, Scheme, SchemeState, Subst, TypeEntry,
-    TypeEnv, TypeVarId, ValueDecl, ValueTy,
+    ArrowTy, Block, DataInfo, Kind, ModuleId, NameSpace, PolyTy, Scheme, SchemeState, Subst,
+    TypeEntry, TypeEnv, TypeVarId, ValueDecl, ValueTy,
 };
 use super::unify::unify_value;
 use crate::ast::{Decl, Expr, MatchArm, Module, Param, Pattern};
@@ -1353,6 +1353,27 @@ fn apply_args_curried(
                 }
             }
         }
+        // A `Forall` parameter is checked by the expected-type hook (which
+        // skolemizes the forall, gives its constraints, and checks the
+        // argument against the body). Its resulting type is the argument's own
+        // `Forall` (or, for an expression whose type unified to the body, the
+        // skolemized form); check it against the parameter.
+        let resolved_pt = ctx.subst.resolve_value(pt);
+        if matches!(resolved_pt, ValueTy::Forall(_)) {
+            // The expected-type hook skolemizes the forall, gives its
+            // constraints, checks the argument under the body and runs the
+            // residual-entailment check — that IS the subsumption check. The
+            // returned type is the argument's original `Forall`; compare the
+            // two polytypes structurally (alpha-equivalence) so a mismatch in
+            // the body is still reported.
+            let at =
+                infer_method_value_vty_expected(ctx, a, "argument", Some(resolved_pt.clone()))?;
+            unify_value(&ctx.env, &at, &resolved_pt, &mut ctx.subst, a.span())?;
+            if let Expr::IntegerLit(..) | Expr::FractionalLit(..) = a {
+                record_literal_instance(ctx, a.span());
+            }
+            continue;
+        }
         let at = infer_method_value_vty_expected(ctx, a, "argument", Some(pt.clone()))?;
         // A LITERAL argument's class variable is its `fromInteger` /
         // `fromRational` target, and this unification just decided it. Record
@@ -1373,6 +1394,14 @@ fn apply_args_curried(
         // argument's own type is the LEFT operand so the diagnostic reads
         // "cannot unify value type Double with Int" — the mismatch's subject
         // first, as every routed site reported it.
+        // An ACTUAL `Forall` passed to a non-forall parameter is instantiated
+        // at the use before the check (`id` / a polymorphic local where a
+        // monomorphic function is expected).
+        let at_resolved = ctx.subst.resolve_value(&at);
+        let at = match at_resolved {
+            ValueTy::Forall(p) => instantiate_forall(ctx, &p, a.span()),
+            other => other,
+        };
         unify_value(&ctx.env, &at, pt, &mut ctx.subst, a.span())?;
     }
     // A partial application keeps the remaining parameters as a function value
@@ -1986,35 +2015,60 @@ pub(crate) fn data_field_vty_scoped(
     free: &mut Vec<String>,
     owner: crate::types::ty::ModuleId,
 ) -> ValueTy {
+    data_field_vty_binders(env, tyvars, te, free, owner, &HashMap::new())
+}
+
+/// [`data_field_vty_scoped`] with the lexical overlay of enclosing `forall`
+/// binders (name -> value-type id).
+fn data_field_vty_binders(
+    env: &TypeEnv,
+    tyvars: &[String],
+    te: &crate::ast::TypeExpr,
+    free: &mut Vec<String>,
+    owner: crate::types::ty::ModuleId,
+    binders: &HashMap<String, ValueTy>,
+) -> ValueTy {
     // A REAL SCOPE ALWAYS. The unscoped form never filled a parameterised
     // type's arguments — `Con(Tuple2, [])` — which is the measured defect.
     let resolve = |n: &str| -> Option<ValueTy> { env.vty_of_name_in(n, owner) };
     match te {
-        crate::ast::TypeExpr::TName(n) => match tyvars.iter().position(|t| t == n) {
-            Some(k) => ValueTy::Var((k + 1) as u32),
-            None => match resolve(n) {
-                Some(t) => t,
-                // An unbound name is a free type variable: give it the next
-                // placeholder position after the declaration's own parameters.
-                None => {
-                    let idx = match free.iter().position(|f| f == n) {
-                        Some(i) => i,
-                        None => {
-                            free.push(n.clone());
-                            free.len() - 1
-                        }
-                    };
-                    ValueTy::Var((tyvars.len() + 1 + idx) as u32)
-                }
-            },
-        },
+        crate::ast::TypeExpr::TName(n) => {
+            if let Some(t) = binders.get(n) {
+                return t.clone();
+            }
+            match tyvars.iter().position(|t| t == n) {
+                Some(k) => ValueTy::Var((k + 1) as u32),
+                None => match resolve(n) {
+                    Some(t) => t,
+                    // An unbound name is a free type variable: give it the next
+                    // placeholder position after the declaration's own parameters.
+                    None => {
+                        let idx = match free.iter().position(|f| f == n) {
+                            Some(i) => i,
+                            None => {
+                                free.push(n.clone());
+                                free.len() - 1
+                            }
+                        };
+                        ValueTy::Var((tyvars.len() + 1 + idx) as u32)
+                    }
+                },
+            }
+        }
         crate::ast::TypeExpr::TApp(head, args) => {
+            if let Some(ValueTy::Var(id)) | Some(ValueTy::TyConVar(id)) = binders.get(head) {
+                let vargs: Vec<ValueTy> = args
+                    .iter()
+                    .map(|a| data_field_vty_binders(env, tyvars, a, free, owner, binders))
+                    .collect();
+                return ValueTy::TyConApp(*id, vargs);
+            }
             // A synonym HEAD expands to its target (`type L = List` makes
             // `L Int` mean `List Int`), so both spellings denote one type.
             let (head, args) = env.expand_alias_head(head, args.clone());
             let vargs: Vec<ValueTy> = args
                 .iter()
-                .map(|a| data_field_vty_scoped(env, tyvars, a, free, owner))
+                .map(|a| data_field_vty_binders(env, tyvars, a, free, owner, binders))
                 .collect();
             // A type PARAMETER applied as a constructor (`m b` in
             // `data K m a b`) becomes a type-constructor application whose head
@@ -2026,18 +2080,50 @@ pub(crate) fn data_field_vty_scoped(
             }
         }
         crate::ast::TypeExpr::TFunc(args, ret) => {
-            let mut ty = data_field_vty_scoped(env, tyvars, ret, free, owner);
+            let mut ty = data_field_vty_binders(env, tyvars, ret, free, owner, binders);
             for a in args.iter().rev() {
-                let arg = data_field_vty_scoped(env, tyvars, a, free, owner);
+                let arg = data_field_vty_binders(env, tyvars, a, free, owner, binders);
                 ty = ValueTy::thunk(arg, ty);
             }
             ty
         }
-        crate::ast::TypeExpr::TForall(_, inner) => {
-            data_field_vty_scoped(env, tyvars, inner, free, owner)
+        crate::ast::TypeExpr::TForall(bound, inner) => {
+            // A direct forall field type is a `ValueTy::Forall`. Bound ids sit
+            // above the declaration's parameter/free placeholders (`Var(1..)`)
+            // so they cannot collide with field parameters.
+            let base = 1024u32;
+            let mut vars = Vec::with_capacity(bound.len());
+            let mut inner_binders = binders.clone();
+            for (i, name) in bound.iter().enumerate() {
+                let id = base + i as u32;
+                vars.push((id, name.clone()));
+                inner_binders.insert(name.clone(), ValueTy::Var(id));
+            }
+            let (constraints, body_te) = match inner.as_ref() {
+                crate::ast::TypeExpr::TConstrained(cs, body) => {
+                    let cons = cs
+                        .iter()
+                        .filter_map(|(class, name)| match inner_binders.get(name) {
+                            Some(ValueTy::Var(id)) | Some(ValueTy::TyConVar(id)) => {
+                                Some((class.clone(), *id))
+                            }
+                            Some(ValueTy::TyConApp(id, _)) => Some((class.clone(), *id)),
+                            _ => None,
+                        })
+                        .collect();
+                    (cons, body.as_ref())
+                }
+                other => (Vec::new(), other),
+            };
+            let body = data_field_vty_binders(env, tyvars, body_te, free, owner, &inner_binders);
+            ValueTy::Forall(Box::new(PolyTy {
+                vars,
+                constraints,
+                body,
+            }))
         }
         crate::ast::TypeExpr::TConstrained(_, inner) => {
-            data_field_vty_scoped(env, tyvars, inner, free, owner)
+            data_field_vty_binders(env, tyvars, inner, free, owner, binders)
         }
     }
 }
@@ -3414,8 +3500,60 @@ fn conv(
             }
             ty
         }
-        crate::ast::TypeExpr::TForall(_, inner) => {
-            conv(env, from, class_var, class_var_subst, vars, fresh, inner)
+        crate::ast::TypeExpr::TForall(bound, inner) => {
+            // A NESTED forall is a polytype: fresh bound ids from `fresh`, an
+            // alpha-renaming overlay in `vars`, and a directly-following class
+            // context (whose constraints may name an OUTER binder too) recorded
+            // on the polytype. Inner binders shadow outer names of the same
+            // spelling (Haskell 2010 scoping).
+            let mut inner_vars = vars.clone();
+            let mut poly_vars: Vec<(TypeVarId, String)> = Vec::with_capacity(bound.len());
+            for name in bound {
+                let id = match fresh() {
+                    ValueTy::Var(id) | ValueTy::TyConVar(id) => id,
+                    other => unreachable!("fresh() yields a variable, got {other:?}"),
+                };
+                inner_vars.insert(name.clone(), ValueTy::Var(id));
+                poly_vars.push((id, name.clone()));
+            }
+            let (constraints, body_te) = match inner.as_ref() {
+                crate::ast::TypeExpr::TConstrained(cs, body) => {
+                    let cons = cs
+                        .iter()
+                        .filter_map(|(class, v)| match inner_vars.get(v) {
+                            Some(ValueTy::Var(id)) | Some(ValueTy::TyConVar(id)) => {
+                                Some((class.clone(), *id))
+                            }
+                            Some(ValueTy::TyConApp(id, _)) => Some((class.clone(), *id)),
+                            _ => None,
+                        })
+                        .collect();
+                    (cons, body.as_ref())
+                }
+                other => (Vec::new(), other),
+            };
+            let body = conv(
+                env,
+                from,
+                class_var,
+                class_var_subst,
+                &mut inner_vars,
+                fresh,
+                body_te,
+            );
+            // Free signature variables first met inside the body must still be
+            // shared with the enclosing signature (`a` in `a -> (forall b. a ->
+            // b)`); the shadowing binder names themselves stay out of `vars`.
+            for (name, ty) in inner_vars.iter() {
+                if !bound.iter().any(|b| b == name) && !vars.contains_key(name) {
+                    vars.insert(name.clone(), ty.clone());
+                }
+            }
+            ValueTy::Forall(Box::new(PolyTy {
+                vars: poly_vars,
+                constraints,
+                body,
+            }))
         }
         crate::ast::TypeExpr::TConstrained(_, inner) => {
             conv(env, from, class_var, class_var_subst, vars, fresh, inner)
@@ -3499,6 +3637,14 @@ fn freshen_placeholders(
                 .map(|x| freshen_placeholders(x, bindings, fresh))
                 .collect(),
         ),
+        ValueTy::Forall(p) => {
+            // Bound ids are the polytype's own, not the shape's placeholders.
+            ValueTy::Forall(Box::new(PolyTy {
+                vars: p.vars.clone(),
+                constraints: p.constraints.clone(),
+                body: freshen_placeholders(&p.body, bindings, fresh),
+            }))
+        }
         other => other.clone(),
     }
 }
@@ -4526,6 +4672,10 @@ fn inferred_scheme_constraints(ctx: &Ctx, declared: &[TypeVarId]) -> Vec<(String
 /// context wrappers are transparent, so `C v => a -> b` and `forall v. a -> b`
 /// both answer their `(argument types, result type)`. A signature that is not a
 /// function type (a nullary definition) has no arguments and is its own result.
+///
+/// A synonym at the signature root that expands to a `forall` is NOT stripped
+/// here (the function has no environment); the scheme converters expand such a
+/// root before splitting it with [`signature_root_after_alias`].
 pub(crate) fn sig_func_parts(
     sig: &crate::ast::TypeExpr,
 ) -> (&[crate::ast::TypeExpr], &crate::ast::TypeExpr) {
@@ -4536,6 +4686,23 @@ pub(crate) fn sig_func_parts(
         crate::ast::TypeExpr::TFunc(args, ret) => (args, ret),
         other => (&[], other),
     }
+}
+
+/// Expand a synonym at the root of a signature (in `from`'s scope) so its
+/// outer `forall`/context prefix is visible to [`sig_func_parts`] and the
+/// scheme builders. Returns the original expression when it is not a synonym
+/// that expands to a `forall`.
+pub(crate) fn signature_root_expanded(
+    env: &TypeEnv,
+    from: ModuleId,
+    sig: &crate::ast::TypeExpr,
+) -> crate::ast::TypeExpr {
+    if let crate::ast::TypeExpr::TName(n) = sig {
+        if let Some(expanded) = env.alias_expands_to_forall(n, from) {
+            return expanded;
+        }
+    }
+    sig.clone()
 }
 
 /// A definition signature converted to value types: the parameter types, the
@@ -4564,7 +4731,10 @@ fn decl_sig_tys_conv(
     sig: &crate::ast::TypeExpr,
     mut fresh: impl FnMut() -> ValueTy,
 ) -> Result<DefSigTys, CompileError> {
-    let (arg_tes, ret_te) = sig_func_parts(sig);
+    // A root synonym that expands to a forall becomes the signature's outer
+    // quantifier, exactly as the spelled-out `forall` would.
+    let expanded = signature_root_expanded(env, from, sig);
+    let (arg_tes, ret_te) = sig_func_parts(&expanded);
     for part in arg_tes.iter().chain(std::iter::once(ret_te)) {
         env.check_type_kind(part, Span::new(0, 0))?;
     }
@@ -6156,6 +6326,15 @@ fn builtin_sig_vty(
             Some(nest_thunk(&targs?, r))
         }
         TypeExpr::TForall(bound, inner) => {
+            // A builtin signature's forall is an outer/implicit quantifier
+            // when it appears at the root or direct under an arrow spine:
+            // every bound name gets one variable per spelling, shared across
+            // the whole signature. A `Constrained` directly under the forall
+            // is transparent here (builtin signatures are unconstrained in
+            // the value-type layer today). The `runST`/`runSTArray` nested
+            // `forall s.` is converted by the builtin-signature instantiation
+            // in `infer_apply_impl_scoped`, which builds a `ValueTy::Forall`
+            // for a nested binder.
             for b in bound {
                 seen.entry(b.clone()).or_insert_with(|| {
                     let v = vars.len() as TypeVarId;
@@ -8627,7 +8806,7 @@ fn default_residuals(
 fn contains_unresolved(t: &ValueTy, subst: &Subst) -> bool {
     let t = subst.resolve_value(t);
     match &t {
-        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => true,
+        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) | ValueTy::Forall(_) => true,
         ValueTy::Con(_, _, args) => args.iter().any(|a| contains_unresolved(a, subst)),
         ValueTy::Thunk(a, r) => contains_unresolved(a, subst) || contains_unresolved(r, subst),
         _ => false,
@@ -9034,6 +9213,18 @@ fn value_free_vars_into(t: &ValueTy, subst: &Subst, acc: &mut Vec<TypeVarId>) {
                 value_free_vars_into(x, subst, acc);
             }
         }
+        ValueTy::Forall(p) => {
+            // A polytype's bound variables are NOT free in it; its body's
+            // other free variables are (a nested forall body may mention an
+            // outer signature variable).
+            let mut inner: Vec<TypeVarId> = Vec::new();
+            value_free_vars_into(&p.body, subst, &mut inner);
+            for v in inner {
+                if !p.vars.iter().any(|(b, _)| *b == v) && !acc.contains(&v) {
+                    acc.push(v);
+                }
+            }
+        }
         // A buffer's element carries free variables too.
         _ => {}
     }
@@ -9064,6 +9255,29 @@ fn value_instantiate(t: &ValueTy, fresh: &HashMap<TypeVarId, TypeVarId>) -> Valu
         ValueTy::Con(name, owner, a) => {
             let a = a.iter().map(|x| value_instantiate(x, fresh)).collect();
             ValueTy::Con(name.clone(), *owner, a)
+        }
+        ValueTy::Forall(p) => {
+            // A polytype's own bound ids are NOT scheme-quantified variables:
+            // keep them bound (fresh ids for the body's free occurrences of
+            // scheme variables only). Constraints over free scheme variables
+            // are renamed too.
+            let bound: HashSet<TypeVarId> = p.vars.iter().map(|(v, _)| *v).collect();
+            let inner_fresh: HashMap<TypeVarId, TypeVarId> = fresh
+                .iter()
+                .filter(|(k, _)| !bound.contains(k))
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            let body = value_instantiate(&p.body, &inner_fresh);
+            let constraints = p
+                .constraints
+                .iter()
+                .map(|(c, v)| (c.clone(), inner_fresh.get(v).copied().unwrap_or(*v)))
+                .collect();
+            ValueTy::Forall(Box::new(PolyTy {
+                vars: p.vars.clone(),
+                constraints,
+                body,
+            }))
         }
         _ => t.clone(),
     }
@@ -9709,6 +9923,260 @@ fn infer_literal(
 /// survives because its question is NOT "what is the type of this expression"
 /// — it is "which declaration", "which class instance", or "what is this
 /// literal".
+/// Instantiate a `Forall` polytype at a USE site: fresh flexible metas for the
+/// binders, its constraints pushed as residuals, and its body returned.
+fn instantiate_forall(ctx: &mut Ctx, p: &PolyTy, span: Span) -> ValueTy {
+    let mut repl: HashMap<TypeVarId, ValueTy> = HashMap::new();
+    let mut vars: Vec<(TypeVarId, String)> = Vec::with_capacity(p.vars.len());
+    for (id, name) in &p.vars {
+        let fresh = ctx.fresh_id();
+        repl.insert(*id, ValueTy::Var(fresh));
+        vars.push((fresh, name.clone()));
+    }
+    let body = subst_bound_vars(&p.body, &repl);
+    for (class, v) in &p.constraints {
+        if let Some(ValueTy::Var(id)) = repl.get(v) {
+            ctx.residual.push(Residual {
+                class: class.clone(),
+                var: *id,
+                span,
+                literal: false,
+                from: None,
+            });
+        }
+    }
+    body
+}
+
+/// Replace bound type variables in a polytype body with `repl` (a nested
+/// forall that rebinds an id shadows the outer substitution).
+fn subst_bound_vars(ty: &ValueTy, repl: &HashMap<TypeVarId, ValueTy>) -> ValueTy {
+    match ty {
+        ValueTy::Var(v) | ValueTy::TyConVar(v) => {
+            repl.get(v).cloned().unwrap_or_else(|| ty.clone())
+        }
+        ValueTy::TyConApp(f, args) => {
+            let head = repl
+                .get(f)
+                .cloned()
+                .unwrap_or_else(|| ValueTy::TyConVar(*f));
+            let args: Vec<ValueTy> = args.iter().map(|a| subst_bound_vars(a, repl)).collect();
+            match head {
+                ValueTy::Var(id) | ValueTy::TyConVar(id) => ValueTy::TyConApp(id, args),
+                ValueTy::Con(sym, owner, pre) => {
+                    let mut all = pre;
+                    all.extend(args);
+                    ValueTy::Con(sym, owner, all)
+                }
+                other => ValueTy::TyConApp(0, vec![other]),
+            }
+        }
+        ValueTy::Thunk(a, r) => {
+            ValueTy::thunk(subst_bound_vars(a, repl), subst_bound_vars(r, repl))
+        }
+        ValueTy::Con(n, owner, args) => ValueTy::Con(
+            *n,
+            *owner,
+            args.iter().map(|a| subst_bound_vars(a, repl)).collect(),
+        ),
+        ValueTy::Forall(p) => {
+            let mut inner = repl.clone();
+            for (id, _) in &p.vars {
+                inner.remove(id);
+            }
+            ValueTy::Forall(Box::new(PolyTy {
+                vars: p.vars.clone(),
+                constraints: p
+                    .constraints
+                    .iter()
+                    .map(|(c, v)| {
+                        let v2 = match inner.get(v) {
+                            Some(ValueTy::Var(id)) | Some(ValueTy::TyConVar(id)) => *id,
+                            _ => *v,
+                        };
+                        (c.clone(), v2)
+                    })
+                    .collect(),
+                body: subst_bound_vars(&p.body, &inner),
+            }))
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// Check the inner expression `e` against a `Forall` expectation: skolemize
+/// the polytype, type the expression under its body, check the result against
+/// the body, and verify the scope's residual demands against the forall's
+/// givens. The expression's type is reported as the original `Forall`.
+fn infer_against_forall(
+    ctx: &mut Ctx,
+    e: &Expr,
+    p: &PolyTy,
+    span: Span,
+) -> Result<ArrowTy, CompileError> {
+    let mark = ctx.fresh_id();
+    let level = ctx.subst.skolem_scopes.len() + 1;
+    let names: Vec<String> = p.vars.iter().map(|(_, n)| n.clone()).collect();
+    // Spell the whole checked polytype including its context (`forall a. Eq a
+    // => a -> Bool`) so diagnostics name the expected type as written.
+    let ctx_constraints: Vec<String> = p
+        .constraints
+        .iter()
+        .map(|(class, v)| {
+            let name = p
+                .vars
+                .iter()
+                .find(|(id, _)| id == v)
+                .map(|(_, n)| n.clone())
+                .or_else(|| ctx.subst.rigid_name.get(v).map(|(_, n)| n.clone()))
+                .unwrap_or_else(|| "*".to_string());
+            format!("{class} {name}")
+        })
+        .collect();
+    let ctx_label = if ctx_constraints.is_empty() {
+        format!(
+            "the type expected by the context: forall {}. {}",
+            names.join(" "),
+            ctx.env.type_spelling(&p.body)
+        )
+    } else {
+        format!(
+            "the type expected by the context: forall {}. {} => {}",
+            names.join(" "),
+            ctx_constraints.join(", "),
+            ctx.env.type_spelling(&p.body)
+        )
+    };
+    let mut repl: HashMap<TypeVarId, ValueTy> = HashMap::new();
+    let mut skolems: Vec<(TypeVarId, String)> = Vec::new();
+    for (id, name) in &p.vars {
+        let sk = ctx.fresh_id();
+        repl.insert(*id, ValueTy::Var(sk));
+        skolems.push((sk, name.clone()));
+    }
+    let body = subst_bound_vars(&p.body, &repl);
+    // Instantiate constraints through the skolem map (a constraint over an
+    // outer binder stays on that binder's id).
+    let constraints: Vec<(String, TypeVarId)> = p
+        .constraints
+        .iter()
+        .map(|(class, v)| {
+            let id = match repl.get(v) {
+                Some(ValueTy::Var(sk)) | Some(ValueTy::TyConVar(sk)) => *sk,
+                _ => *v,
+            };
+            (class.clone(), id)
+        })
+        .collect();
+    let scope = crate::types::ty::SkolemScope {
+        mark,
+        skolems: skolems.clone(),
+        level,
+    };
+    let saved_scopes = ctx.subst.skolem_scopes.clone();
+    let saved_names = ctx.subst.skolem_name.clone();
+    let saved_given = ctx.given.clone();
+    let residual_mark = ctx.residual.len();
+    ctx.subst.skolem_scopes.push(scope.clone());
+    for (sk, name) in &skolems {
+        ctx.subst
+            .skolem_name
+            .insert(*sk, (name.clone(), ctx_label.clone()));
+    }
+    for (class, sk) in &constraints {
+        let name = skolems
+            .iter()
+            .find(|(id, _)| id == sk)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_default();
+        ctx.given.push(GivenVar {
+            class: class.clone(),
+            name,
+            ty: ValueTy::Var(*sk),
+            id: Some(*sk),
+        });
+    }
+    let inner = infer_expr_expected(ctx, e, Some(body.clone()));
+    let checked = match inner {
+        Ok(t) => check_type_against(ctx, &t.vty, &body, span).map(|_| t),
+        Err(err) => Err(err),
+    };
+    // Residuals created in this scope that sit on one of its skolems must be
+    // entailed by the active givens (this forall's constraints); entailed ones
+    // are discharged, unentailed ones are reported at the rigid variable.
+    // Residuals on flexible metas / outer variables stay for the normal stages.
+    let mut unentailed: Option<(String, TypeVarId)> = None;
+    if checked.is_ok() {
+        let mut kept = Vec::new();
+        let body_residuals: Vec<Residual> = ctx.residual.drain(residual_mark..).collect();
+        for r in body_residuals {
+            let resolved = ctx.subst.resolve_value(&ValueTy::Var(r.var));
+            let sk = match &resolved {
+                ValueTy::Var(v) | ValueTy::TyConVar(v) => Some(*v),
+                ValueTy::TyConApp(v, _) => Some(*v),
+                _ => None,
+            };
+            let Some(sk) = sk else {
+                kept.push(r);
+                continue;
+            };
+            if !skolems.iter().any(|(id, _)| *id == sk) {
+                kept.push(r);
+                continue;
+            }
+            let witnessed = ctx
+                .given
+                .iter()
+                .any(|g| g.id == Some(sk) && ctx.env.entails(&g.class, &r.class, ctx.module));
+            if witnessed {
+                continue;
+            }
+            if unentailed.is_none() {
+                unentailed = Some((r.class.clone(), sk));
+            }
+        }
+        ctx.residual.extend(kept);
+    }
+    // Restore the typing context unconditionally.
+    ctx.subst.skolem_scopes = saved_scopes;
+    ctx.subst.skolem_name = saved_names;
+    ctx.given = saved_given;
+    let checked = checked?;
+    if let Some((class, sk)) = unentailed {
+        let name = skolems
+            .iter()
+            .find(|(id, _)| *id == sk)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| "a".into());
+        return Err(CompileError::Type {
+            msg: format!(
+                "no witness for `{class}` at the rigid type variable `{name}` bound by \
+                 {ctx_label} (add `({class} {name})` to the context of the expected \
+                 polymorphic type)"
+            ),
+            span,
+        });
+    }
+    Ok(ArrowTy::value(ValueTy::Forall(Box::new(p.clone()))))
+}
+
+/// Check that an expression's type `actual` inhabits `expected` (a type with
+/// no top-level `Forall`, already skolemized if it came from one). An `actual`
+/// that is itself a `Forall` is instantiated at the use before unifying.
+fn check_type_against(
+    ctx: &mut Ctx,
+    actual: &ValueTy,
+    expected: &ValueTy,
+    span: Span,
+) -> Result<(), CompileError> {
+    let actual = ctx.subst.resolve_value(actual);
+    let actual = match actual {
+        ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
+        other => other,
+    };
+    unify_value(&ctx.env, &actual, expected, &mut ctx.subst, span)
+}
+
 fn infer_expr_expected(
     ctx: &mut Ctx,
     e: &Expr,
@@ -9719,7 +10187,31 @@ fn infer_expr_expected(
     // into wrapper + `_inner` did exactly that while the `do` trampoline was
     // being built — the continuation was inferred through `_inner` and every
     // expression inside it lost its `span -> type` entry).
+    //
+    // HIGHER-RANK EXPECTATION: an expected type that resolves to a `Forall` is
+    // checked by SKOLEMIZING its binders (rigid variables at a new scope
+    // level), giving its constraints as GIVEN witnesses, and typing the
+    // expression under the resulting body type. After the expression is typed
+    // its type is checked against the body, the scope's residual demands are
+    // checked against the givens, and the expression's own type is reported as
+    // the original `Forall` (so a checked lambda/value keeps its polymorphic
+    // type for later uses and for `value_tys`).
     let span = e.span();
+    if let Some(exp) = expected.as_ref() {
+        let resolved = ctx.subst.resolve_value(exp);
+        if let ValueTy::Forall(p) = resolved {
+            let result = infer_against_forall(ctx, e, &p, span);
+            if let Ok(ref t) = result {
+                if t.arity_in() == 0 && t.arity_out() == 1 {
+                    if !ctx.literal_vars.contains_key(&(span.start, span.end)) {
+                        ctx.value_tys
+                            .insert((span.start, span.end), ValueTy::Forall(p.clone()));
+                    }
+                }
+            }
+            return result;
+        }
+    }
     let ty = match e {
         // `do` never reaches this pass: the desugaring pass eliminates it. The
         // arm is unreachable-by-construction and says so rather than silently
@@ -11851,7 +12343,17 @@ fn instantiate_builtin_sig_vty(
     // The THIRD path: `builtin_sigs` are assembled in Rust, so they never pass
     // the program-level walk. Guarded with the same single rule.
     ctx.env.check_type_kind(te, Span::new(0, 0))?;
-    instantiate_builtin_sig_vty_inner(ctx, te, vars)
+    // The signature's OUTERMOST forall is the scheme's quantifier: instantiate
+    // it with fresh inference variables (one per binder, shared via `vars`).
+    // Only a forall NESTED inside the type is a `ValueTy::Forall` polytype.
+    let mut cur = te;
+    while let crate::ast::TypeExpr::TForall(bound, inner) = cur {
+        for n in bound {
+            vars.entry(n.clone()).or_insert_with(|| ctx.fresh_vty());
+        }
+        cur = inner;
+    }
+    instantiate_builtin_sig_vty_inner(ctx, cur, vars)
 }
 
 /// [`instantiate_builtin_sig_vty`] without the kind guard — the recursion body.
@@ -11908,15 +12410,44 @@ fn instantiate_builtin_sig_vty_inner(
             ))
         }
         TypeExpr::TForall(bound, inner) => {
-            // REUSE the hoisted binder (see `hoist_forall_binders`): rebinding
-            // here would give the quantified variable a second, unrelated
-            // inference variable and silently sever it from the occurrences
-            // instantiated BEFORE this point — the region phantom would then
-            // not link `STRef s a ->` to `ST s a`.
-            for n in bound {
-                vars.entry(n.clone()).or_insert_with(|| ctx.fresh_vty());
+            // A NESTED forall in a builtin signature is a polytype (the
+            // signature's outermost forall is handled by the scheme builder /
+            // call instantiation). Fresh per-call variables for its binders,
+            // kept out of the caller's `vars` map.
+            let mut inner_vars = vars.clone();
+            let mut poly_vars: Vec<(TypeVarId, String)> = Vec::with_capacity(bound.len());
+            for name in bound {
+                let v = ctx.fresh_id();
+                inner_vars.insert(name.clone(), ValueTy::Var(v));
+                poly_vars.push((v, name.clone()));
             }
-            instantiate_builtin_sig_vty_inner(ctx, inner, vars)
+            let (constraints, body_te) = match inner.as_ref() {
+                TypeExpr::TConstrained(cs, body) => {
+                    let cons = cs
+                        .iter()
+                        .filter_map(|(class, vname)| match inner_vars.get(vname) {
+                            Some(ValueTy::Var(id)) | Some(ValueTy::TyConVar(id)) => {
+                                Some((class.clone(), *id))
+                            }
+                            Some(ValueTy::TyConApp(id, _)) => Some((class.clone(), *id)),
+                            _ => None,
+                        })
+                        .collect();
+                    (cons, body.as_ref())
+                }
+                other => (Vec::new(), other),
+            };
+            let body = instantiate_builtin_sig_vty_inner(ctx, body_te, &mut inner_vars)?;
+            for (name, ty) in inner_vars.iter() {
+                if !bound.iter().any(|b| b == name) && !vars.contains_key(name) {
+                    vars.insert(name.clone(), ty.clone());
+                }
+            }
+            Ok(ValueTy::Forall(Box::new(PolyTy {
+                vars: poly_vars,
+                constraints,
+                body,
+            })))
         }
         // The class context is not enforced yet; the value type is the body's.
         TypeExpr::TConstrained(_, inner) => instantiate_builtin_sig_vty_inner(ctx, inner, vars),
@@ -12123,6 +12654,13 @@ fn infer_apply_expr(
         });
     }
     let cty = ct.vty.clone();
+    // A `Forall`-typed callee (a parameter `g :: forall a. a -> a`, a
+    // polymorphic local, a data-field projection) is instantiated at the use
+    // before its arrow spine is read.
+    let cty = match ctx.subst.resolve_value(&cty) {
+        ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
+        other => other,
+    };
     let (arg_tys, ret_tys) = match ctx.subst.resolve_value(&cty) {
         // A function value is a curried NEST of single-argument thunks
         // (`\a -> \b -> …`), so its total arity comes from flattening.
@@ -12213,6 +12751,9 @@ fn is_concrete_vty(t: &ValueTy) -> bool {
             false
         }
         ValueTy::Dict(_) => false,
+        // A polytype is not a concrete data type: it must be instantiated
+        // before an instance can be named.
+        ValueTy::Forall(_) => false,
         ValueTy::Con(_, _, args) => args.iter().all(is_concrete_vty),
         _ => true,
     }
@@ -12621,6 +13162,14 @@ fn infer_apply_impl_scoped(
         // through the `monad` chain) to this region.
         let body_vty = bt.vty.clone();
         let resolved_body = ctx.subst.resolve_value(&body_vty);
+        // A body whose result is a `Forall` (e.g. `newListArray :: ... ->
+        // forall s. ST s (STArray s i e)`) is instantiated before its shape is
+        // read; the legacy ST branch is removed in Task 3, which makes this an
+        // ordinary expected-`Forall` check in the caller's argument position.
+        let resolved_body = match resolved_body {
+            ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
+            other => other,
+        };
         // The argument MUST be `ST s a`: that is what the signature says
         // (`(forall s. ST s a) -> a`), and GHC 9.10.3 rejects anything else
         // ("Couldn't match expected type 'ST s a0' with actual type 'Double'").
@@ -14637,6 +15186,13 @@ fn infer_apply_impl_scoped(
         if local.arity_out() == 1 {
             let lty = &local.vty;
             let resolved = ctx.subst.resolve_value(lty);
+            // A `Forall`-typed local (`g :: forall a. a -> a` from a rank-2
+            // parameter) is instantiated at THIS use before its arrow spine is
+            // read.
+            let resolved = match resolved {
+                ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
+                other => other,
+            };
             // A resolved function value is a curried NEST of single-argument
             // thunks (`\a -> \b -> …`), so its total arity comes from
             // flattening the chain. An unresolved parameter (a `Var`) is bound
@@ -15018,16 +15574,15 @@ fn infer_apply_impl_scoped(
     }
     let mut cur = callee;
     for (step, arg) in args.iter().enumerate() {
-        // THE CURRENT PARAMETER IS THE ARGUMENT'S EXPECTATION (§4.3.3).
-        //
-        // Each step applies one argument to the parameter of the arrow in hand.
-        // Typing the argument with NO expectation left the literal to default
-        // (`[10.0]` came out `[Integer]`, MEASURED), while a parameter type is
-        // exactly what §6.4.1's `fromInteger` and a list literal's element type
-        // are decided by — the same expectation `apply_args_curried` threads
-        // through a primitive's declared signature.
-        //
-        let expected_param = match ctx.subst.resolve_value(&cur.vty) {
+        // A `Forall`-typed callee is INSTANTIATED at this use before its arrow
+        // spine is read (`g : forall a. a -> a`, a field projection, or a
+        // curried result `Int -> forall a. a -> a`).
+        let resolved_cur = ctx.subst.resolve_value(&cur.vty);
+        let step_cur = match resolved_cur {
+            ValueTy::Forall(p) => ArrowTy::value(instantiate_forall(ctx, &p, arg.span())),
+            other => ArrowTy::value(other),
+        };
+        let expected_param = match ctx.subst.resolve_value(&step_cur.vty) {
             ValueTy::Thunk(param, _) => Some(param.as_ref().clone()),
             _ => None,
         };
@@ -15038,7 +15593,7 @@ fn infer_apply_impl_scoped(
         } else {
             format!("`{name}` applied to {} argument(s)", step)
         };
-        cur = apply_one(ctx, &cur, &at, &what, arg.span())?;
+        cur = apply_one(ctx, &step_cur, &at, &what, arg.span())?;
     }
     Ok(cur)
 }
@@ -15205,7 +15760,11 @@ fn check_def_call_args(
 /// position (`sum2 (Tuple2 { first: 1, … })`) and reject a program that the
 /// `Num`-polymorphic reading accepts, so plain inference comes first.
 fn infer_argument_ty(ctx: &mut Ctx, e: &Expr, formal: &ValueTy) -> Result<ValueTy, CompileError> {
-    if matches!(formal, ValueTy::Thunk(..)) {
+    // A `Thunk` or `Forall` formal is checked WITH the formal as expectation:
+    // for a `Forall` that is the skolemizing hook, whose failure IS the real
+    // diagnostic (falling back to bare inference would swallow it and report a
+    // pointless mismatch between the bare type and the polytype).
+    if matches!(formal, ValueTy::Thunk(..) | ValueTy::Forall(_)) {
         return infer_method_value_vty_expected(ctx, e, "argument", Some(formal.clone()));
     }
     // A RESULT-DIRECTED method in argument position (`arr f`, `pure x`,
@@ -15240,9 +15799,27 @@ fn apply_one(
     name: &str,
     span: Span,
 ) -> Result<ArrowTy, CompileError> {
-    match ctx.subst.resolve_value(&callee.vty) {
+    // A `Forall`-typed callee is instantiated at the use before its arrow is
+    // read (`(\x -> x) :: forall a. a -> a` applied to an argument).
+    let resolved_callee = ctx.subst.resolve_value(&callee.vty);
+    let callee_vty = match resolved_callee {
+        ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
+        other => other,
+    };
+    // An ACTUAL `Forall` passed to a monomorphic parameter is instantiated at
+    // the use.
+    let resolved_arg = ctx.subst.resolve_value(&arg.vty);
+    let arg_vty = match resolved_arg {
+        ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
+        other => other,
+    };
+    match callee_vty {
         ValueTy::Thunk(param, ret) => {
-            unify_value(&ctx.env, &arg.vty, param.as_ref(), &mut ctx.subst, span)?;
+            if matches!(ctx.subst.resolve_value(&param), ValueTy::Forall(_)) {
+                check_type_against(ctx, &arg_vty, &param, span)?;
+            } else {
+                unify_value(&ctx.env, &arg_vty, param.as_ref(), &mut ctx.subst, span)?;
+            }
             Ok(ArrowTy::value(ret.as_ref().clone()))
         }
         ValueTy::Var(_) => {
@@ -15250,12 +15827,12 @@ fn apply_one(
             let r = ctx.fresh_vty();
             unify_value(
                 &ctx.env,
-                &callee.vty,
+                &callee_vty,
                 &ValueTy::thunk(p.clone(), r.clone()),
                 &mut ctx.subst,
                 span,
             )?;
-            unify_value(&ctx.env, &arg.vty, &p, &mut ctx.subst, span)?;
+            check_type_against(ctx, &arg_vty, &p, span)?;
             Ok(ArrowTy::value(r))
         }
         _ => Err(CompileError::Type {

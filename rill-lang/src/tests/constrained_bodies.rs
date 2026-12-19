@@ -40,10 +40,12 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         // neither does BOTTOM: a never-returning expression may stand at any
         // type, which is exactly why it mentions none.
         ValueTy::Prim(_) | ValueTy::Dict(_) | ValueTy::Bottom => false,
-        // `String` is `[Char]`, an ordinary `Con` application: the `Con` arm above
-        // already folds its argument.
-        // The element is part of the buffer type, so a variable inside it is
-        // mentioned by the type.
+        // A polytype's bound variables are not free; a free variable in the
+        // body is mentioned.
+        ValueTy::Forall(p) => !p.vars.iter().any(|(b, _)| *b == id) && mentions_var(&p.body, id), // `String` is `[Char]`, an ordinary `Con` application: the `Con` arm above
+                                                                                                  // already folds its argument.
+                                                                                                  // The element is part of the buffer type, so a variable inside it is
+                                                                                                  // mentioned by the type.
     }
 }
 

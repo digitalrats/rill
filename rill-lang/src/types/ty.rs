@@ -161,6 +161,31 @@ pub enum ValueTy {
     /// `Dict` type exists to make explicit. Two `Dict`s unify exactly when
     /// their class names are equal; a `Dict` never unifies with a data type.
     Dict(Symbol),
+    /// A POLYMORPHIC TYPE — GHC's `forall a b. C a => T`, appearing INSIDE a
+    /// type (argument or result position, an annotation, a direct data/newtype
+    /// field, a synonym target). Outer signature quantification stays on
+    /// [`Scheme::vars`] and [`Scheme::constraints`]; this variant is the
+    /// nested forall that survives into the value type.
+    ///
+    /// Boxed so a `ValueTy` slot does not widen by the polytype's fields.
+    Forall(Box<PolyTy>),
+}
+
+/// One nested `forall` polytype: bound variables, the class constraints over
+/// them (and any outer binder they name), and the body.
+///
+/// `vars` is ordered so a constraint on an outer binder is listed after that
+/// binder (dependency order: `forall a b. Eq a => ...`). `constraints` names
+/// class and type-variable ids that are bound by this polytype or by an
+/// enclosing binder/scheme.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolyTy {
+    /// Bound variables, with their source names for diagnostics.
+    pub vars: Vec<(TypeVarId, String)>,
+    /// Class constraints of this forall, as `(class, type variable)`.
+    pub constraints: Vec<(String, TypeVarId)>,
+    /// The body the bound variables scope over.
+    pub body: ValueTy,
 }
 
 /// Whether `v` is the `Integer` type (`Con("Integer", [])`).
@@ -181,7 +206,7 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
         ValueTy::Var(_) | ValueTy::TyConVar(_) => true,
         ValueTy::TyConApp(_, args) => args.iter().all(is_comparable_vty),
         ValueTy::Con(_, _, args) => args.iter().all(is_comparable_vty),
-        ValueTy::Dict(_) => false,
+        ValueTy::Dict(_) | ValueTy::Forall(_) => false,
         _ => true,
     }
 }
@@ -503,6 +528,28 @@ pub struct Subst {
     /// may still be BOUND to a concrete type — that is instantiation, which is
     /// what a use site does.
     pub rigid_name: HashMap<TypeVarId, (String, String)>,
+    /// Active skolem scopes, outermost first. Each scope owns one rigid
+    /// variable per binder of a checked `forall`; `mark` is the first id
+    /// allocated inside the scope so `level_of(v)` counts the scopes whose
+    /// mark is at or below `v` (creation depth).
+    pub skolem_scopes: Vec<SkolemScope>,
+    /// Every active skolem variable: id -> `(name, context label)` used in
+    /// rigid-variable diagnostics.
+    pub skolem_name: HashMap<TypeVarId, (String, String)>,
+}
+
+/// One active checked `forall`: its first type-variable id and the rigid
+/// variables (with their source names and a context label such as
+/// `the type expected by the context: forall s. ...`) created inside it.
+#[derive(Debug, Clone)]
+pub struct SkolemScope {
+    /// The first type-variable id allocated inside this scope.
+    pub mark: TypeVarId,
+    /// Skolem variables created by this scope, in binder order.
+    pub skolems: Vec<(TypeVarId, String)>,
+    /// The forall's degree: `level` of a variable is the number of active
+    /// scopes it was created at or below.
+    pub level: usize,
 }
 
 // A SCALAR DECLARATION STATES ITS VALUE TYPE AND NOTHING ELSE.
@@ -2050,9 +2097,44 @@ fn substitute_tyvars_in(
             }
             ty
         }
-        TypeExpr::TForall(_, inner) | TypeExpr::TConstrained(_, inner) => {
-            substitute_tyvars_in(inner, tyvars, bound, env, owner)
+        TypeExpr::TForall(fvars, inner) => {
+            // A forall target (`newtype N = N (forall a. ...)`, data field):
+            // bound ids live above the shape placeholders and any bound
+            // arguments.
+            let base = 1024u32;
+            let mut vars = Vec::with_capacity(fvars.len());
+            let mut tyvars2: Vec<String> = tyvars.to_vec();
+            let mut bound2: Vec<ValueTy> = bound.to_vec();
+            for (i, name) in fvars.iter().enumerate() {
+                let id = base + i as u32;
+                vars.push((id, name.clone()));
+                tyvars2.push(name.clone());
+                bound2.push(ValueTy::Var(id));
+            }
+            let (constraints, body_te) = match inner.as_ref() {
+                TypeExpr::TConstrained(cs, body) => {
+                    let cons = cs
+                        .iter()
+                        .filter_map(|(class, v)| {
+                            tyvars2
+                                .iter()
+                                .position(|t| t == v)
+                                .filter(|k| *k >= tyvars.len())
+                                .map(|k| (class.clone(), vars[k - tyvars.len()].0))
+                        })
+                        .collect();
+                    (cons, body.as_ref())
+                }
+                other => (Vec::new(), other),
+            };
+            let body = substitute_tyvars_in(body_te, &tyvars2, &bound2, env, owner);
+            ValueTy::Forall(Box::new(PolyTy {
+                vars,
+                constraints,
+                body,
+            }))
         }
+        TypeExpr::TConstrained(_, inner) => substitute_tyvars_in(inner, tyvars, bound, env, owner),
     }
 }
 
@@ -2895,7 +2977,7 @@ show_list_join acc s =
 --  `foldl $fFoldableList`. `foldlOverList` states the same fold with the list
 --  in its SIGNATURE, so no instance has to be chosen; it is a workaround for
 --  that defect, not the intended spelling.
-show_list_render :: [a] -> String;
+show_list_render :: [String] -> String;
 show_list_render xs = "[" ++ (foldl show_list_join "" xs ++ "]");
 
 --  Haskell 2010 §6.3.3 / the Prelude: `class Show a where { showsPrec, show, … }`.
@@ -3518,7 +3600,7 @@ denominator r :: Ratio a -> a = r.__ratioDen;
 --  keyword). The Report's own signature: BOTH operands and the result are one
 --  `Integral` type, so `gcd (12 :: Int) 18` is `Int` and `gcd (12 ::
 --  Integer) 18` is `Integer` (GHC measures both).
-gcd a b :: Integral a => a -> a -> a = __gcd a b;
+gcd a b :: Integral a => a -> a -> a = fromInteger (__gcd (toInteger a) (toInteger b));
 
 --  `fromIntegral :: (Integral a, Num b) => a -> b` — Report §9's own
 --  definition, `fromInteger . toInteger`, so it needs no new machinery: both
@@ -4612,13 +4694,18 @@ ixmap b f a :: (Ix i, Ix j) => Tuple2 i i -> (i -> j) -> Array j e -> Array i e 
 --  The wrappers compute the flat offset with `Ix.index` on the handle's own
 --  bounds (`getBounds`) and then call the corresponding `…Flat` effect.
 
-newArray b e :: Ix i => Tuple2 i i -> e -> (forall s. ST s (STArray s i e)) = newArrayFlat b (rangeSize b) e;
+--  GHC's signatures quantify `s` ONCE over the whole arrow
+--  (`newArray :: Ix i => (i,i) -> e -> ST s (STArray s i e)`), so the region
+--  variable of the argument and of the result is the SAME `s` — an implicit
+--  signature variable here, not a nested `forall s.` (which would be a fresh
+--  rigid `s` per position and is rejected under the general rank-N rules).
+newArray b e :: Ix i => Tuple2 i i -> e -> ST s (STArray s i e) = newArrayFlat b (rangeSize b) e;
 
 --  Lenient, like `listArray`: a short list pads the tail with the shared lazy
 --  hole; a long list is silently truncated to `rangeSize`.
-newListArray b es :: Ix i => Tuple2 i i -> [e] -> (forall s. ST s (STArray s i e)) = newArrayFromListFlat b (rangeSize b) es;
+newListArray b es :: Ix i => Tuple2 i i -> [e] -> ST s (STArray s i e) = newArrayFromListFlat b (rangeSize b) es;
 
-readArray arr ix :: Ix i => (forall s. STArray s i e) -> i -> (forall s. ST s e) = getBounds arr >>= (\ b -> readArrayFlat arr (index b ix));
+readArray arr ix :: Ix i => STArray s i e -> i -> ST s e = getBounds arr >>= (\ b -> readArrayFlat arr (index b ix));
 
 writeArray arr ix v :: Ix i => STArray s i e -> i -> e -> ST s () = getBounds arr >>= (\ b -> writeArrayFlat arr (index b ix) v);
 
@@ -8927,6 +9014,10 @@ impl TypeEnv {
             ValueTy::TyConVar(_) | ValueTy::TyConApp(..) | ValueTy::Dict(_) | ValueTy::Bottom => {
                 return None
             }
+            // A nested polytype has no surface `TypeExpr` spelling here (a
+            // `TForall` signature is read from the source, not rebuilt from a
+            // value type).
+            ValueTy::Forall(_) => return None,
         })
     }
 
@@ -11190,6 +11281,78 @@ impl TypeEnv {
         self.type_entry(name).is_some_and(|e| e.is_type())
     }
 
+    /// Validate FORALL POSITIONS (GHC's default `NoImpredicativeTypes`):
+    /// a `forall` is legal at a type's root, along an arrow spine, and as a
+    /// synonym target; it is ILLEGAL under a type-constructor application's
+    /// argument (`[forall a. a -> a]`, `Maybe (forall a. ...)`, a tuple
+    /// component). Aliases are expanded first, so `type Id = forall a. a -> a;
+    /// xs :: [Id]` is rejected while `f :: Id -> Int` is accepted.
+    ///
+    /// `allow` is true at root/arrow-spine positions and false inside a type
+    /// constructor argument (where nested arrows keep it false).
+    pub(crate) fn check_forall_positions(
+        &self,
+        te: &TypeExpr,
+        allow: bool,
+        from: ModuleId,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        match te {
+            TypeExpr::TName(n) => {
+                // A synonym whose target is (or contains at its root) a forall
+                // is subject to the position rule at the use site.
+                if let Some(target) = self.alias_target_in(n, from) {
+                    let target = target.clone();
+                    return self.check_forall_positions(&target, allow, from, span);
+                }
+                Ok(())
+            }
+            TypeExpr::TApp(head, args) => {
+                let (head, args) = self.expand_alias_head(head, args.clone());
+                // A synonym head may expand to a forall (`type F = forall ...`),
+                // which is not a constructor application at all.
+                if let Some(target) = self.alias_target_in(&head, from) {
+                    if matches!(target, TypeExpr::TForall(..)) {
+                        return self.check_forall_positions(&target.clone(), allow, from, span);
+                    }
+                }
+                for a in &args {
+                    // An argument position of a type constructor is NOT a
+                    // forall position, and nested arrows inside it keep that.
+                    self.check_forall_positions(a, false, from, span)?;
+                }
+                Ok(())
+            }
+            TypeExpr::TFunc(args, ret) => {
+                for a in args {
+                    self.check_forall_positions(a, allow, from, span)?;
+                }
+                self.check_forall_positions(ret, allow, from, span)
+            }
+            TypeExpr::TForall(_, inner) => {
+                if !allow {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "Illegal polymorphic type: `{}` — a forall may not appear under a \
+                             type constructor application (GHC: perhaps you intended to use \
+                             ImpredicativeTypes)",
+                            self.type_expr_spelling(te)
+                        ),
+                        span,
+                    });
+                }
+                // Inside the forall, the body is again at the root/spine of
+                // its own type: its arrow arguments may be foralls
+                // (`forall a. (forall b. b -> b) -> a -> a`), but a constructor
+                // application's argument still may not.
+                self.check_forall_positions(inner, true, from, span)
+            }
+            TypeExpr::TConstrained(_, inner) => {
+                self.check_forall_positions(inner, allow, from, span)
+            }
+        }
+    }
+
     /// Expand an INSTANCE HEAD through synonyms and re-derive its registry key.
     ///
     /// A synonym is transparent in an instance head exactly as it is in a
@@ -11214,6 +11377,42 @@ impl TypeEnv {
     /// shadows (Haskell 2010 §3.1).
     pub fn is_type_variable(&self, name: &str) -> bool {
         matches!(self.type_entry(name), Some(TypeEntry::Variable))
+    }
+
+    /// Whether a synonym's target expands (possibly through a chain) to a
+    /// `forall` type. Used by signature conversion to expand a root synonym
+    /// BEFORE the outer-prefix split, so `type Id = forall a. a -> a; f :: Id`
+    /// yields the same scheme as the spelled-out signature.
+    pub fn alias_expands_to_forall(&self, name: &str, from: ModuleId) -> Option<TypeExpr> {
+        if !self.is_alias_in(name, from) {
+            return None;
+        }
+        if self.alias_is_cyclic(name) {
+            return None;
+        }
+        let target = self.alias_final_expr_in(name, from)?;
+        if matches!(target, TypeExpr::TForall(..)) {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    /// The final target of a synonym chain, in `from`'s scope.
+    fn alias_final_expr_in(&self, name: &str, from: ModuleId) -> Option<TypeExpr> {
+        let mut cur: String = name.to_string();
+        let mut hops = 0usize;
+        loop {
+            let target = self.alias_target_in(&cur, from)?.clone();
+            hops += 1;
+            if hops > self.alias_count() {
+                return None;
+            }
+            match target {
+                TypeExpr::TName(n) if self.is_alias_in(&n, from) => cur = n,
+                other => return Some(other),
+            }
+        }
     }
 
     /// The type-argument arity of a declared type constructor (builtin
@@ -11541,7 +11740,8 @@ impl TypeEnv {
             // A `Con`/`Newtype`/`Buffer`/`Thunk`/`String`/`Int`/`Double`/
             // `Void` is a lifted data type. A dictionary is compiler evidence,
             // never a value in a `*` slot, so it is not a type at all here.
-            ValueTy::Con(..) => false,
+            // A polytype is a `*`-kinded type (its body is).
+            ValueTy::Con(..) | ValueTy::Forall(_) => false,
             // `Int#` and friends are `Prim`, so a `Con` naming one can only be
             // a stale spelling from before the registry answered levity; treat
             // it as unlifted if the registry still knows the name.
@@ -12132,6 +12332,11 @@ impl TypeEnv {
     ) -> Result<(), CompileError> {
         self.validate_type_names_in(te, tyvars, from, span)?;
         self.check_type_kind(te, span)?;
+        // Impredicativity: a forall may not sit under a type-constructor
+        // application. The root of a signature/annotation/field is legal, and
+        // nested arrows inherit the root's allowance; a `TApp` argument clears
+        // it.
+        self.check_forall_positions(te, true, from, span)?;
         self.check_context_ambiguity(te, span)
     }
 
@@ -12540,25 +12745,48 @@ impl TypeEnv {
 
     /// [`Self::vty_of_expr_at`] in `from`'s scope.
     fn vty_of_expr_at_in(&self, te: &TypeExpr, depth: usize, from: ModuleId) -> Option<ValueTy> {
+        self.vty_of_expr_binders(te, depth, from, &HashMap::new())
+    }
+
+    /// [`Self::vty_of_expr_at_in`] with a lexical overlay of forall-bound names.
+    ///
+    /// A name bound by an enclosing `forall` resolves to its binder id rather
+    /// than through the registry (`vty_of_name_in` answers `None` for a free
+    /// lowercase name, so without this overlay a bound `a` inside a nested
+    /// forall would vanish). The overlay shadows any outer declaration.
+    fn vty_of_expr_binders(
+        &self,
+        te: &TypeExpr,
+        depth: usize,
+        from: ModuleId,
+        binders: &HashMap<String, TypeVarId>,
+    ) -> Option<ValueTy> {
         if depth > MAX_VALUE_RESOLVE_DEPTH {
             return None;
         }
         match te {
             TypeExpr::TName(n) => {
-                if !self.is_alias(n) {
-                    return self.vty_of_name_in(n, from);
+                if let Some(id) = binders.get(n) {
+                    return Some(ValueTy::Var(*id));
                 }
-                let target = self.alias_final_expr(n)?;
-                match target {
-                    TypeExpr::TName(final_name) => self.vty_of_name_in(final_name, from),
-                    other => self.vty_of_expr_at_in(other, depth + 1, from),
+                if let Some(target) = self.alias_target_in(n, from) {
+                    // A synonym that expands to a forall in a type position is
+                    // a polytype at that position (root-synonym signature
+                    // handling is done before this converter sees the outer
+                    // prefix).
+                    let target = target.clone();
+                    return self.vty_of_expr_binders(&target, depth + 1, from, binders);
                 }
+                self.vty_of_name_in(n, from)
             }
             TypeExpr::TApp(head, args) => {
                 let arg_tys: Vec<ValueTy> = args
                     .iter()
-                    .map(|a| self.vty_of_expr_at_in(a, depth + 1, from))
+                    .map(|a| self.vty_of_expr_binders(a, depth + 1, from, binders))
                     .collect::<Option<Vec<_>>>()?;
+                if let Some(id) = binders.get(head) {
+                    return Some(ValueTy::TyConApp(*id, arg_tys));
+                }
                 // THE HEAD ALREADY CARRIES ITS OWN APPLICATION.
                 //
                 // `vty_of_name_in` resolves through the synonym chain, so an
@@ -12610,14 +12838,55 @@ impl TypeEnv {
                 })
             }
             TypeExpr::TFunc(args, ret) => {
-                let mut cur = self.vty_of_expr_at_in(ret, depth + 1, from)?;
+                let mut cur = self.vty_of_expr_binders(ret, depth + 1, from, binders)?;
                 for a in args.iter().rev() {
-                    let at = self.vty_of_expr_at_in(a, depth + 1, from)?;
+                    let at = self.vty_of_expr_binders(a, depth + 1, from, binders)?;
                     cur = ValueTy::thunk(at, cur);
                 }
                 Some(cur)
             }
-            _ => None,
+            TypeExpr::TForall(bound, inner) => {
+                // A nested forall becomes a polytype. Bound ids start above the
+                // declaration shape placeholders (`Var(1..)` ≤ 16) and grow
+                // with the nesting depth; each `Forall` node owns its own scope,
+                // so sibling foralls never share a binder semantically.
+                let base = 1024 + (depth as u32) * 64;
+                let mut vars = Vec::with_capacity(bound.len());
+                let mut inner_binders = binders.clone();
+                for (i, name) in bound.iter().enumerate() {
+                    let id = base + i as u32;
+                    vars.push((id, name.clone()));
+                    inner_binders.insert(name.clone(), id);
+                }
+                // A directly-following class context belongs to this forall;
+                // constraints over this forall's own binders are recorded here.
+                let (constraints, body_te) = match inner.as_ref() {
+                    TypeExpr::TConstrained(cs, body) => {
+                        let cons = cs
+                            .iter()
+                            .filter_map(|(class, v)| {
+                                inner_binders
+                                    .get(v)
+                                    .filter(|id| **id >= base && **id < base + bound.len() as u32)
+                                    .map(|id| (class.clone(), *id))
+                            })
+                            .collect();
+                        (cons, body.as_ref())
+                    }
+                    other => (Vec::new(), other),
+                };
+                let body = self.vty_of_expr_binders(body_te, depth + 1, from, &inner_binders)?;
+                Some(ValueTy::Forall(Box::new(PolyTy {
+                    vars,
+                    constraints,
+                    body,
+                })))
+            }
+            TypeExpr::TConstrained(_, inner) => {
+                // A context with no enclosing forall is transparent at the
+                // value-type level, matching the old converter.
+                self.vty_of_expr_binders(inner, depth + 1, from, binders)
+            }
         }
     }
 
@@ -12770,6 +13039,43 @@ impl TypeEnv {
             // A dictionary is not a data type, so it has no nominal name — spell
             // it as the class witness it is.
             ValueTy::Dict(class) => format!("Dict {}", self.name_of(*class)),
+            ValueTy::Forall(p) => {
+                // `forall a b. C a => body`, binding this forall's own names
+                // over any outer naming so an inner binder that shadows an
+                // outer letter is spelled distinctly enough (`a`, `b`, …).
+                let mut names = names.clone();
+                for (id, _) in &p.vars {
+                    let next = names.len();
+                    let letter = (b'a' + (next % 26) as u8) as char;
+                    names.insert(*id, letter.to_string());
+                }
+                let vars: Vec<String> = p
+                    .vars
+                    .iter()
+                    .map(|(id, _)| names.get(id).cloned().unwrap_or_else(|| "a".into()))
+                    .collect();
+                let ctx = if p.constraints.is_empty() {
+                    String::new()
+                } else {
+                    let cs: Vec<String> = p
+                        .constraints
+                        .iter()
+                        .map(|(class, id)| {
+                            format!(
+                                "{class} {}",
+                                names.get(id).cloned().unwrap_or_else(|| "a".into())
+                            )
+                        })
+                        .collect();
+                    if cs.len() == 1 {
+                        format!("{} => ", cs[0])
+                    } else {
+                        format!("({}) => ", cs.join(", "))
+                    }
+                };
+                let body = self.type_spelling_named(&p.body, &mut names);
+                format!("forall {}. {ctx}{body}", vars.join(" "))
+            }
             ValueTy::Con(n, _, args) => {
                 // A built-in FORM is spelled with the syntax the user wrote
                 // (`[Int]`, `(a, b)`, `()`), not with the internal constructor
@@ -13574,7 +13880,11 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // distinguishes elements: there is no `Buffer`-spelled key.
             // A dictionary is never a registry key: it is compiler-side
             // evidence of a constraint, not a type an instance is declared for.
+            // A dictionary is not a registry key.
             ValueTy::Dict(_) => return None,
+            // A polytype is not a registry key: no instance is declared for a
+            // forall type.
+            ValueTy::Forall(_) => return None,
             ValueTy::Con(n, owner, args) => {
                 let head = env.key_spelling(*n, *owner);
                 if args.is_empty() {
@@ -13659,10 +13969,57 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         ValueTy::TyConVar(_) => 11,
         ValueTy::TyConApp(..) => 12,
         ValueTy::Dict(_) => 13,
+        // A polytype is not a data form either: it ranks above every data
+        // form and the dictionary witness, appended at the next unused rank.
+        ValueTy::Forall(_) => 14,
     }
 }
 
 impl Subst {
+    /// The creation depth (skolem level) of a type-variable id: the number of
+    /// active skolem scopes whose `mark` is at or below `v`. Ids are
+    /// monotonically allocated, so this is the depth at which the variable was
+    /// created.
+    pub fn level_of(&self, v: TypeVarId) -> usize {
+        self.skolem_scopes.iter().filter(|s| v >= s.mark).count()
+    }
+
+    /// Whether `v` is a RIGID variable: a signature-declared variable or a
+    /// skolem created by checking a `forall`. A rigid variable may not unify
+    /// with a concrete type or another variable (except itself).
+    pub fn is_rigid(&self, v: TypeVarId) -> bool {
+        self.rigid_name.contains_key(&v) || self.skolem_name.contains_key(&v)
+    }
+
+    /// The diagnostic description of a rigid variable: its provenance (the
+    /// signature definition or the checked `forall` context).
+    pub fn rigid_label(&self, v: TypeVarId) -> Option<String> {
+        if let Some((name, ctx)) = self.skolem_name.get(&v) {
+            return Some(format!("`{name}` (bound by {ctx})"));
+        }
+        if let Some((def, letter)) = self.rigid_name.get(&v) {
+            return Some(format!(
+                "`{letter}` (bound by the type signature for `{def}`)"
+            ));
+        }
+        None
+    }
+
+    /// The union-find representative of a type variable id through
+    /// `value_map`, if bound to another variable. Returns `None` when the
+    /// variable is unbound or bound to a non-variable.
+    pub fn var_rep(&self, v: TypeVarId) -> TypeVarId {
+        let mut cur = v;
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(cur) {
+            match self.value_map.get(&cur) {
+                Some(ValueTy::Var(w)) | Some(ValueTy::TyConVar(w)) => cur = *w,
+                _ => break,
+            }
+        }
+        cur
+    }
+
     /// Follow the substitution chain for a single value type to its
     /// representative, resolving variables inside `Func` signatures too.
     ///
@@ -13739,6 +14096,17 @@ impl Subst {
                     .map(|a| self.resolve_value_depth(a, depth + 1))
                     .collect();
                 ValueTy::Con(*name, *owner, resolved)
+            }
+            ValueTy::Forall(p) => {
+                // The body is resolved through the substitution; the bound ids
+                // are freshly allocated and never live inference variables (the
+                // rigid-variable rules keep them unbound by an outer map).
+                let body = self.resolve_value_depth(&p.body, depth + 1);
+                ValueTy::Forall(Box::new(PolyTy {
+                    vars: p.vars.clone(),
+                    constraints: p.constraints.clone(),
+                    body,
+                }))
             }
             _ => t.clone(),
         }
@@ -13855,13 +14223,13 @@ mod builtin_array_sig_tests {
     }
 
     #[test]
-    fn array_update_accum_signatures_are_index_typed() {
-        // The M8 flip: `arrayUpdate`/`arrayAccum` now take INDEX-typed
-        // associations (`List (Tuple2 i e)`), resolved against the source array's
-        // stored bounds by the interpreter — not flat `(Int offset, value)`.
+    fn array_update_accum_signatures_take_flat_offsets() {
+        // `arrayUpdate`/`arrayAccum` take FLAT `(Int offset, value)`
+        // associations: `Data.Array` computes each offset in the language with
+        // `checkedOffset` (`Ix.index`), and the interpreter resolves no index
+        // shape. An index-typed `List (Tuple2 i e)` signature contradicts the
+        // contract (and is rejected once `i` is a rigid signature variable).
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
-        // Resolved from a module with an import chain — see the note on
-        // `array_construction_ops_register_index_typed_signatures`.
         let from = top_scope(&env);
         for name in ["arrayUpdate", "arrayAccum"] {
             let sig = match env.value_decl(name, from).map(|(_, d)| d) {
@@ -13878,10 +14246,10 @@ mod builtin_array_sig_tests {
                         if n.as_str() == crate::types::ty::LIST_TY && inner.len() == 1
                             && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
                                 if p == "Tuple2" && el.len() == 2
-                                    && !matches!(&el[0], crate::ast::TypeExpr::TName(t)
+                                    && matches!(&el[0], crate::ast::TypeExpr::TName(t)
                                         if t == "Int"))
                 ),
-                "{name}: association list must be index-typed `List (Tuple2 i e)` (not flat `List (Tuple2 Int e)`), got {:?}",
+                "{name}: association list must be flat `List (Tuple2 Int e)`, got {:?}",
                 args[assoc_idx]
             );
         }

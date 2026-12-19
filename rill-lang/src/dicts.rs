@@ -190,6 +190,14 @@ fn render_type_in(
             render_type_in(a, head_of),
             render_type_in(b, head_of)
         ),
+        ValueTy::Forall(p) => {
+            let names: Vec<String> = p.vars.iter().map(|(_, n)| n.clone()).collect();
+            format!(
+                "forall {}. {}",
+                names.join(" "),
+                render_type_in(&p.body, head_of)
+            )
+        }
         other => format!("{other:?}"),
     }
 }
@@ -318,6 +326,8 @@ pub(crate) fn plan(
 pub(crate) fn type_arguments(ty: &ValueTy) -> Vec<ValueTy> {
     match ty {
         ValueTy::Con(_, _, args) | ValueTy::TyConApp(_, args) => args.clone(),
+        // A polytype's body arguments are not instance-head arguments.
+        ValueTy::Forall(_) => Vec::new(),
         _ => Vec::new(),
     }
 }

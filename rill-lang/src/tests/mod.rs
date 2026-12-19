@@ -190,6 +190,8 @@ mod pattern_typing;
 mod prelude_shadowing;
 #[path = "product_pattern.rs"]
 mod product_pattern;
+#[path = "rank_n.rs"]
+mod rank_n;
 #[path = "ratio.rs"]
 mod ratio;
 #[path = "region_owns_its_state.rs"]

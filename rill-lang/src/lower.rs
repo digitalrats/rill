@@ -23,9 +23,11 @@ use num_traits::ToPrimitive;
 /// that has not been specialised to this call (see `dispatch_from_body_typing`).
 fn contains_unresolved_vty(t: &ValueTy) -> bool {
     match t {
-        ValueTy::Var(_) | ValueTy::TyConVar(_) | ValueTy::TyConApp(..) => true,
+        ValueTy::Var(_) | ValueTy::TyConVar(_) => true,
+        ValueTy::TyConApp(_, args) => args.iter().any(contains_unresolved_vty),
         ValueTy::Con(_, _, args) => args.iter().any(contains_unresolved_vty),
         ValueTy::Thunk(a, r) => contains_unresolved_vty(a) || contains_unresolved_vty(r),
+        ValueTy::Forall(_) => true,
         ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => false,
     }
 }
@@ -43,6 +45,7 @@ fn unresolved_count(t: &ValueTy) -> usize {
         ValueTy::TyConApp(_, args) => 1 + args.iter().map(unresolved_count).sum::<usize>(),
         ValueTy::Con(_, _, args) => args.iter().map(unresolved_count).sum(),
         ValueTy::Thunk(a, r) => unresolved_count(a) + unresolved_count(r),
+        ValueTy::Forall(p) => unresolved_count(&p.body),
         ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => 0,
     }
 }
@@ -249,6 +252,8 @@ fn is_concrete_ty(v: &ValueTy) -> bool {
         // `value_type_key`.
         ValueTy::Dict(_) => false,
         ValueTy::Con(_, _, args) => args.iter().all(is_concrete_ty),
+        // A polytype is a compile-time construct, not a concrete data type.
+        ValueTy::Forall(_) => false,
         _ => true,
     }
 }
@@ -16080,6 +16085,7 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Var(_)
             | ValueTy::TyConVar(_)
             | ValueTy::Bottom
+            | ValueTy::Forall(_)
             | ValueTy::Dict(_)
             | ValueTy::TyConApp(_, _) => 1,
             ValueTy::Con(name, _, args) => match &*name.as_str(&self.env) {
@@ -16173,6 +16179,7 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Var(_)
             | ValueTy::TyConVar(_)
             | ValueTy::Bottom
+            | ValueTy::Forall(_)
             | ValueTy::Dict(_)
             | ValueTy::TyConApp(_, _) => 1,
             ValueTy::Con(name, _, args) => match &*name.as_str(&self.env) {
@@ -16254,7 +16261,8 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Bottom
             // A dictionary is one arena slot: it is not a type whose shape
             // implies a nested value subtree.
-            | ValueTy::Dict(_) => 1,
+            | ValueTy::Dict(_)
+            | ValueTy::Forall(_) => 1,
             ValueTy::TyConApp(_, args) => {
                 1 + args
                     .iter()
