@@ -3645,6 +3645,18 @@ fn freshen_placeholders(
                 body: freshen_placeholders(&p.body, bindings, fresh),
             }))
         }
+        ValueTy::UnboxedTuple1(a) => {
+            ValueTy::UnboxedTuple1(Box::new(freshen_placeholders(a, bindings, fresh)))
+        }
+        ValueTy::UnboxedTuple2(a, b) => ValueTy::UnboxedTuple2(
+            Box::new(freshen_placeholders(a, bindings, fresh)),
+            Box::new(freshen_placeholders(b, bindings, fresh)),
+        ),
+        ValueTy::UnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+            Box::new(freshen_placeholders(a, bindings, fresh)),
+            Box::new(freshen_placeholders(b, bindings, fresh)),
+            Box::new(freshen_placeholders(c, bindings, fresh)),
+        ),
         other => other.clone(),
     }
 }
@@ -9225,6 +9237,16 @@ fn value_free_vars_into(t: &ValueTy, subst: &Subst, acc: &mut Vec<TypeVarId>) {
                 }
             }
         }
+        ValueTy::UnboxedTuple1(a) => value_free_vars_into(a, subst, acc),
+        ValueTy::UnboxedTuple2(a, b) => {
+            value_free_vars_into(a, subst, acc);
+            value_free_vars_into(b, subst, acc);
+        }
+        ValueTy::UnboxedTuple3(a, b, c) => {
+            value_free_vars_into(a, subst, acc);
+            value_free_vars_into(b, subst, acc);
+            value_free_vars_into(c, subst, acc);
+        }
         // A buffer's element carries free variables too.
         _ => {}
     }
@@ -9279,6 +9301,16 @@ fn value_instantiate(t: &ValueTy, fresh: &HashMap<TypeVarId, TypeVarId>) -> Valu
                 body,
             }))
         }
+        ValueTy::UnboxedTuple1(a) => ValueTy::UnboxedTuple1(Box::new(value_instantiate(a, fresh))),
+        ValueTy::UnboxedTuple2(a, b) => ValueTy::UnboxedTuple2(
+            Box::new(value_instantiate(a, fresh)),
+            Box::new(value_instantiate(b, fresh)),
+        ),
+        ValueTy::UnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+            Box::new(value_instantiate(a, fresh)),
+            Box::new(value_instantiate(b, fresh)),
+            Box::new(value_instantiate(c, fresh)),
+        ),
         _ => t.clone(),
     }
 }
@@ -10000,6 +10032,16 @@ fn subst_bound_vars(ty: &ValueTy, repl: &HashMap<TypeVarId, ValueTy>) -> ValueTy
                 body: subst_bound_vars(&p.body, &inner),
             }))
         }
+        ValueTy::UnboxedTuple1(a) => ValueTy::UnboxedTuple1(Box::new(subst_bound_vars(a, repl))),
+        ValueTy::UnboxedTuple2(a, b) => ValueTy::UnboxedTuple2(
+            Box::new(subst_bound_vars(a, repl)),
+            Box::new(subst_bound_vars(b, repl)),
+        ),
+        ValueTy::UnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+            Box::new(subst_bound_vars(a, repl)),
+            Box::new(subst_bound_vars(b, repl)),
+            Box::new(subst_bound_vars(c, repl)),
+        ),
         _ => ty.clone(),
     }
 }
@@ -12755,6 +12797,11 @@ fn is_concrete_vty(t: &ValueTy) -> bool {
         // before an instance can be named.
         ValueTy::Forall(_) => false,
         ValueTy::Con(_, _, args) => args.iter().all(is_concrete_vty),
+        ValueTy::UnboxedTuple1(a) => is_concrete_vty(a),
+        ValueTy::UnboxedTuple2(a, b) => is_concrete_vty(a) && is_concrete_vty(b),
+        ValueTy::UnboxedTuple3(a, b, c) => {
+            is_concrete_vty(a) && is_concrete_vty(b) && is_concrete_vty(c)
+        }
         _ => true,
     }
 }

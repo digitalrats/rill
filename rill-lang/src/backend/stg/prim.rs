@@ -101,6 +101,21 @@ pub(crate) fn drop_children<T: Transcendental, const BUF: usize>(
                 vm.heap.arena.drop_ref(*e);
             }
         }
+        Value::UnboxedTuple1(a) => vm.heap.arena.drop_ref(*a),
+        Value::UnboxedTuple2(a, b) => {
+            vm.heap.arena.drop_ref(*a);
+            vm.heap.arena.drop_ref(*b);
+        }
+        Value::UnboxedTuple3(a, b, c) => {
+            vm.heap.arena.drop_ref(*a);
+            vm.heap.arena.drop_ref(*b);
+            vm.heap.arena.drop_ref(*c);
+        }
+        Value::ArrayHash { elems } | Value::MutableArrayHash { elems, .. } => {
+            for e in elems {
+                vm.heap.arena.drop_ref(*e);
+            }
+        }
         Value::ThunkCell(ThunkState::Forced(r)) => vm.heap.arena.drop_ref(*r),
         Value::Cons(h, t) => {
             vm.heap.arena.drop_ref(*h);

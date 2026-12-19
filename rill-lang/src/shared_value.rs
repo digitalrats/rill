@@ -154,6 +154,13 @@ pub fn to_shared<'a, T: Transcendental>(
         Value::BuiltinCallable { .. } => return Err(NotShared::Effect),
         Value::Bottom => return Err(NotShared::Bottom),
         Value::Retry => return Err(NotShared::Retry),
+        // Compiler-side unboxed values and primitive array stores are not part
+        // of the pure language surface; they stay thread-local.
+        Value::UnboxedTuple1(_)
+        | Value::UnboxedTuple2(_, _)
+        | Value::UnboxedTuple3(_, _, _)
+        | Value::ArrayHash { .. }
+        | Value::MutableArrayHash { .. } => return Err(NotShared::Opaque),
     })
 }
 

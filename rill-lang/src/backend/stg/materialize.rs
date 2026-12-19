@@ -37,6 +37,12 @@ pub(crate) enum MaterializedValue<T: Transcendental> {
         /// Flat elements.
         elems: Vec<MaterializedValue<T>>,
     },
+    /// An unboxed tuple `(# a, b, c #)` (compiler-side result shape).
+    UnboxedTuple(Vec<MaterializedValue<T>>),
+    /// An `Array# e` element store: flat elements.
+    ArrayHash(Vec<MaterializedValue<T>>),
+    /// A `MutableArray# s e` element store: flat elements.
+    MutableArrayHash(Vec<MaterializedValue<T>>),
     /// A copy of a whole-buffer value's samples.
     Buffer(Vec<T>),
     /// An opaque handle payload.
@@ -174,6 +180,15 @@ pub(crate) fn materialize_ref<T: Transcendental, const BUF: usize>(
         },
         BuildSet {
             slot: usize,
+            children: Vec<usize>,
+        },
+        BuildUnboxedTuple {
+            slot: usize,
+            children: Vec<usize>,
+        },
+        BuildArrayHash {
+            slot: usize,
+            mutable: bool,
             children: Vec<usize>,
         },
     }
@@ -322,6 +337,70 @@ pub(crate) fn materialize_ref<T: Transcendental, const BUF: usize>(
                     Some(Value::Retry) => {
                         slots[slot] = Some(MaterializedValue::Retry);
                     }
+                    Some(Value::UnboxedTuple1(a)) => {
+                        let a_slot = alloc_slot(&mut slots);
+                        tasks.push(Task::BuildUnboxedTuple {
+                            slot,
+                            children: vec![a_slot],
+                        });
+                        tasks.push(Task::Visit { r: a, slot: a_slot });
+                    }
+                    Some(Value::UnboxedTuple2(a, b)) => {
+                        let a_slot = alloc_slot(&mut slots);
+                        let b_slot = alloc_slot(&mut slots);
+                        tasks.push(Task::BuildUnboxedTuple {
+                            slot,
+                            children: vec![a_slot, b_slot],
+                        });
+                        tasks.push(Task::Visit { r: b, slot: b_slot });
+                        tasks.push(Task::Visit { r: a, slot: a_slot });
+                    }
+                    Some(Value::UnboxedTuple3(a, b, c)) => {
+                        let a_slot = alloc_slot(&mut slots);
+                        let b_slot = alloc_slot(&mut slots);
+                        let c_slot = alloc_slot(&mut slots);
+                        tasks.push(Task::BuildUnboxedTuple {
+                            slot,
+                            children: vec![a_slot, b_slot, c_slot],
+                        });
+                        tasks.push(Task::Visit { r: c, slot: c_slot });
+                        tasks.push(Task::Visit { r: b, slot: b_slot });
+                        tasks.push(Task::Visit { r: a, slot: a_slot });
+                    }
+                    Some(Value::ArrayHash { elems }) => {
+                        let mut children = Vec::with_capacity(elems.len());
+                        for _ in 0..elems.len() {
+                            children.push(alloc_slot(&mut slots));
+                        }
+                        tasks.push(Task::BuildArrayHash {
+                            slot,
+                            mutable: false,
+                            children: children.clone(),
+                        });
+                        for (child_slot, &er) in children.iter().zip(elems.iter()).rev() {
+                            tasks.push(Task::Visit {
+                                r: er,
+                                slot: *child_slot,
+                            });
+                        }
+                    }
+                    Some(Value::MutableArrayHash { elems, .. }) => {
+                        let mut children = Vec::with_capacity(elems.len());
+                        for _ in 0..elems.len() {
+                            children.push(alloc_slot(&mut slots));
+                        }
+                        tasks.push(Task::BuildArrayHash {
+                            slot,
+                            mutable: true,
+                            children: children.clone(),
+                        });
+                        for (child_slot, &er) in children.iter().zip(elems.iter()).rev() {
+                            tasks.push(Task::Visit {
+                                r: er,
+                                slot: *child_slot,
+                            });
+                        }
+                    }
                     Some(Value::ThunkCell(_)) => {
                         return Err(Fault::NotMaterializable { what: "thunk cell" });
                     }
@@ -404,6 +483,28 @@ pub(crate) fn materialize_ref<T: Transcendental, const BUF: usize>(
                     .map(|c| slots[c].take().expect("element materialized"))
                     .collect();
                 slots[slot] = Some(MaterializedValue::Set(elems));
+            }
+            Task::BuildUnboxedTuple { slot, children } => {
+                let fields = children
+                    .into_iter()
+                    .map(|c| slots[c].take().expect("component materialized"))
+                    .collect();
+                slots[slot] = Some(MaterializedValue::UnboxedTuple(fields));
+            }
+            Task::BuildArrayHash {
+                slot,
+                mutable,
+                children,
+            } => {
+                let elems = children
+                    .into_iter()
+                    .map(|c| slots[c].take().expect("element materialized"))
+                    .collect();
+                slots[slot] = Some(if mutable {
+                    MaterializedValue::MutableArrayHash(elems)
+                } else {
+                    MaterializedValue::ArrayHash(elems)
+                });
             }
         }
     }

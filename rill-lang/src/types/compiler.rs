@@ -114,6 +114,12 @@ pub fn scalar_kinds(names: &Interner) -> Vec<(String, NameKind)> {
         // `scalar_kinds`): the name exists because the compiler declares it, and
         // no source text ever has to spell it.
         ("State#".to_string(), NameKind::Handle { arity: 1 }),
+        // The hidden array storage types: GHC's `Array# a` and
+        // `MutableArray# s a`. Built in Rust because `#` is not a lexeme; they
+        // live in `RLC.prim` beside `Int#`, unimportable from a program, and
+        // their kind is unlifted ([`is_unlifted_ctor`]).
+        ("Array#".to_string(), NameKind::Handle { arity: 1 }),
+        ("MutableArray#".to_string(), NameKind::Handle { arity: 2 }),
     ]
 }
 
@@ -318,6 +324,20 @@ pub fn is_st_family(name: &str) -> bool {
     matches!(name, "ST" | "STRef" | "STArray" | "STBuffer")
 }
 
+/// The arity of a hidden UNLIFTED type constructor — GHC's `Array#` (1) and
+/// `MutableArray#` (2) — or `None` for every other name.
+///
+/// These are compiler-owned (`#` is not a lexeme), so the table lives beside
+/// the other hidden declarations. Their kind's RESULT is unlifted: an
+/// `Array# e` or `MutableArray# s e` may not occupy a lifted `*` slot.
+pub fn is_unlifted_ctor(name: &str) -> Option<usize> {
+    match name {
+        "Array#" => Some(1),
+        "MutableArray#" => Some(2),
+        _ => None,
+    }
+}
+
 pub fn is_unlifted_primitive(name: &str) -> bool {
     // `State#` IS in this list, and for the ORIGINAL reason the list exists:
     // these are the names that live in the bottom module `RLC.prim` — GHC's
@@ -327,7 +347,14 @@ pub fn is_unlifted_primitive(name: &str) -> bool {
     // `Defined in 'ghc-prim-0.12.0:GHC.Prim'`.
     matches!(
         name,
-        "Int#" | "Double#" | "Char#" | "ByteArray#" | "State#" | "RealWorld"
+        "Int#"
+            | "Double#"
+            | "Char#"
+            | "ByteArray#"
+            | "State#"
+            | "RealWorld"
+            | "Array#"
+            | "MutableArray#"
     )
 }
 

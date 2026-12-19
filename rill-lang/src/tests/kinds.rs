@@ -234,9 +234,17 @@ fn kind_and_arity_never_disagree() {
     declared.sort();
     declared.dedup();
     for (name, arity) in declared.iter().map(|(n, a)| (n, a)) {
+        // A hidden unlifted constructor (`Array#`, `MutableArray#`) reports
+        // the same arity with an unlifted result; every other declared type is
+        // lifted.
+        let want = if crate::types::compiler::is_unlifted_ctor(name).is_some() {
+            Kind::of_unlifted_arity(*arity)
+        } else {
+            Kind::of_arity(*arity)
+        };
         assert_eq!(
             env.kind_of(name),
-            Some(Kind::of_arity(*arity)),
+            Some(want),
             "`{name}` records arity {arity} but kind_of disagrees"
         );
         checked += 1;

@@ -28,6 +28,11 @@ fn contains_unresolved_vty(t: &ValueTy) -> bool {
         ValueTy::Con(_, _, args) => args.iter().any(contains_unresolved_vty),
         ValueTy::Thunk(a, r) => contains_unresolved_vty(a) || contains_unresolved_vty(r),
         ValueTy::Forall(_) => true,
+        ValueTy::UnboxedTuple1(a) => contains_unresolved_vty(a),
+        ValueTy::UnboxedTuple2(a, b) => contains_unresolved_vty(a) || contains_unresolved_vty(b),
+        ValueTy::UnboxedTuple3(a, b, c) => {
+            contains_unresolved_vty(a) || contains_unresolved_vty(b) || contains_unresolved_vty(c)
+        }
         ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => false,
     }
 }
@@ -46,6 +51,11 @@ fn unresolved_count(t: &ValueTy) -> usize {
         ValueTy::Con(_, _, args) => args.iter().map(unresolved_count).sum(),
         ValueTy::Thunk(a, r) => unresolved_count(a) + unresolved_count(r),
         ValueTy::Forall(p) => unresolved_count(&p.body),
+        ValueTy::UnboxedTuple1(a) => unresolved_count(a),
+        ValueTy::UnboxedTuple2(a, b) => unresolved_count(a) + unresolved_count(b),
+        ValueTy::UnboxedTuple3(a, b, c) => {
+            unresolved_count(a) + unresolved_count(b) + unresolved_count(c)
+        }
         ValueTy::Dict(_) | ValueTy::Prim(_) | ValueTy::Bottom => 0,
     }
 }
@@ -254,6 +264,11 @@ fn is_concrete_ty(v: &ValueTy) -> bool {
         ValueTy::Con(_, _, args) => args.iter().all(is_concrete_ty),
         // A polytype is a compile-time construct, not a concrete data type.
         ValueTy::Forall(_) => false,
+        ValueTy::UnboxedTuple1(a) => is_concrete_ty(a),
+        ValueTy::UnboxedTuple2(a, b) => is_concrete_ty(a) && is_concrete_ty(b),
+        ValueTy::UnboxedTuple3(a, b, c) => {
+            is_concrete_ty(a) && is_concrete_ty(b) && is_concrete_ty(c)
+        }
         _ => true,
     }
 }
@@ -428,6 +443,18 @@ fn placeholders_resolved(shape: ValueTy, scrutinee_args: &[ValueTy]) -> ValueTy 
             Box::new(placeholders_resolved(*a, scrutinee_args)),
             Box::new(placeholders_resolved(*r, scrutinee_args)),
         ),
+        ValueTy::UnboxedTuple1(a) => {
+            ValueTy::UnboxedTuple1(Box::new(placeholders_resolved(*a, scrutinee_args)))
+        }
+        ValueTy::UnboxedTuple2(a, b) => ValueTy::UnboxedTuple2(
+            Box::new(placeholders_resolved(*a, scrutinee_args)),
+            Box::new(placeholders_resolved(*b, scrutinee_args)),
+        ),
+        ValueTy::UnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+            Box::new(placeholders_resolved(*a, scrutinee_args)),
+            Box::new(placeholders_resolved(*b, scrutinee_args)),
+            Box::new(placeholders_resolved(*c, scrutinee_args)),
+        ),
         other => other,
     }
 }
@@ -449,6 +476,16 @@ fn bind_pattern_vars(
         (ValueTy::Thunk(pa, pr), ValueTy::Thunk(aa, ar)) => {
             bind_pattern_vars(pa, aa, out);
             bind_pattern_vars(pr, ar, out);
+        }
+        (ValueTy::UnboxedTuple1(pa), ValueTy::UnboxedTuple1(aa)) => bind_pattern_vars(pa, aa, out),
+        (ValueTy::UnboxedTuple2(pa, pb), ValueTy::UnboxedTuple2(aa, ab)) => {
+            bind_pattern_vars(pa, aa, out);
+            bind_pattern_vars(pb, ab, out);
+        }
+        (ValueTy::UnboxedTuple3(pa, pb, pc), ValueTy::UnboxedTuple3(aa, ab, ac)) => {
+            bind_pattern_vars(pa, aa, out);
+            bind_pattern_vars(pb, ab, out);
+            bind_pattern_vars(pc, ac, out);
         }
         (ValueTy::Con(pn, _, pa), ValueTy::Con(an, _, aa)) if pn == an && pa.len() == aa.len() => {
             for (p, a) in pa.iter().zip(aa.iter()) {
@@ -479,6 +516,16 @@ fn subst_value_vars(t: &ValueTy, vars: &HashMap<crate::types::TypeVarId, ValueTy
         ValueTy::Thunk(a, r) => {
             ValueTy::thunk(subst_value_vars(a, vars), subst_value_vars(r, vars))
         }
+        ValueTy::UnboxedTuple1(a) => ValueTy::UnboxedTuple1(Box::new(subst_value_vars(a, vars))),
+        ValueTy::UnboxedTuple2(a, b) => ValueTy::UnboxedTuple2(
+            Box::new(subst_value_vars(a, vars)),
+            Box::new(subst_value_vars(b, vars)),
+        ),
+        ValueTy::UnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+            Box::new(subst_value_vars(a, vars)),
+            Box::new(subst_value_vars(b, vars)),
+            Box::new(subst_value_vars(c, vars)),
+        ),
         other => other.clone(),
     }
 }
@@ -16088,6 +16135,16 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Forall(_)
             | ValueTy::Dict(_)
             | ValueTy::TyConApp(_, _) => 1,
+            ValueTy::UnboxedTuple1(a) => 1 + self.subtree_size_flat_impl(a, visiting),
+            ValueTy::UnboxedTuple2(a, b) => {
+                1 + self.subtree_size_flat_impl(a, visiting)
+                    + self.subtree_size_flat_impl(b, visiting)
+            }
+            ValueTy::UnboxedTuple3(a, b, c) => {
+                1 + self.subtree_size_flat_impl(a, visiting)
+                    + self.subtree_size_flat_impl(b, visiting)
+                    + self.subtree_size_flat_impl(c, visiting)
+            }
             ValueTy::Con(name, _, args) => match &*name.as_str(&self.env) {
                 "Tuple2" => {
                     1 + args
@@ -16182,6 +16239,16 @@ impl<'a> Lowerer<'a> {
             | ValueTy::Forall(_)
             | ValueTy::Dict(_)
             | ValueTy::TyConApp(_, _) => 1,
+            ValueTy::UnboxedTuple1(a) => 1 + self.subtree_size_linear_impl(a, visiting),
+            ValueTy::UnboxedTuple2(a, b) => {
+                1 + self.subtree_size_linear_impl(a, visiting)
+                    + self.subtree_size_linear_impl(b, visiting)
+            }
+            ValueTy::UnboxedTuple3(a, b, c) => {
+                1 + self.subtree_size_linear_impl(a, visiting)
+                    + self.subtree_size_linear_impl(b, visiting)
+                    + self.subtree_size_linear_impl(c, visiting)
+            }
             ValueTy::Con(name, _, args) => match &*name.as_str(&self.env) {
                 "Tuple2" => {
                     1 + args
@@ -16263,6 +16330,15 @@ impl<'a> Lowerer<'a> {
             // implies a nested value subtree.
             | ValueTy::Dict(_)
             | ValueTy::Forall(_) => 1,
+            ValueTy::UnboxedTuple1(a) => 1 + self.subtree_size_impl(a, visiting),
+            ValueTy::UnboxedTuple2(a, b) => {
+                1 + self.subtree_size_impl(a, visiting) + self.subtree_size_impl(b, visiting)
+            }
+            ValueTy::UnboxedTuple3(a, b, c) => {
+                1 + self.subtree_size_impl(a, visiting)
+                    + self.subtree_size_impl(b, visiting)
+                    + self.subtree_size_impl(c, visiting)
+            }
             ValueTy::TyConApp(_, args) => {
                 1 + args
                     .iter()

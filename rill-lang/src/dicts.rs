@@ -198,6 +198,18 @@ fn render_type_in(
                 render_type_in(&p.body, head_of)
             )
         }
+        ValueTy::UnboxedTuple1(a) => format!("(# {} #)", render_type_in(a, head_of)),
+        ValueTy::UnboxedTuple2(a, b) => format!(
+            "(# {}, {} #)",
+            render_type_in(a, head_of),
+            render_type_in(b, head_of)
+        ),
+        ValueTy::UnboxedTuple3(a, b, c) => format!(
+            "(# {}, {}, {} #)",
+            render_type_in(a, head_of),
+            render_type_in(b, head_of),
+            render_type_in(c, head_of)
+        ),
         other => format!("{other:?}"),
     }
 }
@@ -328,6 +340,9 @@ pub(crate) fn type_arguments(ty: &ValueTy) -> Vec<ValueTy> {
         ValueTy::Con(_, _, args) | ValueTy::TyConApp(_, args) => args.clone(),
         // A polytype's body arguments are not instance-head arguments.
         ValueTy::Forall(_) => Vec::new(),
+        ValueTy::UnboxedTuple1(_)
+        | ValueTy::UnboxedTuple2(_, _)
+        | ValueTy::UnboxedTuple3(_, _, _) => Vec::new(),
         _ => Vec::new(),
     }
 }

@@ -1606,6 +1606,11 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
         // The retry signal is not user-comparable either; it ranks with the
         // callables for the same reason (no program orders it).
         Retry => 10,
+        // Compiler-side values appended after the existing ranks so no
+        // previously-built ordering shifts.
+        UnboxedTuple1(_) | UnboxedTuple2(_, _) | UnboxedTuple3(_, _, _) => 19,
+        ArrayHash { .. } => 20,
+        MutableArrayHash { .. } => 21,
     }
 }
 

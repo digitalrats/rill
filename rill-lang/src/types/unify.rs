@@ -48,6 +48,16 @@ fn rename_bound_ids(ty: &ValueTy, ren: &HashMap<TypeVarId, TypeVarId>) -> ValueT
                 body: rename_bound_ids(&p.body, &inner),
             }))
         }
+        ValueTy::UnboxedTuple1(a) => ValueTy::UnboxedTuple1(Box::new(rename_bound_ids(a, ren))),
+        ValueTy::UnboxedTuple2(a, b) => ValueTy::UnboxedTuple2(
+            Box::new(rename_bound_ids(a, ren)),
+            Box::new(rename_bound_ids(b, ren)),
+        ),
+        ValueTy::UnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+            Box::new(rename_bound_ids(a, ren)),
+            Box::new(rename_bound_ids(b, ren)),
+            Box::new(rename_bound_ids(c, ren)),
+        ),
         _ => ty.clone(),
     }
 }
@@ -125,6 +135,16 @@ fn value_contains_var_impl(
         ValueTy::Forall(p) => {
             !p.vars.iter().any(|(id, _)| *id == v)
                 && value_contains_var_impl(subst, &p.body, v, occurs_is_ctor, seen)
+        }
+        ValueTy::UnboxedTuple1(a) => value_contains_var_impl(subst, a, v, occurs_is_ctor, seen),
+        ValueTy::UnboxedTuple2(a, b) => {
+            value_contains_var_impl(subst, a, v, occurs_is_ctor, seen)
+                || value_contains_var_impl(subst, b, v, occurs_is_ctor, seen)
+        }
+        ValueTy::UnboxedTuple3(a, b, c) => {
+            value_contains_var_impl(subst, a, v, occurs_is_ctor, seen)
+                || value_contains_var_impl(subst, b, v, occurs_is_ctor, seen)
+                || value_contains_var_impl(subst, c, v, occurs_is_ctor, seen)
         }
         _ => false,
     }
@@ -209,6 +229,16 @@ fn collect_skolems(subst: &Subst, ty: &ValueTy, out: &mut Vec<(TypeVarId, String
                 }
             }
         }
+        ValueTy::UnboxedTuple1(a) => collect_skolems(subst, a, out),
+        ValueTy::UnboxedTuple2(a, b) => {
+            collect_skolems(subst, a, out);
+            collect_skolems(subst, b, out);
+        }
+        ValueTy::UnboxedTuple3(a, b, c) => {
+            collect_skolems(subst, a, out);
+            collect_skolems(subst, b, out);
+            collect_skolems(subst, c, out);
+        }
         _ => {}
     }
 }
@@ -234,6 +264,13 @@ fn lifted_unlifted_error(
     // symbol is only meaningful to the table that issued it.
     let name = match (a, b) {
         (ValueTy::Prim(n), _) | (_, ValueTy::Prim(n)) => format!("`{}`", env.names.name_of(*n)),
+        (ValueTy::UnboxedTuple1(_), _) | (_, ValueTy::UnboxedTuple1(_)) => "(# a #)".to_string(),
+        (ValueTy::UnboxedTuple2(_, _), _) | (_, ValueTy::UnboxedTuple2(_, _)) => {
+            "(# a, b #)".to_string()
+        }
+        (ValueTy::UnboxedTuple3(_, _, _), _) | (_, ValueTy::UnboxedTuple3(_, _, _)) => {
+            "(# a, b, c #)".to_string()
+        }
         _ => "an unlifted type".to_string(),
     };
     CompileError::Type {
@@ -416,7 +453,20 @@ pub fn unify_value(
                     // `TypeEnv::require_lifted_type`, and a `data` FIELD or a
                     // signature never reaches either because it states its type
                     // instead of unifying it.
-                    if matches!(other, ValueTy::Prim(_)) {
+                    // An unboxed tuple or an `Array#`/`MutableArray#` store is
+                    // unlifted too: a `*` variable cannot bind it.
+                    let other_unlifted = matches!(
+                        other,
+                        ValueTy::Prim(_)
+                            | ValueTy::UnboxedTuple1(_)
+                            | ValueTy::UnboxedTuple2(_, _)
+                            | ValueTy::UnboxedTuple3(_, _, _)
+                    ) || matches!(
+                        other,
+                        ValueTy::Con(n, _, _)
+                            if n.with_str(env, crate::types::compiler::is_unlifted_ctor).is_some()
+                    );
+                    if other_unlifted {
                         return Err(lifted_unlifted_error(env, &a, other, span));
                     }
                     // Occurs-check: a compound type containing this var would be
@@ -508,6 +558,40 @@ pub fn unify_value(
         (ValueTy::Forall(_), _) | (_, ValueTy::Forall(_)) => Err(CompileError::Type {
             msg: format!(
                 "cannot unify value type {} with {}: a polymorphic type is not a data type",
+                env.type_spelling(&a),
+                env.type_spelling(&b)
+            ),
+            span,
+        }),
+        // An unboxed tuple unifies positionally with the SAME arity only;
+        // an arity or component mismatch is the lifted/unlifted mismatch (an
+        // unboxed tuple is not a data type and has no other spelling).
+        (ValueTy::UnboxedTuple1(x), ValueTy::UnboxedTuple1(y)) => {
+            unify_value(env, x, y, subst, span)
+        }
+        (ValueTy::UnboxedTuple2(xa, xb), ValueTy::UnboxedTuple2(ya, yb)) => {
+            unify_value(env, xa, ya, subst, span)?;
+            unify_value(env, xb, yb, subst, span)
+        }
+        (ValueTy::UnboxedTuple3(xa, xb, xc), ValueTy::UnboxedTuple3(ya, yb, yc)) => {
+            unify_value(env, xa, ya, subst, span)?;
+            unify_value(env, xb, yb, subst, span)?;
+            unify_value(env, xc, yc, subst, span)
+        }
+        (
+            ValueTy::UnboxedTuple1(_)
+            | ValueTy::UnboxedTuple2(_, _)
+            | ValueTy::UnboxedTuple3(_, _, _),
+            _,
+        )
+        | (
+            _,
+            ValueTy::UnboxedTuple1(_)
+            | ValueTy::UnboxedTuple2(_, _)
+            | ValueTy::UnboxedTuple3(_, _, _),
+        ) => Err(CompileError::Type {
+            msg: format!(
+                "cannot unify value type {} with {}: an unboxed tuple is not a data type",
                 env.type_spelling(&a),
                 env.type_spelling(&b)
             ),

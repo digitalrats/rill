@@ -169,6 +169,16 @@ pub enum ValueTy {
     ///
     /// Boxed so a `ValueTy` slot does not widen by the polytype's fields.
     Forall(Box<PolyTy>),
+    /// An UNBOXED 1-tuple — GHC's `(# a #)`, the result shape of
+    /// `indexArray#`. Unlifted, not bindable by a type variable, not
+    /// comparable. Built only by compiler-owned modules (the hidden `#`
+    /// primitives); no source text can spell it.
+    UnboxedTuple1(Box<ValueTy>),
+    /// An UNBOXED 2-tuple — GHC's `(# a, b #)`, the result shape of
+    /// `newArray#`/`readArray#`/`unsafeFreezeArray#`/`unsafeThawArray#`.
+    UnboxedTuple2(Box<ValueTy>, Box<ValueTy>),
+    /// An UNBOXED 3-tuple — GHC's `(# a, b, c #)`.
+    UnboxedTuple3(Box<ValueTy>, Box<ValueTy>, Box<ValueTy>),
 }
 
 /// One nested `forall` polytype: bound variables, the class constraints over
@@ -206,7 +216,11 @@ fn is_comparable_vty(t: &ValueTy) -> bool {
         ValueTy::Var(_) | ValueTy::TyConVar(_) => true,
         ValueTy::TyConApp(_, args) => args.iter().all(is_comparable_vty),
         ValueTy::Con(_, _, args) => args.iter().all(is_comparable_vty),
-        ValueTy::Dict(_) | ValueTy::Forall(_) => false,
+        ValueTy::Dict(_)
+        | ValueTy::Forall(_)
+        | ValueTy::UnboxedTuple1(_)
+        | ValueTy::UnboxedTuple2(_, _)
+        | ValueTy::UnboxedTuple3(_, _, _) => false,
         _ => true,
     }
 }
@@ -1233,6 +1247,17 @@ impl Kind {
     pub fn of_unlifted() -> Kind {
         Kind {
             arity: 0,
+            unlifted: true,
+        }
+    }
+
+    /// The kind of an UNLIFTED type constructor expecting `arity` more type
+    /// arguments — GHC's `Array# :: * -> UnliftedType` and
+    /// `MutableArray# :: * -> * -> UnliftedType`. Unlike [`Self::of_arity`]
+    /// the RESULT is unlifted: an `Array# e` may not occupy a `*` slot.
+    pub fn of_unlifted_arity(arity: usize) -> Kind {
+        Kind {
+            arity,
             unlifted: true,
         }
     }
@@ -8990,6 +9015,11 @@ impl TypeEnv {
         names: &HashMap<TypeVarId, String>,
     ) -> Option<crate::ast::TypeExpr> {
         Some(match v {
+            // An unboxed tuple has no source syntax in this language (`#` is
+            // not a lexeme), so it cannot be rendered as a TypeExpr.
+            ValueTy::UnboxedTuple1(_)
+            | ValueTy::UnboxedTuple2(_, _)
+            | ValueTy::UnboxedTuple3(_, _, _) => return None,
             ValueTy::Con(sym, _, args) => {
                 let head = self.name_of(*sym);
                 let args = args
@@ -11511,6 +11541,12 @@ impl TypeEnv {
             let target = self.alias_final_expr(name)?;
             return self.type_expr_kind(target, Span::new(0, 0)).ok().flatten();
         }
+        // Hidden UNLIFTED type constructors (`Array#`, `MutableArray#`): their
+        // result is unlifted whatever their arity. They are compiler-owned
+        // (`#` cannot be written in source), so the table is one helper.
+        if let Some(arity) = crate::types::compiler::is_unlifted_ctor(name) {
+            return Some(Kind::of_unlifted_arity(arity));
+        }
         match self.type_entry(name)? {
             // An UNBOXED type is unlifted: `Int` is `*`, `Int#` is
             // `TYPE IntRep`. ASKED OF THE TYPE, never of a stored flag — the
@@ -11741,10 +11777,21 @@ impl TypeEnv {
             // `Void` is a lifted data type. A dictionary is compiler evidence,
             // never a value in a `*` slot, so it is not a type at all here.
             // A polytype is a `*`-kinded type (its body is).
+            ValueTy::Con(name, _, _)
+                if name
+                    .with_str(self, crate::types::compiler::is_unlifted_ctor)
+                    .is_some() =>
+            {
+                true
+            }
+            ValueTy::UnboxedTuple1(_)
+            | ValueTy::UnboxedTuple2(_, _)
+            | ValueTy::UnboxedTuple3(_, _, _) => true,
+            // A `Con`/`Newtype`/`Buffer`/`Thunk`/`String`/`Int`/`Double`/
+            // `Void` is a lifted data type. A dictionary is compiler evidence,
+            // never a value in a `*` slot, so it is not a type at all here.
+            // A polytype is a `*`-kinded type (its body is).
             ValueTy::Con(..) | ValueTy::Forall(_) => false,
-            // `Int#` and friends are `Prim`, so a `Con` naming one can only be
-            // a stale spelling from before the registry answered levity; treat
-            // it as unlifted if the registry still knows the name.
             _ => false,
         }
     }
@@ -13076,6 +13123,20 @@ impl TypeEnv {
                 let body = self.type_spelling_named(&p.body, &mut names);
                 format!("forall {}. {ctx}{body}", vars.join(" "))
             }
+            ValueTy::UnboxedTuple1(a) => {
+                format!("(# {} #)", self.type_spelling_named(a, names))
+            }
+            ValueTy::UnboxedTuple2(a, b) => format!(
+                "(# {}, {} #)",
+                self.type_spelling_named(a, names),
+                self.type_spelling_named(b, names)
+            ),
+            ValueTy::UnboxedTuple3(a, b, c) => format!(
+                "(# {}, {}, {} #)",
+                self.type_spelling_named(a, names),
+                self.type_spelling_named(b, names),
+                self.type_spelling_named(c, names)
+            ),
             ValueTy::Con(n, _, args) => {
                 // A built-in FORM is spelled with the syntax the user wrote
                 // (`[Int]`, `(a, b)`, `()`), not with the internal constructor
@@ -13885,6 +13946,11 @@ pub fn value_type_key(env: &TypeEnv, v: &ValueTy) -> Option<String> {
             // A polytype is not a registry key: no instance is declared for a
             // forall type.
             ValueTy::Forall(_) => return None,
+            // Unboxed tuples are unlifted compiler values; no instance is
+            // declared for them.
+            ValueTy::UnboxedTuple1(_)
+            | ValueTy::UnboxedTuple2(_, _)
+            | ValueTy::UnboxedTuple3(_, _, _) => return None,
             ValueTy::Con(n, owner, args) => {
                 let head = env.key_spelling(*n, *owner);
                 if args.is_empty() {
@@ -13972,6 +14038,12 @@ pub fn kind_rank(v: &ValueTy) -> i8 {
         // A polytype is not a data form either: it ranks above every data
         // form and the dictionary witness, appended at the next unused rank.
         ValueTy::Forall(_) => 14,
+        // Unboxed tuples are unlifted compiler-side values, not data forms;
+        // each arity takes the next unused rank so the ordering is total and
+        // one arity is distinguishable from another.
+        ValueTy::UnboxedTuple1(_) => 15,
+        ValueTy::UnboxedTuple2(_, _) => 16,
+        ValueTy::UnboxedTuple3(_, _, _) => 17,
     }
 }
 
@@ -14108,6 +14180,18 @@ impl Subst {
                     body,
                 }))
             }
+            ValueTy::UnboxedTuple1(a) => {
+                ValueTy::UnboxedTuple1(Box::new(self.resolve_value_depth(a, depth + 1)))
+            }
+            ValueTy::UnboxedTuple2(a, b) => ValueTy::UnboxedTuple2(
+                Box::new(self.resolve_value_depth(a, depth + 1)),
+                Box::new(self.resolve_value_depth(b, depth + 1)),
+            ),
+            ValueTy::UnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+                Box::new(self.resolve_value_depth(a, depth + 1)),
+                Box::new(self.resolve_value_depth(b, depth + 1)),
+                Box::new(self.resolve_value_depth(c, depth + 1)),
+            ),
             _ => t.clone(),
         }
     }

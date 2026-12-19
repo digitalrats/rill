@@ -1860,6 +1860,23 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                     let _ = self.vm.heap.arena.copy(*e);
                 }
             }
+            Value::UnboxedTuple1(a) => {
+                let _ = self.vm.heap.arena.copy(*a);
+            }
+            Value::UnboxedTuple2(a, b) => {
+                let _ = self.vm.heap.arena.copy(*a);
+                let _ = self.vm.heap.arena.copy(*b);
+            }
+            Value::UnboxedTuple3(a, b, c) => {
+                let _ = self.vm.heap.arena.copy(*a);
+                let _ = self.vm.heap.arena.copy(*b);
+                let _ = self.vm.heap.arena.copy(*c);
+            }
+            Value::ArrayHash { elems } | Value::MutableArrayHash { elems, .. } => {
+                for e in elems {
+                    let _ = self.vm.heap.arena.copy(*e);
+                }
+            }
             Value::Set { elems } => {
                 for e in elems {
                     let _ = self.vm.heap.arena.copy(*e);

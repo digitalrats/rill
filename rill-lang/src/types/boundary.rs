@@ -86,6 +86,12 @@ pub enum BoundTy {
         /// The body.
         body: Box<BoundTy>,
     },
+    /// An unboxed 1-tuple `(# a #)`.
+    UnboxedTuple1(Box<BoundTy>),
+    /// An unboxed 2-tuple `(# a, b #)`.
+    UnboxedTuple2(Box<BoundTy>, Box<BoundTy>),
+    /// An unboxed 3-tuple `(# a, b, c #)`.
+    UnboxedTuple3(Box<BoundTy>, Box<BoundTy>, Box<BoundTy>),
 }
 
 impl BoundTy {
@@ -112,6 +118,11 @@ impl BoundTy {
             BoundTy::TyConApp(v, args) => {
                 let inner: Vec<String> = args.iter().map(|a| a.render()).collect();
                 format!("k{v} {}", inner.join(" "))
+            }
+            BoundTy::UnboxedTuple1(a) => format!("(# {} #)", a.render()),
+            BoundTy::UnboxedTuple2(a, b) => format!("(# {}, {} #)", a.render(), b.render()),
+            BoundTy::UnboxedTuple3(a, b, c) => {
+                format!("(# {}, {}, {} #)", a.render(), b.render(), c.render())
             }
             BoundTy::Forall {
                 vars,
@@ -167,6 +178,15 @@ pub fn export_ty(ty: &ValueTy, names: &Interner) -> BoundTy {
             constraints: p.constraints.clone(),
             body: Box::new(export_ty(&p.body, names)),
         },
+        ValueTy::UnboxedTuple1(a) => BoundTy::UnboxedTuple1(Box::new(export_ty(a, names))),
+        ValueTy::UnboxedTuple2(a, b) => {
+            BoundTy::UnboxedTuple2(Box::new(export_ty(a, names)), Box::new(export_ty(b, names)))
+        }
+        ValueTy::UnboxedTuple3(a, b, c) => BoundTy::UnboxedTuple3(
+            Box::new(export_ty(a, names)),
+            Box::new(export_ty(b, names)),
+            Box::new(export_ty(c, names)),
+        ),
     }
 }
 
@@ -204,6 +224,15 @@ pub fn import_ty(ty: &BoundTy, names: &Interner) -> ValueTy {
             constraints: constraints.clone(),
             body: import_ty(body, names),
         })),
+        BoundTy::UnboxedTuple1(a) => ValueTy::UnboxedTuple1(Box::new(import_ty(a, names))),
+        BoundTy::UnboxedTuple2(a, b) => {
+            ValueTy::UnboxedTuple2(Box::new(import_ty(a, names)), Box::new(import_ty(b, names)))
+        }
+        BoundTy::UnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+            Box::new(import_ty(a, names)),
+            Box::new(import_ty(b, names)),
+            Box::new(import_ty(c, names)),
+        ),
     }
 }
 

@@ -242,3 +242,6 @@ mod variant_is_a_name;
 mod world_errors;
 #[path = "world_seat.rs"]
 mod world_seat;
+
+#[path = "array_hash.rs"]
+mod array_hash;

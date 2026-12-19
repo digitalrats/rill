@@ -81,6 +81,14 @@ pub enum ValueKind {
     /// An opaque primitive handle (`World`, `STState`, `STRef`). Source code
     /// can neither construct nor inspect one; only compiler primitives do.
     Opaque,
+    /// An unboxed tuple `(# a, b #)` — a compiler-side result shape of the
+    /// hidden `#` primitives. Never a source-spelled value.
+    UnboxedTuple,
+    /// An `Array# e` element store: GHC's immutable primitive array.
+    ArrayHash,
+    /// A `MutableArray# s e` element store: GHC's mutable primitive array,
+    /// region-owned inside `runST`.
+    MutableArrayHash,
 }
 
 /// The primitive a [`Value::BuiltinCallable`] runs.
@@ -356,6 +364,29 @@ pub enum Value<T: rill_core::math::Transcendental> {
         /// Memo/black-hole cell for a suspended application, if any.
         cell: Option<ArenaRef>,
     },
+    /// An unboxed 1-tuple `(# a #)` — the result shape of `indexArray#`.
+    UnboxedTuple1(ArenaRef),
+    /// An unboxed 2-tuple `(# a, b #)` — the result shape of `newArray#` and
+    /// friends.
+    UnboxedTuple2(ArenaRef, ArenaRef),
+    /// An unboxed 3-tuple `(# a, b, c #)`.
+    UnboxedTuple3(ArenaRef, ArenaRef, ArenaRef),
+    /// An `Array# e` element store: GHC's immutable primitive array over
+    /// boxed/lifted elements (settled design: elements are arena refs like
+    /// every other value). Region-independent once frozen.
+    ArrayHash {
+        /// Elements in flat offset order.
+        elems: Vec<ArenaRef>,
+    },
+    /// A `MutableArray# s e` element store: GHC's mutable primitive array,
+    /// allocatable inside an ST region and frozen/thawed in place.
+    MutableArrayHash {
+        /// Elements in flat offset order.
+        elems: Vec<ArenaRef>,
+        /// Owning region id (0 = persistent / outside a region). A region
+        /// exit releases arrays allocated in it.
+        region: u32,
+    },
     /// A live built-in algorithm instance: a handle into the world's growing
     /// instance table.
     ///
@@ -443,6 +474,11 @@ impl<T: rill_core::math::Transcendental> Value<T> {
             Value::Retry => ValueKind::Callable,
             Value::Builtin { .. } => ValueKind::Callable,
             Value::StgPrim { .. } => ValueKind::Callable,
+            Value::UnboxedTuple1(_)
+            | Value::UnboxedTuple2(_, _)
+            | Value::UnboxedTuple3(_, _, _) => ValueKind::UnboxedTuple,
+            Value::ArrayHash { .. } => ValueKind::ArrayHash,
+            Value::MutableArrayHash { .. } => ValueKind::MutableArrayHash,
         }
     }
 
@@ -579,6 +615,26 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
                 f(*h);
                 f(*t);
             }
+            Value::UnboxedTuple1(a) => f(*a),
+            Value::UnboxedTuple2(a, b) => {
+                f(*a);
+                f(*b);
+            }
+            Value::UnboxedTuple3(a, b, c) => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
+            Value::ArrayHash { elems } => {
+                for &e in elems {
+                    f(e);
+                }
+            }
+            Value::MutableArrayHash { elems, .. } => {
+                for &e in elems {
+                    f(e);
+                }
+            }
             _ => {}
         }
     }
@@ -591,6 +647,8 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
             // The pooled buffer serves the element refs, exactly like the List/Set
             // arm; the bounds ref is copied by value (a plain `ArenaRef`).
             Value::Array { elems, .. } => Some((4, elems.len())),
+            Value::ArrayHash { elems } => Some((5, elems.len())),
+            Value::MutableArrayHash { elems, .. } => Some((6, elems.len())),
             _ => None,
         };
         let Some((kind, n)) = shape else {
@@ -616,6 +674,17 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
                     elems: buf,
                 })
             }
+            (5, Value::ArrayHash { elems }) => {
+                buf.extend_from_slice(elems);
+                Ok(Value::ArrayHash { elems: buf })
+            }
+            (6, Value::MutableArrayHash { elems, region }) => {
+                buf.extend_from_slice(elems);
+                Ok(Value::MutableArrayHash {
+                    elems: buf,
+                    region: *region,
+                })
+            }
             _ => Ok(self.clone()),
         }
     }
@@ -628,6 +697,8 @@ impl<T: rill_core::math::Transcendental> ArenaValue for Value<T> {
             // copied by value, never pooled — symmetric with the shape arm in
             // `clone_pooled` (the `(4, …)` slot), keeping take/put paired.
             Value::Array { elems, .. } => Some(std::mem::take(elems)),
+            Value::ArrayHash { elems } => Some(std::mem::take(elems)),
+            Value::MutableArrayHash { elems, .. } => Some(std::mem::take(elems)),
             _ => None,
         }
     }

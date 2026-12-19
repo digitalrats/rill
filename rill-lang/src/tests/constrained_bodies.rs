@@ -42,10 +42,15 @@ fn mentions_var(t: &ValueTy, id: TypeVarId) -> bool {
         ValueTy::Prim(_) | ValueTy::Dict(_) | ValueTy::Bottom => false,
         // A polytype's bound variables are not free; a free variable in the
         // body is mentioned.
-        ValueTy::Forall(p) => !p.vars.iter().any(|(b, _)| *b == id) && mentions_var(&p.body, id), // `String` is `[Char]`, an ordinary `Con` application: the `Con` arm above
-                                                                                                  // already folds its argument.
-                                                                                                  // The element is part of the buffer type, so a variable inside it is
-                                                                                                  // mentioned by the type.
+        ValueTy::Forall(p) => !p.vars.iter().any(|(b, _)| *b == id) && mentions_var(&p.body, id),
+        ValueTy::UnboxedTuple1(a) => mentions_var(a, id),
+        ValueTy::UnboxedTuple2(a, b) => mentions_var(a, id) || mentions_var(b, id),
+        ValueTy::UnboxedTuple3(a, b, c) => {
+            mentions_var(a, id) || mentions_var(b, id) || mentions_var(c, id)
+        } // `String` is `[Char]`, an ordinary `Con` application: the `Con` arm above
+          // already folds its argument.
+          // The element is part of the buffer type, so a variable inside it is
+          // mentioned by the type.
     }
 }
 
