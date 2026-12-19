@@ -1,7 +1,7 @@
 # rill-lang: full rank-N polymorphism
 
 Date: 2026-12-19
-Status: design draft, pending builder check and approval
+Status: accepted and implemented (Tasks 1-4 committed; see `docs/superpowers/plans/2026-12-19-rank-n.md`)
 Branch: `feature/rill-lang-haskell2010-conformance`
 
 ## Context
