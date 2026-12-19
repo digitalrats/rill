@@ -2476,30 +2476,55 @@ impl<'a> Lowerer<'a> {
         // variables here left `\arr -> arrayAccum arr …` with `arr : Var`, which
         // defaulted to `Double` and made `arrayAccum` reject a `Double` where an
         // `Array` was required.
-        let callee_expected: Option<ValueTy> = expected.map(|exp| {
-            let arg_tys: Vec<ValueTy> = args
-                .iter()
-                .map(|a| {
-                    // A failed probe is not a reason to invent a type; fall back
-                    // to a fresh variable, which is what the caller had before
-                    // and which the body's own demands can still solve.
-                    {
-                        let probed = self.peek_value_ty(a);
-                        probed
-                    }
-                    .unwrap_or_else(|| {
-                        let v = self.next_tyvar;
-                        self.next_tyvar += 1;
-                        ValueTy::Var(v)
-                    })
-                })
-                .collect();
+        let probe_arg = |this: &mut Self, a: &Expr| -> ValueTy {
+            this.peek_value_ty(a).unwrap_or_else(|| {
+                let v = this.next_tyvar;
+                this.next_tyvar += 1;
+                ValueTy::Var(v)
+            })
+        };
+        let mut callee_expected: Option<ValueTy> = expected.map(|exp| {
+            let arg_tys: Vec<ValueTy> = args.iter().map(|a| probe_arg(self, a)).collect();
             let arg_ty = arg_tys
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| ValueTy::double_ty(&self.env));
             ValueTy::thunk(arg_ty, exp.clone())
         });
+        if callee_expected.is_none() && !args.is_empty() {
+            // A `Forall`-typed callee (a polymorphic lambda argument substituted
+            // into a rank-N caller's body, a polymorphic local, a field
+            // projection): instantiate its binders with fresh lowering variables
+            // and unify the body's first parameter against the actual argument's
+            // static type, so the lambda's parameters take the concrete type of
+            // THIS use (`(\x -> x == x) (1::Int)` at Int, `… (1.0::Double)` at
+            // Double).
+            let rec = self
+                .value_ty_at((callee.span().start, callee.span().end))
+                .or_else(|| self.peek_value_ty(callee));
+            if let Some(ValueTy::Forall(p)) = rec {
+                let mut repl: HashMap<crate::types::ty::TypeVarId, ValueTy> = HashMap::new();
+                for (id, _) in &p.vars {
+                    let v = self.next_tyvar;
+                    self.next_tyvar += 1;
+                    repl.insert(*id, ValueTy::Var(v));
+                }
+                let mut body = crate::types::infer::subst_bound_vars_pub(&p.body, &repl);
+                let arg_ty = probe_arg(self, &args[0]);
+                let mut subst = Subst::default();
+                if let ValueTy::Thunk(param, ret) = &body {
+                    let _ = crate::types::unify::unify_value(
+                        self.env,
+                        param.as_ref(),
+                        &arg_ty,
+                        &mut subst,
+                        span,
+                    );
+                    body = ValueTy::thunk(subst.resolve_value(param), subst.resolve_value(ret));
+                }
+                callee_expected = Some(body);
+            }
+        }
         let (cr, cty) = match &callee_expected {
             Some(ce) => self.lower_value_expected(callee, Some(ce))?,
             None => self.lower_value(callee)?,
@@ -3815,6 +3840,16 @@ impl<'a> Lowerer<'a> {
                 // [`Self::lower_signature_less_apply_site`].
                 if let Some(out) = self
                     .lower_signature_less_apply_site(name, call_owner, call_args, expected, *span)
+                {
+                    return out;
+                }
+                // A rank-N parameter (`forall a. C a => ...`) or a constrained
+                // polymorphic result: there are no runtime dictionaries, so a
+                // class-constrained polymorphic argument is statically
+                // specialized at the call site, and the shapes that cannot be
+                // specialized report an explicit error.
+                if let Some(out) =
+                    self.lower_rank_n_apply_site(name, call_owner, call_args, expected, *span)
                 {
                     return out;
                 }
@@ -6553,6 +6588,24 @@ impl<'a> Lowerer<'a> {
                 // args, re-applying them with the remaining args on call.
                 let callee_res = self.lower_value_ref(name, *span);
                 let (callee_reg, callee_ty) = callee_res?;
+                // A class-constrained polymorphic VALUE (`g :: forall a. Num a
+                // => a -> a` from a data field or a local binding) cannot be
+                // applied without a concrete instance per use: there are no
+                // runtime dictionaries, and this site has no receiver body to
+                // specialize. Report it explicitly instead of dispatching a
+                // type-erased closure.
+                if let ValueTy::Forall(p) = &callee_ty {
+                    if !p.constraints.is_empty() {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "cannot specialize class-constrained polymorphic value \
+                                 `{name}` without runtime dictionaries (applied as a value, \
+                                 not a direct argument to a non-recursive definition)"
+                            ),
+                            span: *span,
+                        });
+                    }
+                }
                 match &callee_ty {
                     ValueTy::Thunk(_, _) => {
                         let (arg_refs, ret_ref) = crate::types::ty::flatten_thunk(&callee_ty);
@@ -9470,6 +9523,131 @@ impl<'a> Lowerer<'a> {
         Ok((reg, ty))
     }
 
+    /// Lower a call to a definition whose signature carries a class-constrained
+    /// polymorphic parameter or result.
+    ///
+    /// There are no runtime dictionaries: a class-constrained polymorphic value
+    /// (`forall a. Eq a => a -> Bool`) cannot be compiled as one generic closure
+    /// because its method calls need a concrete instance per use. When the
+    /// receiver is a non-recursive inlinable definition and the argument is
+    /// supplied directly, the call is specialized by substituting the argument
+    /// expression for the parameter in the receiver's body, so each occurrence
+    /// lowers the argument at its own instantiated type (`g 1` at `Int`,
+    /// `g 1.0` at `Double`). The shapes that cannot be specialized statically
+    /// (a recursive or non-inlinable receiver, a constrained forall in result
+    /// position) report an explicit error instead of dispatching wrongly.
+    fn lower_rank_n_apply_site(
+        &mut self,
+        name: &str,
+        owner: crate::types::ty::ModuleId,
+        call_args: &[Expr],
+        expected: Option<&ValueTy>,
+        span: Span,
+    ) -> Option<Result<(usize, ValueTy), CompileError>> {
+        let is_constrained_forall =
+            |t: &ValueTy| -> bool { matches!(t, ValueTy::Forall(p) if !p.constraints.is_empty()) };
+        let scheme = self.scheme_of(name)?.clone();
+        let (_, ret_ty) = crate::types::ty::flatten_thunk(&scheme.ty.vty);
+        let ret_constrained = is_constrained_forall(ret_ty);
+        let param_tys = self.fn_param_tys(name)?;
+        let first_forall = param_tys
+            .iter()
+            .position(|t| matches!(t, ValueTy::Forall(_)));
+        if !ret_constrained && first_forall.is_none() {
+            return None;
+        }
+        let constrained = ret_constrained || param_tys.iter().any(|t| is_constrained_forall(t));
+        if !constrained {
+            // Unconstrained rank-N calls lower through the ordinary closure
+            // path (a type-agnostic lambda needs no specialization).
+            return None;
+        }
+        let unsupported = |what: &str| {
+            Some(Err(CompileError::Type {
+                msg: format!(
+                    "cannot specialize class-constrained polymorphic value `{name}` \
+                     without runtime dictionaries ({what})"
+                ),
+                span,
+            }))
+        };
+        if ret_constrained {
+            return unsupported("constrained forall in result position");
+        }
+        let decl = self.lookup(name, owner).cloned()?;
+        let Decl::Eval { sig: _, .. } = &decl else {
+            return None;
+        };
+        let Some(i) = first_forall else {
+            return None;
+        };
+        if call_args.len() <= i {
+            // Partial application before the polymorphic argument is reached:
+            // the ordinary closure path handles the remaining parameters.
+            return None;
+        }
+        let decl_params = crate::types::infer::decl_head_params(&decl);
+        if decl_params.len() != param_tys.len() || call_args.len() > decl_params.len() {
+            return None;
+        }
+        if crate::reduce::is_self_recursive(&decl)
+            || self.recursive_locals.contains(name)
+            || crate::reduce::has_bang_param(&decl)
+        {
+            return unsupported("receiver is recursive or not inlinable");
+        }
+        // Drop the polymorphic parameter's lambda, substitute the argument
+        // expression for it in the remaining body, and lower the other
+        // arguments as ordinary bindings.
+        let (params, body) = crate::types::ty::peel_lambda_nest(decl_params.len(), decl.body());
+        if params.len() != decl_params.len() {
+            return unsupported("receiver body does not bind every declared parameter");
+        }
+        let arg_name = params[i].name.clone();
+        let mut subst: HashMap<String, Expr> = HashMap::new();
+        subst.insert(arg_name.clone(), call_args[i].clone());
+        let replaced_body = crate::reduce::substitute(body, &subst);
+        let writer = self
+            .env
+            .value_decl(name, owner)
+            .map(|(m, _)| m)
+            .unwrap_or(self.module);
+        let bound: HashSet<String> = params
+            .iter()
+            .filter(|p| p.name != arg_name)
+            .map(|p| p.name.clone())
+            .collect();
+        let replaced_body = qualify_refs(&replaced_body, writer, self.env, &bound);
+        // Lower and bind the other arguments.
+        let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
+        let mut ctor_scope: HashMap<String, Option<String>> = HashMap::new();
+        for (j, p) in params.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let arg = &call_args[j];
+            let expected_arg = param_tys.get(j).filter(|t| is_concrete_ty(t));
+            let (r, t) = match expected_arg {
+                Some(exp) => match self.lower_value_expected(arg, Some(exp)) {
+                    Ok(x) => x,
+                    Err(e) => return Some(Err(e)),
+                },
+                None => match self.lower_value(arg) {
+                    Ok(x) => x,
+                    Err(e) => return Some(Err(e)),
+                },
+            };
+            scope.insert(p.name.clone(), (Local::Reg(r), t));
+            ctor_scope.insert(p.name.clone(), self.static_scrutinee_ctor(arg));
+        }
+        self.value_locals.push(scope);
+        self.value_local_ctors.push(ctor_scope);
+        let res = self.lower_with_where_defs(decl.where_decls(), &replaced_body, expected);
+        self.value_locals.pop();
+        self.value_local_ctors.pop();
+        Some(res)
+    }
+
     /// Whether `name` is a DEFERRED signature-less curried definition — one
     /// whose per-call-site specialization
     /// ([`Self::lower_signature_less_apply`]) is the only way to compile it,
@@ -11927,10 +12105,32 @@ impl<'a> Lowerer<'a> {
             .filter(|s| s.span == span && s.class == class_name)
             .map(|s| &s.evidence)
             .collect();
+        // ONE SPAN CAN CARRY SEVERAL CONCRETE EVIDENCES. A rank-N parameter
+        // specialized by substitution (or any body compiled at more than one
+        // instantiation) shares one AST, and inference records one selection per
+        // instantiation at that span. The CONCRETE OPERAND TYPE is what tells
+        // them apart: `g 1` and `g 1.0` at `g :: forall a. Eq a => a -> Bool`
+        // both compile `x == x` at the same span, once at `Int` and once at
+        // `Double`. Prefer the evidence whose type key matches the operand.
+        let operand_key = operand_ty
+            .filter(|t| is_concrete_ty(t))
+            .and_then(|t| crate::types::ty::value_type_key(self.env, t));
+        let key_matches = |t: &ValueTy| -> bool {
+            operand_key.is_some() && crate::types::ty::value_type_key(self.env, t) == operand_key
+        };
+        let has_matching = candidates.iter().any(|t| key_matches(t));
         candidates.sort_by_key(|t| match t {
-            ValueTy::Dict(_) => 2u8,
-            t if is_concrete_ty(t) => 0,
-            _ => 1,
+            ValueTy::Dict(_) => 3u8,
+            t if is_concrete_ty(t) => {
+                if has_matching && key_matches(t) {
+                    0
+                } else if has_matching {
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => 2,
         });
         let evidence = candidates.first().map(|t| (*t).clone())?;
         // A GIVEN witness (`Dict("Ord")`) is NOT "no instance": it says the

@@ -9919,6 +9919,13 @@ fn instantiate_forall(ctx: &mut Ctx, p: &PolyTy, span: Span) -> ValueTy {
 
 /// Replace bound type variables in a polytype body with `repl` (a nested
 /// forall that rebinds an id shadows the outer substitution).
+/// [`subst_bound_vars`] exposed for lowering's `Forall` instantiation at an
+/// application site (a polymorphic lambda argument specialized to the actual
+/// argument type).
+pub(crate) fn subst_bound_vars_pub(ty: &ValueTy, repl: &HashMap<TypeVarId, ValueTy>) -> ValueTy {
+    subst_bound_vars(ty, repl)
+}
+
 fn subst_bound_vars(ty: &ValueTy, repl: &HashMap<TypeVarId, ValueTy>) -> ValueTy {
     match ty {
         ValueTy::Var(v) | ValueTy::TyConVar(v) => {

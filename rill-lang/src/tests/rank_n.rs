@@ -5,6 +5,7 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+use crate::arena::Value32;
 use crate::lexer::tokenize;
 use crate::mode::Mode;
 use crate::parser::parse;
@@ -454,5 +455,161 @@ fn runst_array_non_starray_rejected_general() {
     assert!(
         !msg.contains("runSTArray body must produce"),
         "the ST-specific runSTArray wording must be gone, got: {msg}"
+    );
+}
+
+// Task 4: lowering erasure and static specialization of rank-N calls.
+
+/// Compile and run `src`, returning the world, IR, and the forced single
+/// result value.
+fn run_probe(
+    src: &str,
+) -> Result<
+    (
+        crate::vm::Vm<f32, 256>,
+        crate::ir::Ir,
+        crate::arena::Value32,
+    ),
+    crate::CompileError,
+> {
+    use crate::ffi::ForeignRegistry;
+    let (decls, expr) = src.rsplit_once("probe = ").expect("source must bind probe");
+    let expr = expr.trim().trim_end_matches(';');
+    let decls = if decls.trim_start().starts_with("{-#") {
+        decls.to_string()
+    } else {
+        format!("{{-# MODE complete #-}}\n{decls}")
+    };
+    let ir = crate::compile_eval::<f32, 256>(&decls, expr, Mode::Complete)?;
+    let mut world = crate::vm::Vm::<f32, 256>::new(crate::program::WorldConfig {
+        ffi: Some(ForeignRegistry::new()),
+        params: rill_core::Params::new(common::RATE),
+        ..Default::default()
+    });
+    crate::test_eval(&ir, &mut world)?;
+    let v = world.result().expect("the run must produce a result");
+    let forced = world.test_force(v);
+    let forced_value = world
+        .arena()
+        .get(forced)
+        .cloned()
+        .expect("result ref resolves");
+    Ok((world, ir, forced_value))
+}
+
+fn run_probe_double(src: &str) -> f64 {
+    let (world, _, v) = run_probe(src).unwrap_or_else(|e| panic!("`{src}` must run: {e}"));
+    common::un_double(&world, &v).unwrap_or_else(|| panic!("expected Double, got {v:?}"))
+}
+
+/// Run `src` and force the two fields of its `Tuple2` result.
+fn run_probe_pair(src: &str) -> (crate::vm::Vm<f32, 256>, Value32, Value32) {
+    let (mut world, _, v) = run_probe(src).unwrap_or_else(|e| panic!("`{src}` must run: {e}"));
+    let (a, b) = common::pair_values_forced(&mut world, &v);
+    (world, a, b)
+}
+
+#[test]
+fn rank2_unconstrained_calls_evaluate() {
+    let head = "f :: (forall a. a -> a) -> (Int, Double);\nf g = (g 1, g 2.0);\n";
+    let (world, av, bv) = run_probe_pair(&format!("{head}probe = f (\\x -> x);"));
+    assert_eq!(common::un_int(&world, &av), Some(1));
+    assert_eq!(common::un_double(&world, &bv), Some(2.0));
+    // `f id` and `f myid` too.
+    for (why, tail) in [
+        ("id", "probe = f id;"),
+        ("myid", "myid x = x;\nprobe = f myid;"),
+    ] {
+        assert!(
+            run_probe(&format!("{head}{tail}")).is_ok(),
+            "{why}: passing a polymorphic value must run"
+        );
+    }
+}
+
+#[test]
+fn rank2_int_result_evaluates() {
+    let head = "f :: (forall a. a -> a) -> Int;\nf g = g 1;\n";
+    for (why, tail) in [("lambda", "probe = f (\\x -> x);"), ("id", "probe = f id;")] {
+        let (world, _, v) =
+            run_probe(&format!("{head}{tail}")).unwrap_or_else(|e| panic!("{why}: must run: {e}"));
+        assert_eq!(common::un_int(&world, &v), Some(1), "{why}");
+    }
+}
+
+#[test]
+fn result_forall_evaluates() {
+    for (why, body) in [("lambda", "f n x = x"), ("id", "f n = id")] {
+        let src = format!("f :: Int -> forall a. a -> a;\n{body};\nprobe = (f 1 2, f 1 2.0);");
+        let (world, av, bv) = run_probe_pair(&src);
+        assert_eq!(common::un_int(&world, &av), Some(2), "{why}");
+        assert_eq!(common::un_double(&world, &bv), Some(2.0), "{why}");
+    }
+}
+
+#[test]
+fn data_field_forall_evaluates() {
+    let src = "data T = T (forall a. a -> a);\ng (T k) = (k 1, k 2.0);\nprobe = g (T id);";
+    let (world, av, bv) = run_probe_pair(src);
+    assert_eq!(common::un_int(&world, &av), Some(1));
+    assert_eq!(common::un_double(&world, &bv), Some(2.0));
+
+    let src = "newtype N = N (forall a. a -> a);\nunN (N g) = g;\nprobe = (unN (N id) 1, unN (N id) 2.0);";
+    let (world, av, bv) = run_probe_pair(src);
+    assert_eq!(common::un_int(&world, &av), Some(1));
+    assert_eq!(common::un_double(&world, &bv), Some(2.0));
+}
+
+#[test]
+fn annot_forall_evaluates() {
+    let src = "probe = ((id :: forall a. a -> a) 1, (id :: forall a. a -> a) 2.0);";
+    let (world, av, bv) = run_probe_pair(src);
+    assert_eq!(common::un_int(&world, &av), Some(1));
+    assert_eq!(common::un_double(&world, &bv), Some(2.0));
+}
+
+#[test]
+fn constrained_rank2_direct_arg_evaluates() {
+    let src = "f :: (forall a. Eq a => a -> Bool) -> (Bool, Bool);\nf g = (g (1::Int), g (1.0::Double));\nprobe = f (\\x -> x == x);";
+    let (_, a, b) = run_probe_pair(src);
+    assert_eq!(a.as_bool(), Some(true), "g 1 == g 1 at Int");
+    assert_eq!(b.as_bool(), Some(true), "g 1.0 == g 1.0 at Double");
+}
+
+#[test]
+fn constrained_rank2_num_lambda_evaluates() {
+    let src = "f :: (forall a. Num a => a -> a) -> (Int, Double);\nf g = (g 1, g 1.5);\nprobe = f (\\x -> x + 1);";
+    let (world, av, bv) = run_probe_pair(src);
+    assert_eq!(common::un_int(&world, &av), Some(2));
+    assert_eq!(common::un_double(&world, &bv), Some(2.5));
+}
+
+#[test]
+fn constrained_rank2_recursive_receiver_rejected_at_lowering() {
+    let src = "f :: Int -> (forall a. Eq a => a -> Bool) -> Bool;\nf 0 g = g (1::Int);\nf n g = f (n - 1) g;\nprobe = f 3 (\\x -> x == x);";
+    let msg = eval_err_msg(src);
+    assert!(
+        msg.contains("cannot specialize class-constrained polymorphic value"),
+        "expected the explicit unsupported-shape error, got: {msg}"
+    );
+}
+
+#[test]
+fn constrained_result_forall_lowering_rejected() {
+    let src = "f :: Int -> forall a. Num a => a -> a;\nf n x = x + 1;\nprobe = (f 1 (2::Int), f 1 (2.5::Double));";
+    let msg = eval_err_msg(src);
+    assert!(
+        msg.contains("cannot specialize class-constrained polymorphic value"),
+        "expected the explicit unsupported-shape error, got: {msg}"
+    );
+}
+
+#[test]
+fn constrained_field_forall_lowering_rejected() {
+    let src = "data T = T (forall a. Num a => a -> a);\nmk = T (\\x -> x + 1);\nuse (T g) = (g 1, g 2.0);\nprobe = use mk;";
+    let msg = eval_err_msg(src);
+    assert!(
+        msg.contains("cannot specialize class-constrained polymorphic value"),
+        "expected the explicit unsupported-shape error, got: {msg}"
     );
 }
