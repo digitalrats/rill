@@ -1220,6 +1220,19 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                         1 => Some(*t),
                         _ => None,
                     },
+                    // Unboxed tuple components are projected by index.
+                    Some(Value::UnboxedTuple1(a)) => (field == 0).then_some(*a),
+                    Some(Value::UnboxedTuple2(a, b)) => match field {
+                        0 => Some(*a),
+                        1 => Some(*b),
+                        _ => None,
+                    },
+                    Some(Value::UnboxedTuple3(a, b, c)) => match field {
+                        0 => Some(*a),
+                        1 => Some(*b),
+                        2 => Some(*c),
+                        _ => None,
+                    },
                     Some(Value::Bottom) => None,
                     _ => None,
                 };

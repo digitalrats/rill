@@ -262,6 +262,16 @@ fn collect_bound_vars(p: &Pattern, out: &mut Vec<String>) {
             }
         }
         Pattern::Bang(inner) => collect_bound_vars(inner, out),
+        Pattern::UnboxedTuple1(a) => collect_bound_vars(a, out),
+        Pattern::UnboxedTuple2(a, b) => {
+            collect_bound_vars(a, out);
+            collect_bound_vars(b, out);
+        }
+        Pattern::UnboxedTuple3(a, b, c) => {
+            collect_bound_vars(a, out);
+            collect_bound_vars(b, out);
+            collect_bound_vars(c, out);
+        }
         _ => {}
     }
 }

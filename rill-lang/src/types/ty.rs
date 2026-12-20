@@ -1702,6 +1702,9 @@ impl NewtypeInfo {
                 TypeExpr::TApp(head, _) => head.clone(),
                 _ => String::new(),
             },
+            TypeExpr::TUnboxedTuple1(_)
+            | TypeExpr::TUnboxedTuple2(_, _)
+            | TypeExpr::TUnboxedTuple3(_, _, _) => "(#,#)".into(),
         }
     }
 }
@@ -2160,6 +2163,18 @@ fn substitute_tyvars_in(
             }))
         }
         TypeExpr::TConstrained(_, inner) => substitute_tyvars_in(inner, tyvars, bound, env, owner),
+        TypeExpr::TUnboxedTuple1(a) => {
+            ValueTy::UnboxedTuple1(Box::new(substitute_tyvars_in(a, tyvars, bound, env, owner)))
+        }
+        TypeExpr::TUnboxedTuple2(a, b) => ValueTy::UnboxedTuple2(
+            Box::new(substitute_tyvars_in(a, tyvars, bound, env, owner)),
+            Box::new(substitute_tyvars_in(b, tyvars, bound, env, owner)),
+        ),
+        TypeExpr::TUnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+            Box::new(substitute_tyvars_in(a, tyvars, bound, env, owner)),
+            Box::new(substitute_tyvars_in(b, tyvars, bound, env, owner)),
+            Box::new(substitute_tyvars_in(c, tyvars, bound, env, owner)),
+        ),
     }
 }
 
@@ -6524,20 +6539,20 @@ impl TypeEnv {
         // before `Tuple2` is declared — measured: it reported `too many arguments
         // in (i, i); Tuple2 has kind *`.
         let signatures: Vec<crate::ast::TypeExpr> = compiler.kind_signatures().cloned().collect();
-        // ---- `Unlifted`: the four unlifted primitive types ----------------
+        // ---- `RLC.prim`: the hidden UNLIFTED primitive types --------------
         //
-        // The BOTTOM of the graph: `Int#`, `Double#`, `Char#`, `ByteArray#`
-        // declare nothing, so this module depends on NOTHING. That is what makes
-        // the layers acyclic:
+        // The BOTTOM of the graph: `Int#`, `Double#`, `Char#`, `ByteArray#`,
+        // `State#`, `Array#`, `MutableArray#` declare nothing here, so this
+        // module depends on NOTHING. That is what makes the layers acyclic:
         //
-        //     Unlifted    -> nothing
-        //     Compiler    -> Unlifted    `data Int = I# Int#`
-        //     primitives  -> Compiler    `__show_int`, `length`
-        //     prelude     -> primitives  classes, instances, language code
+        //     RLC.prim        -> nothing
+        //     RLC.base        -> RLC.prim    the lifted types and the primitives
+        //     RLC.Internal.ST -> RLC.prim + RLC.base
+        //     Prelude         -> RLC.base + RLC.Internal.ST + RLC.Classes
         //
-        // MEASURED why the other order cannot work: a module ABOVE `Compiler`
-        // holding the lifted types needed `Compiler` for `Int#` in
-        // `data Int = I# Int#`, while `Compiler` needed it for `Int` in
+        // MEASURED why the other order cannot work: a module ABOVE `RLC.base`
+        // holding the lifted types needed `RLC.base` for `Int#` in
+        // `data Int = I# Int#`, while `RLC.base` needed it for `Int` in
         // `__show_int :: Int -> Char` — two real edges and no order.
         let unlifted_module = env.begin_named_module(UNLIFTED_MODULE);
         for (name, kind) in compiler.kinds.iter() {
@@ -6546,91 +6561,17 @@ impl TypeEnv {
                     .unwrap_or_else(|e| panic!("`Unlifted` declares `{name}` twice: {e}"));
             }
         }
-        // THE `ST` FAMILY'S OWN MODULE, declared before `RLC.base` can claim its
-        // names: `ST`, `STRef`, `STArray` are `RLC.Internal.ST`'s declarations,
-        // not the primitive module's (GHC: `ST` is `ghc-internal:
-        // GHC.Internal.ST`, while only `State#` is `ghc-prim:GHC.Prim`).
-        let internal_st_module = env.begin_named_module(INTERNAL_ST_MODULE);
-        env.add_import(internal_st_module, unlifted_module);
-        // Its TEXT (the instances and the prose) is parsed here, exactly as
-        // `RLC.base`'s definitions are registered here — the module is
-        // compiler-owned, so it is BUILT once, in one place. Leaving this to the
-        // registry made a SECOND module of the same name (measured: `Prelude`
-        // imported the empty one, so `ST` resolved to nothing and every `do` in
-        // `ST` reported `cannot resolve method '>>='`).
-        let mut internal_st_bodies = crate::types::compiler::st_family_instances();
-        for d in internal_st_bodies.iter_mut() {
-            // ADOPT, not `set_module`: the difference is the PATTERNS.
-            //
-            // `set_module` stamps `Decl::module` and nothing else, while `adopt`
-            // also walks the tree and gives each constructor pattern the module
-            // whose text wrote it (Haskell 2010 §5.5.2). MEASURED, and it is the
-            // whole `IO`-works-but-`ST`-does-not asymmetry: `instance Monad IO`
-            // is written in the Prelude TEXT and reaches `adopt` through
-            // `import_module`, while these three instances are built in RUST —
-            // so their `(st, a)` patterns carried `owner = 0` and were resolved
-            // in the READER's scope, where a program's
-            // `data Tuple2 = MyPair Double` answered with arity 0.
-            d.adopt(internal_st_module);
-        }
-        env.register_decls_into(internal_st_module, &internal_st_bodies)
-            .unwrap_or_else(|e| panic!("`RLC.Internal.ST` is ill-formed: {e}"));
-        if let Some(module) = env.modules.get_mut(&internal_st_module) {
-            module.bodies.extend(internal_st_bodies);
-        }
-        env.imported_modules.insert(INTERNAL_ST_MODULE.to_string());
-        for (name, kind) in compiler.kinds.iter() {
-            if !crate::types::compiler::is_st_family(name) {
-                continue;
-            }
-            // STAMP THE OWNER AT THE BINDING SITE.
-            //
-            // `ST`'s field type is `State# s -> Tuple2 (State# s) a`, written by
-            // NO source text — it is built in Rust and then BOUND here. This is
-            // therefore the moment its provenance becomes a fact: the module
-            // that declares it is the scope its own field must resolve in, and
-            // leaving it at `ModuleId::default()` sent that resolution to
-            // "whoever is reading" — measured as `data Tuple2 = MyPair Double`
-            // collapsing the field to `Con(Tuple2, [])`.
-            let mut kind = kind.clone();
-            if let NameKind::Newtype(info) = &mut kind {
-                info.owner = internal_st_module;
-            }
-            if let NameKind::Sum {
-                data: DataInfo::Data(cs),
-                ..
-            } = &mut kind
-            {
-                for ctor in cs.iter_mut() {
-                    for f in &mut ctor.fields {
-                        Self::stamp_shape_owner_impl(&mut f.ty, internal_st_module);
-                    }
-                }
-            }
-            env.bind(name, internal_st_module, kind)
-                .unwrap_or_else(|e| panic!("`RLC.Internal.ST` declares `{name}` twice: {e}"));
-        }
-        let compiler_module = env.begin_named_module(COMPILER_MODULE);
-        // `Compiler` names `Unlifted`'s types in its own declarations, so the
-        // edge is an ordinary import.
-        env.add_import(compiler_module, unlifted_module);
-        // `RLC.Internal.ST` NAMES `Tuple2` IN ITS INSTANCE BODIES.
+        // ---- `RLC.base`: the language's vocabulary and its primitives -----
         //
-        // The three bodies are `case run s of { (st, a) -> … }`, so the pair
-        // pattern and the pair type resolve in THIS module's scope. Its only
-        // edge was to `Unlifted`, which declares no pair at all — measured: the
-        // arity query answered `None` 100 times from `RLC.Internal.ST`, an
-        // empty declaration graph, and every call site then fell back to
-        // `unwrap_or(0)` and produced `Con(Tuple2, [])`. `Tuple2` is the
-        // `Compiler` module's declaration, so the edge is real and acyclic
-        // (`Compiler` imports `Unlifted`; nothing imports upward).
-        env.add_import(internal_st_module, compiler_module);
+        // Registered BEFORE `RLC.Internal.ST` (which imports it), so the ST
+        // family's declarations and instances resolve `Tuple2`, `Int`, `Bool`,
+        // `Ordering`, `Ratio` and every other `RLC.base` name in their own
+        // module's scope (Haskell 2010 §5.5.2).
+        let compiler_module = env.begin_named_module(COMPILER_MODULE);
+        env.add_import(compiler_module, unlifted_module);
         for (name, kind) in compiler.kinds.iter() {
-            // The UNLIFTED types live one layer below (`Unlifted`); everything
-            // else — the lifted types AND the operations — is declared here —
-            // except the `ST` family, which already has an owner one module up
-            // (`RLC.Internal.ST`, bound above). Binding it twice is the
-            // `Ambiguous occurrence` this loop would otherwise cause.
+            // The UNLIFTED types live one layer below (`RLC.prim`); the `ST`
+            // family is bound in `RLC.Internal.ST` above this module.
             if crate::types::compiler::is_unlifted_primitive(name)
                 || crate::types::compiler::is_st_family(name)
             {
@@ -6657,9 +6598,9 @@ impl TypeEnv {
                 .unwrap_or_else(|e| panic!("the compiler module declares `{name}` twice: {e}"));
         }
         // The compiler's own DEFINITIONS, assembled in Rust (see
-        // [`Compiler::defs`]): they are ordinary `Decl::Eval`s whose bodies are
-        // kernel spellings, so registering them needs no parser and no `#` in
-        // any text.
+        // [`Compiler::defs`]): they are ordinary `Decl::Foreign` kernels whose
+        // bodies are kernel spellings, so registering them needs no parser and
+        // no `#` in any text.
         // Registered through the ORDINARY path, which is what puts each name in
         // the VALUE space (`NameKind::Value`) as well as giving it a body.
         // Appending to `module.bodies` alone left `resolve(name, Value)` at
@@ -6701,7 +6642,7 @@ impl TypeEnv {
                 span: crate::types::ty::Span::new(0, 0),
             });
         }
-        // The `Compiler` module's own declarations carry their owner too. A
+        // The `RLC.base` module's own declarations carry their owner too. A
         // `Decl::Builtin` is assembled in Rust and has NO span, so this field is
         // the ONLY way to say which module wrote it.
         for d in compiler_defs.iter_mut() {
@@ -6712,25 +6653,7 @@ impl TypeEnv {
         if let Some(module) = env.modules.get_mut(&compiler_module) {
             module.bodies.extend(compiler_defs);
         }
-        // ---- `primitives`: THE LIFTED LANGUAGE TYPES ---------------------
-        //
-        // Haskell 2010 §6.1 gives a program these names — `Int`, `Integer`,
-        // `Char`, `Double`, `Bool`, `Maybe`, `Either`, `Ordering`, `IO`,
-        // `String`, the tuples, `()`, `[]`, `Array` — and §6.1 gives it NO
-        // unlifted name and no primitive value constructor. The two sets must
-        // therefore live in DIFFERENT modules, or hiding the representation
-        // also hides the language:
-        //
-        //   * `Compiler`  — the REPRESENTATION: `Int#`, `ByteArray#`, `Char#`,
-        //                   `I#`, `D#`, `C#`, `IS`, `IP`, `IN`, `__*`.
-        //   * `primitives` — the LIFTED types a program may name.
-        //
-        // `primitives` is imported IMPLICITLY BY EVERY MODULE (§5.6.1's role for
-        // the Prelude's own vocabulary), which is what lets a program, the
-        // Prelude and `Compiler` itsel all see `Int` while `Int#` stays out of
-        // reach. A module that wants the representation must import `Compiler`
-        // explicitly, and only the compiler's own modules do.
-        // `Compiler` was created BEFORE its declarations existed (the module is
+        // `RLC.base` was created BEFORE its declarations existed (the module is
         // the frame they are registered into), so its surface and its OWN scheme
         // table are stated NOW.
         //
@@ -6770,14 +6693,124 @@ impl TypeEnv {
             listed.dedup();
             env.set_module_exports(compiler_module, Some(listed));
         }
-        // The catalog is assembled in Rust, so it never passes the program-level
-        // kind walk — hold it to the SAME contract here.
-        if let Err(e) = signatures
-            .iter()
-            .try_for_each(|sig| env.check_type_kind(sig, Span::new(0, 0)))
-        {
-            panic!("a builtin signature is ill-kinded: {e}");
+        // ---- `RLC.Internal.ST`: the `ST` family and its instances ---------
+        //
+        // Declared AFTER `RLC.base`, which it imports: `ST`, `STRef`, `STArray`
+        // and `STBuffer` are `RLC.Internal.ST`'s declarations, not the primitive
+        // module's (GHC: `ST` is `ghc-internal:GHC.Internal.ST`, while only
+        // `State#` is `ghc-prim:GHC.Prim`). The module imports both `RLC.prim`
+        // (`State#`) and `RLC.base` (`Tuple2`, `Int`, the classes its instances
+        // name), so every name its declarations and Rust-built instance bodies
+        // use resolves in its own scope (Haskell 2010 §5.5.2).
+        let internal_st_module = env.begin_named_module(INTERNAL_ST_MODULE);
+        env.add_import(internal_st_module, unlifted_module);
+        env.add_import(internal_st_module, compiler_module);
+        for (name, kind) in compiler.kinds.iter() {
+            if !crate::types::compiler::is_st_family(name) {
+                continue;
+            }
+            // STAMP THE OWNER AT THE BINDING SITE.
+            //
+            // `ST`'s field type is `State# s -> Tuple2 (State# s) a`, written by
+            // NO source text — it is built in Rust and then BOUND here. This is
+            // therefore the moment its provenance becomes a fact: the module
+            // that declares it is the scope its own field must resolve in, and
+            // leaving it at `ModuleId::default()` sent that resolution to
+            // "whoever is reading" — measured as `data Tuple2 = MyPair Double`
+            // collapsing the field to `Con(Tuple2, [])`.
+            let mut kind = kind.clone();
+            if let NameKind::Newtype(info) = &mut kind {
+                info.owner = internal_st_module;
+            }
+            if let NameKind::Sum {
+                data: DataInfo::Data(cs),
+                ..
+            } = &mut kind
+            {
+                for ctor in cs.iter_mut() {
+                    for f in &mut ctor.fields {
+                        Self::stamp_shape_owner_impl(&mut f.ty, internal_st_module);
+                    }
+                }
+            }
+            env.bind(name, internal_st_module, kind)
+                .unwrap_or_else(|e| panic!("`RLC.Internal.ST` declares `{name}` twice: {e}"));
         }
+        // Its instances (the Rust-built `Functor`/`Applicative`/`Monad` bodies)
+        // are registered after the family's own types exist, so head expansion
+        // and method qualification resolve `ST` and `Tuple2` in this module.
+        // Leaving registration to the registry made a SECOND module of the same
+        // name (measured: `Prelude` imported the empty one, so `ST` resolved to
+        // nothing and every `do` in `ST` reported `cannot resolve method '>>='`).
+        let mut internal_st_bodies = crate::types::compiler::st_family_instances();
+        for d in internal_st_bodies.iter_mut() {
+            // ADOPT, not `set_module`: the difference is the PATTERNS.
+            //
+            // `set_module` stamps `Decl::module` and nothing else, while `adopt`
+            // also walks the tree and gives each constructor pattern the module
+            // whose text wrote it (Haskell 2010 §5.5.2). MEASURED, and it is the
+            // whole `IO`-works-but-`ST`-does-not asymmetry: `instance Monad IO`
+            // is written in the Prelude TEXT and reaches `adopt` through
+            // `import_module`, while these three instances are built in RUST —
+            // so their `(st, a)` patterns carried `owner = 0` and were resolved
+            // in the READER's scope, where a program's
+            // `data Tuple2 = MyPair Double` answered with arity 0.
+            d.adopt(internal_st_module);
+        }
+        env.register_decls_into(internal_st_module, &internal_st_bodies)
+            .unwrap_or_else(|e| panic!("`RLC.Internal.ST` is ill-formed: {e}"));
+        // The Rust-built instance bodies and the family's declarations are held
+        // to the same contract a source module's type positions are.
+        if let Err(e) = env.validate_type_names(&internal_st_bodies, internal_st_module) {
+            panic!("`RLC.Internal.ST` is ill-typed: {e}");
+        }
+        for decl in &internal_st_bodies {
+            if let Decl::Instance {
+                class, head, span, ..
+            } = decl
+            {
+                if let Err(e) = env.check_instance_head(class, head, internal_st_module, *span) {
+                    panic!("`RLC.Internal.ST` instance head is ill-kinded: {e}");
+                }
+            }
+        }
+        for (name, kind) in compiler.kinds.iter() {
+            if !crate::types::compiler::is_st_family(name) {
+                continue;
+            }
+            if let NameKind::Newtype(info) = kind {
+                if let Err(e) = env.validate_type_expr(
+                    &info.target,
+                    &info.tyvars,
+                    internal_st_module,
+                    Span::new(0, 0),
+                ) {
+                    panic!("`RLC.Internal.ST` declaration `{name}` is ill-typed: {e}");
+                }
+            }
+        }
+        if let Some(module) = env.modules.get_mut(&internal_st_module) {
+            module.bodies.extend(internal_st_bodies);
+        }
+        env.imported_modules.insert(INTERNAL_ST_MODULE.to_string());
+        // ---- `primitives`: THE LIFTED LANGUAGE TYPES ---------------------
+        //
+        // Haskell 2010 §6.1 gives a program these names — `Int`, `Integer`,
+        // `Char`, `Double`, `Bool`, `Maybe`, `Either`, `Ordering`, `IO`,
+        // `String`, the tuples, `()`, `[]`, `Array` — and §6.1 gives it NO
+        // unlifted name and no primitive value constructor. The two sets must
+        // therefore live in DIFFERENT modules, or hiding the representation
+        // also hides the language:
+        //
+        //   * `RLC.base`  — the REPRESENTATION: `Int#`, `ByteArray#`, `Char#`,
+        //                   `I#`, `D#`, `C#`, `IS`, `IP`, `IN`, `__*`.
+        //   * `primitives` — the LIFTED types a program may name.
+        //
+        // `primitives` is imported IMPLICITLY BY EVERY MODULE (§5.6.1's role for
+        // the Prelude's own vocabulary), which is what lets a program, the
+        // Prelude and `RLC.base` itself see `Int` while `Int#` stays out of
+        // reach. A module that wants the representation must import `RLC.base`
+        // explicitly, and only the compiler's own modules do.
 
         // THE COMPILER MODULES, BY RECURSION.
         //
@@ -6814,6 +6847,39 @@ impl TypeEnv {
         for name in names {
             if let Some(root_id) = env.module_named(&name) {
                 env.require_superclass_instances(root_id);
+            }
+        }
+        // EVERY compiler-built signature and definition is held to the SAME
+        // contract a source module's type positions are: names must resolve,
+        // signatures must be well kinded, and forall positions must be legal.
+        // The kind walk alone checked `NameKind::Signature`s; the `Decl::Foreign`
+        // signatures (which may now spell `Int#`, `Array#`, `State#` and
+        // unboxed tuples) need the name + kind + forall validation too. This
+        // runs once every compiler module exists, so a signature in `RLC.base`
+        // may name `ST` (`RLC.Internal.ST`) and `Bool` (`RLC.Classes`).
+        {
+            let c = env.module_named(COMPILER_MODULE).expect("RLC.base exists");
+            let mut to_validate: Vec<Decl> = signatures
+                .iter()
+                .cloned()
+                .map(|sig| Decl::Signature {
+                    module: c,
+                    name: "<builtin-signature>".to_string(),
+                    sig,
+                    span: Span::new(0, 0),
+                })
+                .collect();
+            if let Some(module) = env.modules.get(&c) {
+                to_validate.extend(
+                    module
+                        .bodies
+                        .iter()
+                        .filter(|d| matches!(d, Decl::Foreign { .. } | Decl::Data { .. }))
+                        .cloned(),
+                );
+            }
+            if let Err(e) = env.validate_type_names(&to_validate, c) {
+                panic!("a compiler declaration is ill-typed: {e}");
             }
         }
 
@@ -9015,11 +9081,21 @@ impl TypeEnv {
         names: &HashMap<TypeVarId, String>,
     ) -> Option<crate::ast::TypeExpr> {
         Some(match v {
-            // An unboxed tuple has no source syntax in this language (`#` is
-            // not a lexeme), so it cannot be rendered as a TypeExpr.
-            ValueTy::UnboxedTuple1(_)
-            | ValueTy::UnboxedTuple2(_, _)
-            | ValueTy::UnboxedTuple3(_, _, _) => return None,
+            // Unboxed tuples are compiler-only values, but their TYPE is still
+            // a `TypeExpr` (`TUnboxedTupleN`) inside compiler-built signatures;
+            // map them recursively rather than declining.
+            ValueTy::UnboxedTuple1(a) => {
+                crate::ast::TypeExpr::TUnboxedTuple1(Box::new(self.vty_to_type_expr(a, names)?))
+            }
+            ValueTy::UnboxedTuple2(a, b) => crate::ast::TypeExpr::TUnboxedTuple2(
+                Box::new(self.vty_to_type_expr(a, names)?),
+                Box::new(self.vty_to_type_expr(b, names)?),
+            ),
+            ValueTy::UnboxedTuple3(a, b, c) => crate::ast::TypeExpr::TUnboxedTuple3(
+                Box::new(self.vty_to_type_expr(a, names)?),
+                Box::new(self.vty_to_type_expr(b, names)?),
+                Box::new(self.vty_to_type_expr(c, names)?),
+            ),
             ValueTy::Con(sym, _, args) => {
                 let head = self.name_of(*sym);
                 let args = args
@@ -11222,6 +11298,13 @@ impl TypeEnv {
                 }
                 TypeExpr::TApp(head, all)
             }
+            TypeExpr::TUnboxedTuple1(a) => TypeExpr::TUnboxedTuple1(Box::new(deep(a))),
+            TypeExpr::TUnboxedTuple2(a, b) => {
+                TypeExpr::TUnboxedTuple2(Box::new(deep(a)), Box::new(deep(b)))
+            }
+            TypeExpr::TUnboxedTuple3(a, b, c) => {
+                TypeExpr::TUnboxedTuple3(Box::new(deep(a)), Box::new(deep(b)), Box::new(deep(c)))
+            }
             TypeExpr::TFunc(args, ret) => {
                 TypeExpr::TFunc(args.iter().map(deep).collect(), Box::new(deep(ret)))
             }
@@ -11379,6 +11462,16 @@ impl TypeEnv {
             }
             TypeExpr::TConstrained(_, inner) => {
                 self.check_forall_positions(inner, allow, from, span)
+            }
+            TypeExpr::TUnboxedTuple1(a) => self.check_forall_positions(a, false, from, span),
+            TypeExpr::TUnboxedTuple2(a, b) => {
+                self.check_forall_positions(a, false, from, span)?;
+                self.check_forall_positions(b, false, from, span)
+            }
+            TypeExpr::TUnboxedTuple3(a, b, c) => {
+                self.check_forall_positions(a, false, from, span)?;
+                self.check_forall_positions(b, false, from, span)?;
+                self.check_forall_positions(c, false, from, span)
             }
         }
     }
@@ -11637,6 +11730,21 @@ impl TypeEnv {
                         span,
                     }),
                 }
+            }
+            TypeExpr::TUnboxedTuple1(a) => {
+                self.check_type_arity(a, span)?;
+                Ok(Some(Kind::of_unlifted()))
+            }
+            TypeExpr::TUnboxedTuple2(a, b) => {
+                self.check_type_arity(a, span)?;
+                self.check_type_arity(b, span)?;
+                Ok(Some(Kind::of_unlifted()))
+            }
+            TypeExpr::TUnboxedTuple3(a, b, c) => {
+                self.check_type_arity(a, span)?;
+                self.check_type_arity(b, span)?;
+                self.check_type_arity(c, span)?;
+                Ok(Some(Kind::of_unlifted()))
             }
             TypeExpr::TFunc(args, ret) => {
                 // An ARROW's parts may be unlifted: measured, `(Int# -> Int#)`
@@ -12584,6 +12692,16 @@ impl TypeEnv {
                 }
                 self.validate_type_names_in(inner, &inner_vars, from, span)
             }
+            TypeExpr::TUnboxedTuple1(a) => self.validate_type_names_in(a, tyvars, from, span),
+            TypeExpr::TUnboxedTuple2(a, b) => {
+                self.validate_type_names_in(a, tyvars, from, span)?;
+                self.validate_type_names_in(b, tyvars, from, span)
+            }
+            TypeExpr::TUnboxedTuple3(a, b, c) => {
+                self.validate_type_names_in(a, tyvars, from, span)?;
+                self.validate_type_names_in(b, tyvars, from, span)?;
+                self.validate_type_names_in(c, tyvars, from, span)
+            }
         }
     }
 
@@ -12934,6 +13052,18 @@ impl TypeEnv {
                 // value-type level, matching the old converter.
                 self.vty_of_expr_binders(inner, depth + 1, from, binders)
             }
+            TypeExpr::TUnboxedTuple1(a) => Some(ValueTy::UnboxedTuple1(Box::new(
+                self.vty_of_expr_binders(a, depth + 1, from, binders)?,
+            ))),
+            TypeExpr::TUnboxedTuple2(a, b) => Some(ValueTy::UnboxedTuple2(
+                Box::new(self.vty_of_expr_binders(a, depth + 1, from, binders)?),
+                Box::new(self.vty_of_expr_binders(b, depth + 1, from, binders)?),
+            )),
+            TypeExpr::TUnboxedTuple3(a, b, c) => Some(ValueTy::UnboxedTuple3(
+                Box::new(self.vty_of_expr_binders(a, depth + 1, from, binders)?),
+                Box::new(self.vty_of_expr_binders(b, depth + 1, from, binders)?),
+                Box::new(self.vty_of_expr_binders(c, depth + 1, from, binders)?),
+            )),
         }
     }
 
@@ -13706,6 +13836,11 @@ fn mentions_free(te: &TypeExpr, var: &str) -> bool {
         TypeExpr::TConstrained(cs, inner) => {
             !cs.iter().any(|(_, v)| v == var) && mentions_free(inner, var)
         }
+        TypeExpr::TUnboxedTuple1(a) => mentions_free(a, var),
+        TypeExpr::TUnboxedTuple2(a, b) => mentions_free(a, var) || mentions_free(b, var),
+        TypeExpr::TUnboxedTuple3(a, b, c) => {
+            mentions_free(a, var) || mentions_free(b, var) || mentions_free(c, var)
+        }
     }
 }
 
@@ -13746,6 +13881,16 @@ fn free_type_names(te: &TypeExpr, bound: &mut Vec<String>, out: &mut Vec<String>
             bound.extend(constraints.iter().map(|(_, v)| v.clone()));
             free_type_names(inner, bound, out);
             bound.truncate(mark);
+        }
+        TypeExpr::TUnboxedTuple1(a) => free_type_names(a, bound, out),
+        TypeExpr::TUnboxedTuple2(a, b) => {
+            free_type_names(a, bound, out);
+            free_type_names(b, bound, out);
+        }
+        TypeExpr::TUnboxedTuple3(a, b, c) => {
+            free_type_names(a, bound, out);
+            free_type_names(b, bound, out);
+            free_type_names(c, bound, out);
         }
     }
 }
@@ -13919,6 +14064,16 @@ fn collect_type_app_vars(te: &crate::ast::TypeExpr, out: &mut Vec<String>) {
                 }
             }
             collect_type_app_vars(inner, out);
+        }
+        TypeExpr::TUnboxedTuple1(a) => collect_type_app_vars(a, out),
+        TypeExpr::TUnboxedTuple2(a, b) => {
+            collect_type_app_vars(a, out);
+            collect_type_app_vars(b, out);
+        }
+        TypeExpr::TUnboxedTuple3(a, b, c) => {
+            collect_type_app_vars(a, out);
+            collect_type_app_vars(b, out);
+            collect_type_app_vars(c, out);
         }
     }
 }

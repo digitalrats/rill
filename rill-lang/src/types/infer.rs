@@ -2110,6 +2110,21 @@ fn data_field_vty_binders(
         crate::ast::TypeExpr::TConstrained(_, inner) => {
             data_field_vty_binders(env, tyvars, inner, free, owner, binders)
         }
+        crate::ast::TypeExpr::TUnboxedTuple1(a) => {
+            let a = data_field_vty_binders(env, tyvars, a, free, owner, binders);
+            ValueTy::UnboxedTuple1(Box::new(a))
+        }
+        crate::ast::TypeExpr::TUnboxedTuple2(a, b) => {
+            let a = data_field_vty_binders(env, tyvars, a, free, owner, binders);
+            let b = data_field_vty_binders(env, tyvars, b, free, owner, binders);
+            ValueTy::UnboxedTuple2(Box::new(a), Box::new(b))
+        }
+        crate::ast::TypeExpr::TUnboxedTuple3(a, b, c) => {
+            let a = data_field_vty_binders(env, tyvars, a, free, owner, binders);
+            let b = data_field_vty_binders(env, tyvars, b, free, owner, binders);
+            let c = data_field_vty_binders(env, tyvars, c, free, owner, binders);
+            ValueTy::UnboxedTuple3(Box::new(a), Box::new(b), Box::new(c))
+        }
     }
 }
 
@@ -3543,6 +3558,24 @@ fn conv(
         crate::ast::TypeExpr::TConstrained(_, inner) => {
             conv(env, from, class_var, class_var_subst, vars, fresh, inner)
         }
+        crate::ast::TypeExpr::TUnboxedTuple1(a) => ValueTy::UnboxedTuple1(Box::new(conv(
+            env,
+            from,
+            class_var,
+            class_var_subst,
+            vars,
+            fresh,
+            a,
+        ))),
+        crate::ast::TypeExpr::TUnboxedTuple2(a, b) => ValueTy::UnboxedTuple2(
+            Box::new(conv(env, from, class_var, class_var_subst, vars, fresh, a)),
+            Box::new(conv(env, from, class_var, class_var_subst, vars, fresh, b)),
+        ),
+        crate::ast::TypeExpr::TUnboxedTuple3(a, b, c) => ValueTy::UnboxedTuple3(
+            Box::new(conv(env, from, class_var, class_var_subst, vars, fresh, a)),
+            Box::new(conv(env, from, class_var, class_var_subst, vars, fresh, b)),
+            Box::new(conv(env, from, class_var, class_var_subst, vars, fresh, c)),
+        ),
     }
 }
 
@@ -5003,6 +5036,24 @@ pub(crate) fn bind_sig_type_vars(
         crate::ast::TypeExpr::TForall(_, inner) | crate::ast::TypeExpr::TConstrained(_, inner) => {
             bind_sig_type_vars(env, inner, actual, out);
         }
+        crate::ast::TypeExpr::TUnboxedTuple1(a) => {
+            if let ValueTy::UnboxedTuple1(x) = actual {
+                bind_sig_type_vars(env, a, x, out);
+            }
+        }
+        crate::ast::TypeExpr::TUnboxedTuple2(a, b) => {
+            if let ValueTy::UnboxedTuple2(x, y) = actual {
+                bind_sig_type_vars(env, a, x, out);
+                bind_sig_type_vars(env, b, y, out);
+            }
+        }
+        crate::ast::TypeExpr::TUnboxedTuple3(a, b, c) => {
+            if let ValueTy::UnboxedTuple3(x, y, z) = actual {
+                bind_sig_type_vars(env, a, x, out);
+                bind_sig_type_vars(env, b, y, out);
+                bind_sig_type_vars(env, c, z, out);
+            }
+        }
     }
 }
 
@@ -6341,6 +6392,18 @@ fn builtin_sig_vty(
             builtin_sig_vty(env, owner, inner, vars, seen)
         }
         TypeExpr::TConstrained(_, inner) => builtin_sig_vty(env, owner, inner, vars, seen),
+        TypeExpr::TUnboxedTuple1(a) => Some(ValueTy::UnboxedTuple1(Box::new(builtin_sig_vty(
+            env, owner, a, vars, seen,
+        )?))),
+        TypeExpr::TUnboxedTuple2(a, b) => Some(ValueTy::UnboxedTuple2(
+            Box::new(builtin_sig_vty(env, owner, a, vars, seen)?),
+            Box::new(builtin_sig_vty(env, owner, b, vars, seen)?),
+        )),
+        TypeExpr::TUnboxedTuple3(a, b, c) => Some(ValueTy::UnboxedTuple3(
+            Box::new(builtin_sig_vty(env, owner, a, vars, seen)?),
+            Box::new(builtin_sig_vty(env, owner, b, vars, seen)?),
+            Box::new(builtin_sig_vty(env, owner, c, vars, seen)?),
+        )),
     }
 }
 
@@ -8094,6 +8157,18 @@ fn substitute_class_var(
         TypeExpr::TConstrained(cs, inner) => {
             TypeExpr::TConstrained(cs.clone(), Box::new(substitute_class_var(inner, var, head)))
         }
+        TypeExpr::TUnboxedTuple1(a) => {
+            TypeExpr::TUnboxedTuple1(Box::new(substitute_class_var(a, var, head)))
+        }
+        TypeExpr::TUnboxedTuple2(a, b) => TypeExpr::TUnboxedTuple2(
+            Box::new(substitute_class_var(a, var, head)),
+            Box::new(substitute_class_var(b, var, head)),
+        ),
+        TypeExpr::TUnboxedTuple3(a, b, c) => TypeExpr::TUnboxedTuple3(
+            Box::new(substitute_class_var(a, var, head)),
+            Box::new(substitute_class_var(b, var, head)),
+            Box::new(substitute_class_var(c, var, head)),
+        ),
     }
 }
 
@@ -9557,6 +9632,59 @@ fn bind_pattern(
         // A bang pattern forces the matched value at runtime but does not change
         // its type: bind/check the inner pattern.
         Pattern::Bang(inner) => bind_pattern(ctx, inner, vty, fallback_sum, arm_span),
+        // An unboxed tuple pattern is compiler-only; the scrutinee must BE an
+        // unboxed tuple of the same arity, so unify against that shape and bind
+        // each component against its resolved type. A mismatch is a type error,
+        // never a silent `Ok(())`.
+        Pattern::UnboxedTuple1(a) => {
+            let x = ctx.fresh_vty();
+            unify_value(
+                &ctx.env,
+                vty,
+                &ValueTy::UnboxedTuple1(Box::new(x.clone())),
+                &mut ctx.subst,
+                arm_span,
+            )?;
+            let x = ctx.subst.resolve_value(&x);
+            bind_pattern(ctx, a, &x, fallback_sum, arm_span)
+        }
+        Pattern::UnboxedTuple2(a, b) => {
+            let x = ctx.fresh_vty();
+            let y = ctx.fresh_vty();
+            unify_value(
+                &ctx.env,
+                vty,
+                &ValueTy::UnboxedTuple2(Box::new(x.clone()), Box::new(y.clone())),
+                &mut ctx.subst,
+                arm_span,
+            )?;
+            let x = ctx.subst.resolve_value(&x);
+            let y = ctx.subst.resolve_value(&y);
+            bind_pattern(ctx, a, &x, fallback_sum, arm_span)?;
+            bind_pattern(ctx, b, &y, fallback_sum, arm_span)
+        }
+        Pattern::UnboxedTuple3(a, b, c) => {
+            let x = ctx.fresh_vty();
+            let y = ctx.fresh_vty();
+            let z = ctx.fresh_vty();
+            unify_value(
+                &ctx.env,
+                vty,
+                &ValueTy::UnboxedTuple3(
+                    Box::new(x.clone()),
+                    Box::new(y.clone()),
+                    Box::new(z.clone()),
+                ),
+                &mut ctx.subst,
+                arm_span,
+            )?;
+            let x = ctx.subst.resolve_value(&x);
+            let y = ctx.subst.resolve_value(&y);
+            let z = ctx.subst.resolve_value(&z);
+            bind_pattern(ctx, a, &x, fallback_sum, arm_span)?;
+            bind_pattern(ctx, b, &y, fallback_sum, arm_span)?;
+            bind_pattern(ctx, c, &z, fallback_sum, arm_span)
+        }
     }
 }
 
@@ -9648,6 +9776,57 @@ fn check_scalar_pattern(
             span: arm_span,
         }),
         Pattern::Bang(inner) => check_scalar_pattern(ctx, inner, scrutinee_vty, arm_span),
+        // Unboxed tuple patterns: the scrutinee must be an unboxed tuple of
+        // the same arity; unify to enforce that and check each component.
+        Pattern::UnboxedTuple1(a) => {
+            let x = ctx.fresh_vty();
+            unify_value(
+                &ctx.env,
+                scrutinee_vty,
+                &ValueTy::UnboxedTuple1(Box::new(x.clone())),
+                &mut ctx.subst,
+                arm_span,
+            )?;
+            let x = ctx.subst.resolve_value(&x);
+            check_scalar_pattern(ctx, a, &x, arm_span)
+        }
+        Pattern::UnboxedTuple2(a, b) => {
+            let x = ctx.fresh_vty();
+            let y = ctx.fresh_vty();
+            unify_value(
+                &ctx.env,
+                scrutinee_vty,
+                &ValueTy::UnboxedTuple2(Box::new(x.clone()), Box::new(y.clone())),
+                &mut ctx.subst,
+                arm_span,
+            )?;
+            let x = ctx.subst.resolve_value(&x);
+            let y = ctx.subst.resolve_value(&y);
+            check_scalar_pattern(ctx, a, &x, arm_span)?;
+            check_scalar_pattern(ctx, b, &y, arm_span)
+        }
+        Pattern::UnboxedTuple3(a, b, c) => {
+            let x = ctx.fresh_vty();
+            let y = ctx.fresh_vty();
+            let z = ctx.fresh_vty();
+            unify_value(
+                &ctx.env,
+                scrutinee_vty,
+                &ValueTy::UnboxedTuple3(
+                    Box::new(x.clone()),
+                    Box::new(y.clone()),
+                    Box::new(z.clone()),
+                ),
+                &mut ctx.subst,
+                arm_span,
+            )?;
+            let x = ctx.subst.resolve_value(&x);
+            let y = ctx.subst.resolve_value(&y);
+            let z = ctx.subst.resolve_value(&z);
+            check_scalar_pattern(ctx, a, &x, arm_span)?;
+            check_scalar_pattern(ctx, b, &y, arm_span)?;
+            check_scalar_pattern(ctx, c, &z, arm_span)
+        }
     }
 }
 
@@ -9669,10 +9848,45 @@ fn check_exhaustive_scalar(
     if has_wild || totality_is_dynamic(ctx.mode) {
         return Ok(());
     }
+    // An unboxed tuple has exactly one constructor shape, so an arm whose
+    // pattern is `(# p1, …, pn #)` with every `pi` itself irrefutable covers
+    // every value of the tuple type.
+    let has_total_tuple = arms.iter().any(|a| {
+        (!arm_is_guarded(a) || arm_ends_unconditionally(a))
+            && match a.pattern.strip_bang() {
+                Pattern::UnboxedTuple1(a) => pattern_is_irrefutable(a),
+                Pattern::UnboxedTuple2(a, b) => {
+                    pattern_is_irrefutable(a) && pattern_is_irrefutable(b)
+                }
+                Pattern::UnboxedTuple3(a, b, c) => {
+                    pattern_is_irrefutable(a)
+                        && pattern_is_irrefutable(b)
+                        && pattern_is_irrefutable(c)
+                }
+                _ => false,
+            }
+    });
+    if has_total_tuple || totality_is_dynamic(ctx.mode) {
+        return Ok(());
+    }
     Err(CompileError::Type {
         msg: "non-exhaustive match: a scalar match needs a `_` (or variable) arm".into(),
         span,
     })
+}
+
+/// Whether a pattern matches every value of its type (wildcard, variable, or
+/// an unboxed tuple of irrefutable components).
+fn pattern_is_irrefutable(p: &Pattern) -> bool {
+    match p.strip_bang() {
+        Pattern::Wild | Pattern::Var(_) => true,
+        Pattern::UnboxedTuple1(a) => pattern_is_irrefutable(a),
+        Pattern::UnboxedTuple2(a, b) => pattern_is_irrefutable(a) && pattern_is_irrefutable(b),
+        Pattern::UnboxedTuple3(a, b, c) => {
+            pattern_is_irrefutable(a) && pattern_is_irrefutable(b) && pattern_is_irrefutable(c)
+        }
+        _ => false,
+    }
 }
 
 /// Whether a match that no arm covers is a DEFINED result rather than a defect.
@@ -12399,6 +12613,18 @@ fn instantiate_builtin_sig_vty_inner(
         }
         // The class context is not enforced yet; the value type is the body's.
         TypeExpr::TConstrained(_, inner) => instantiate_builtin_sig_vty_inner(ctx, inner, vars),
+        TypeExpr::TUnboxedTuple1(a) => Ok(ValueTy::UnboxedTuple1(Box::new(
+            instantiate_builtin_sig_vty_inner(ctx, a, vars)?,
+        ))),
+        TypeExpr::TUnboxedTuple2(a, b) => Ok(ValueTy::UnboxedTuple2(
+            Box::new(instantiate_builtin_sig_vty_inner(ctx, a, vars)?),
+            Box::new(instantiate_builtin_sig_vty_inner(ctx, b, vars)?),
+        )),
+        TypeExpr::TUnboxedTuple3(a, b, c) => Ok(ValueTy::UnboxedTuple3(
+            Box::new(instantiate_builtin_sig_vty_inner(ctx, a, vars)?),
+            Box::new(instantiate_builtin_sig_vty_inner(ctx, b, vars)?),
+            Box::new(instantiate_builtin_sig_vty_inner(ctx, c, vars)?),
+        )),
     }
 }
 
@@ -12414,6 +12640,13 @@ pub(crate) fn type_expr_mentions(te: &crate::ast::TypeExpr, var: &str) -> bool {
         }
         crate::ast::TypeExpr::TForall(_, inner) => type_expr_mentions(inner, var),
         crate::ast::TypeExpr::TConstrained(_, inner) => type_expr_mentions(inner, var),
+        crate::ast::TypeExpr::TUnboxedTuple1(a) => type_expr_mentions(a, var),
+        crate::ast::TypeExpr::TUnboxedTuple2(a, b) => {
+            type_expr_mentions(a, var) || type_expr_mentions(b, var)
+        }
+        crate::ast::TypeExpr::TUnboxedTuple3(a, b, c) => {
+            type_expr_mentions(a, var) || type_expr_mentions(b, var) || type_expr_mentions(c, var)
+        }
     }
 }
 

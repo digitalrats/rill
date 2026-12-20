@@ -369,6 +369,27 @@ fn render_type_expr(t: &TypeExpr, buf: &mut String) {
             write!(buf, " => ").ok();
             render_type_expr(inner, buf);
         }
+        TypeExpr::TUnboxedTuple1(a) => {
+            write!(buf, "(# ").ok();
+            render_type_expr(a, buf);
+            write!(buf, " #)").ok();
+        }
+        TypeExpr::TUnboxedTuple2(a, b) => {
+            write!(buf, "(# ").ok();
+            render_type_expr(a, buf);
+            write!(buf, ", ").ok();
+            render_type_expr(b, buf);
+            write!(buf, " #)").ok();
+        }
+        TypeExpr::TUnboxedTuple3(a, b, c) => {
+            write!(buf, "(# ").ok();
+            render_type_expr(a, buf);
+            write!(buf, ", ").ok();
+            render_type_expr(b, buf);
+            write!(buf, ", ").ok();
+            render_type_expr(c, buf);
+            write!(buf, " #)").ok();
+        }
     }
 }
 
@@ -906,6 +927,27 @@ fn render_pattern(p: &Pattern, buf: &mut String) {
         Pattern::Bang(inner) => {
             write!(buf, "!").ok();
             render_pattern_nested(inner, buf);
+        }
+        Pattern::UnboxedTuple1(a) => {
+            write!(buf, "(# ").ok();
+            render_pattern(a, buf);
+            write!(buf, " #)").ok();
+        }
+        Pattern::UnboxedTuple2(a, b) => {
+            write!(buf, "(# ").ok();
+            render_pattern(a, buf);
+            write!(buf, ", ").ok();
+            render_pattern(b, buf);
+            write!(buf, " #)").ok();
+        }
+        Pattern::UnboxedTuple3(a, b, c) => {
+            write!(buf, "(# ").ok();
+            render_pattern(a, buf);
+            write!(buf, ", ").ok();
+            render_pattern(b, buf);
+            write!(buf, ", ").ok();
+            render_pattern(c, buf);
+            write!(buf, " #)").ok();
         }
     }
 }

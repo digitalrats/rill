@@ -16036,6 +16036,71 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(pass)
             }
+            // An unboxed tuple pattern is IRREFUTABLE: the scrutinee's
+            // components are projected by field index (the same `Op::Project`
+            // a constructor field uses) and each sub-pattern is tested/bound
+            // against its component. Compiler-only (`#` is not a lexeme).
+            Pattern::UnboxedTuple1(a) => {
+                let comp_ty = match vty {
+                    ValueTy::UnboxedTuple1(x) => x.as_ref().clone(),
+                    _ => ValueTy::double_ty(&self.env),
+                };
+                let comp_reg = self.fresh_value_reg();
+                self.emit_value(Stmt::Let {
+                    dst: Some(comp_reg),
+                    rhs: Rhs::Prim {
+                        op: Op::Project(0),
+                        args: vec![Atom::Reg(scrutinee_reg)],
+                    },
+                });
+                self.lower_pattern_test(a, comp_reg, &comp_ty, &[], else_t, span, usize::MAX)
+            }
+            Pattern::UnboxedTuple2(a, b) => {
+                let (ta, tb) = match vty {
+                    ValueTy::UnboxedTuple2(x, y) => (x.as_ref().clone(), y.as_ref().clone()),
+                    _ => (ValueTy::double_ty(&self.env), ValueTy::double_ty(&self.env)),
+                };
+                let mut pass = self.cur_value_block;
+                for (i, (sub, ty)) in [(a, ta), (b, tb)].into_iter().enumerate() {
+                    let comp_reg = self.fresh_value_reg();
+                    self.emit_value(Stmt::Let {
+                        dst: Some(comp_reg),
+                        rhs: Rhs::Prim {
+                            op: Op::Project(i),
+                            args: vec![Atom::Reg(scrutinee_reg)],
+                        },
+                    });
+                    pass =
+                        self.lower_pattern_test(sub, comp_reg, &ty, &[], else_t, span, usize::MAX)?;
+                }
+                Ok(pass)
+            }
+            Pattern::UnboxedTuple3(a, b, c) => {
+                let (ta, tb, tc) = match vty {
+                    ValueTy::UnboxedTuple3(x, y, z) => {
+                        (x.as_ref().clone(), y.as_ref().clone(), z.as_ref().clone())
+                    }
+                    _ => (
+                        ValueTy::double_ty(&self.env),
+                        ValueTy::double_ty(&self.env),
+                        ValueTy::double_ty(&self.env),
+                    ),
+                };
+                let mut pass = self.cur_value_block;
+                for (i, (sub, ty)) in [(a, ta), (b, tb), (c, tc)].into_iter().enumerate() {
+                    let comp_reg = self.fresh_value_reg();
+                    self.emit_value(Stmt::Let {
+                        dst: Some(comp_reg),
+                        rhs: Rhs::Prim {
+                            op: Op::Project(i),
+                            args: vec![Atom::Reg(scrutinee_reg)],
+                        },
+                    });
+                    pass =
+                        self.lower_pattern_test(sub, comp_reg, &ty, &[], else_t, span, usize::MAX)?;
+                }
+                Ok(pass)
+            }
             // `strip_bang` removed every marker before this match.
             Pattern::Bang(_) => unreachable!("bang markers are stripped before the pattern test"),
         }

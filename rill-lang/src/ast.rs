@@ -31,6 +31,18 @@ pub enum TypeExpr {
     /// type VARIABLE it names; the body type follows. Generic over the class
     /// (`Ix` is not special).
     TConstrained(Vec<(String, String)>, Box<TypeExpr>),
+    /// An UNBOXED 1-tuple type `(# a #)` — GHC's `UnboxedTuples` result shape
+    /// of `indexArray#`.
+    ///
+    /// COMPILER-ONLY: the parser never produces this variant (`#` is not a
+    /// lexeme), so no source text can spell it. Fixed arity (no `Vec`): an
+    /// unboxed tuple has no heap indirection, so a heap-allocated component
+    /// list would defeat the representation.
+    TUnboxedTuple1(Box<TypeExpr>),
+    /// An UNBOXED 2-tuple type `(# a, b #)`.
+    TUnboxedTuple2(Box<TypeExpr>, Box<TypeExpr>),
+    /// An UNBOXED 3-tuple type `(# a, b, c #)`.
+    TUnboxedTuple3(Box<TypeExpr>, Box<TypeExpr>, Box<TypeExpr>),
 }
 
 impl TypeExpr {
@@ -131,6 +143,12 @@ pub enum Pattern {
     /// Bang pattern `!pat` — force the matched value to WHNF before matching
     /// the inner pattern (GHC-style extension; no deep strictness).
     Bang(Box<Pattern>),
+    /// An UNBOXED 1-tuple pattern `(# a #)` — COMPILER-ONLY, never parsed.
+    UnboxedTuple1(Box<Pattern>),
+    /// An UNBOXED 2-tuple pattern `(# a, b #)` — COMPILER-ONLY.
+    UnboxedTuple2(Box<Pattern>, Box<Pattern>),
+    /// An UNBOXED 3-tuple pattern `(# a, b, c #)` — COMPILER-ONLY.
+    UnboxedTuple3(Box<Pattern>, Box<Pattern>, Box<Pattern>),
 }
 
 impl Pattern {
@@ -156,6 +174,16 @@ impl Pattern {
                 }
             }
             Pattern::Bang(inner) => inner.adopt(id),
+            Pattern::UnboxedTuple1(a) => a.adopt(id),
+            Pattern::UnboxedTuple2(a, b) => {
+                a.adopt(id);
+                b.adopt(id);
+            }
+            Pattern::UnboxedTuple3(a, b, c) => {
+                a.adopt(id);
+                b.adopt(id);
+                c.adopt(id);
+            }
             Pattern::Var(_)
             | Pattern::Wild
             | Pattern::IntegerLit(_)

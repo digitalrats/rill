@@ -22,6 +22,16 @@ pub(crate) fn pattern_vars(p: &Pattern) -> Vec<String> {
             }
         }
         Pattern::Bang(inner) => out.extend(pattern_vars(inner)),
+        Pattern::UnboxedTuple1(a) => out.extend(pattern_vars(a)),
+        Pattern::UnboxedTuple2(a, b) => {
+            out.extend(pattern_vars(a));
+            out.extend(pattern_vars(b));
+        }
+        Pattern::UnboxedTuple3(a, b, c) => {
+            out.extend(pattern_vars(a));
+            out.extend(pattern_vars(b));
+            out.extend(pattern_vars(c));
+        }
         _ => {}
     }
     out
@@ -232,6 +242,13 @@ fn pattern_binds(pattern: &crate::ast::Pattern, name: &str) -> bool {
         crate::ast::Pattern::Var(n) => n == name,
         crate::ast::Pattern::Bang(inner) => pattern_binds(inner, name),
         crate::ast::Pattern::Ctor(_, _, args) => args.iter().any(|a| pattern_binds(a, name)),
+        crate::ast::Pattern::UnboxedTuple1(a) => pattern_binds(a, name),
+        crate::ast::Pattern::UnboxedTuple2(a, b) => {
+            pattern_binds(a, name) || pattern_binds(b, name)
+        }
+        crate::ast::Pattern::UnboxedTuple3(a, b, c) => {
+            pattern_binds(a, name) || pattern_binds(b, name) || pattern_binds(c, name)
+        }
         _ => false,
     }
 }

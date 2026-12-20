@@ -2646,6 +2646,24 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                         _ => None,
                                     },
                                     Some(Value::Nil) => None,
+                                    // An unboxed tuple's components are its
+                                    // fields, projected by index (compiler-only
+                                    // values from the hidden `#` primitives).
+                                    Some(Value::UnboxedTuple1(a)) => match *field {
+                                        0 => Some(*a),
+                                        _ => None,
+                                    },
+                                    Some(Value::UnboxedTuple2(a, b)) => match *field {
+                                        0 => Some(*a),
+                                        1 => Some(*b),
+                                        _ => None,
+                                    },
+                                    Some(Value::UnboxedTuple3(a, b, c)) => match *field {
+                                        0 => Some(*a),
+                                        1 => Some(*b),
+                                        2 => Some(*c),
+                                        _ => None,
+                                    },
                                     _ => None,
                                 };
                                 // A project result is a new owner: share the field ref.
