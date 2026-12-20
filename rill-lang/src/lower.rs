@@ -79,6 +79,18 @@ fn match_field_expected(
     match pattern {
         ValueTy::Var(v) => {
             if let Some((_, existing)) = bindings.iter().find(|(b, _)| b == v) {
+                // An unresolved concrete field (the fresh variable of `[]`,
+                // an unsolved lambda result) carries no information: it can
+                // not refute an already-bound parameter. Concrete evidence
+                // still has to agree.
+                if matches!(concrete, ValueTy::Var(_) | ValueTy::TyConVar(_)) {
+                    return true;
+                }
+                if matches!(existing, ValueTy::Var(_) | ValueTy::TyConVar(_)) {
+                    let slot = bindings.iter_mut().find(|(b, _)| b == v).unwrap();
+                    slot.1 = concrete.clone();
+                    return true;
+                }
                 return existing == concrete;
             }
             bindings.push((*v, concrete.clone()));
@@ -1184,47 +1196,17 @@ impl<'a> Lowerer<'a> {
     #[inline(never)]
     fn lower_integer_literal(
         &mut self,
-        v: &BigInt,
+        v: &crate::ast::IntLit,
         expected: Option<ValueTy>,
     ) -> Result<(usize, ValueTy), CompileError> {
-        // WHICH LITERAL PATH APPLIES.
-        //
-        // Two paths are SPECIALISATIONS, and a specialisation needs a PROVEN
-        // type — not a default standing in for one:
-        //
-        //   `Int`    -> `I# 7#`      (GHC 9.10.3: `b :: Int; b = 7` is `I# 7#`)
-        //   `Double` -> `D# 7.0##`   (GHC 9.10.3: `c :: Double; c = 7` is `D# 7.0##`)
-        //
-        // Everything else — INCLUDING an `Integer` target, and including a
-        // position whose type is not known here at all — is the `Num` path: the
-        // exact `Integer` payload (`IS 7#`) becomes `fromInteger`'s ARGUMENT and
-        // the target travels separately on the instruction. For an `Integer`
-        // target the conversion is the identity (exactly as it already is for
-        // `Ratio`), so both spellings agree on the VALUE while only this one
-        // states what it means.
-        //
-        // MEASURED, and this is why the split matters: every literal of
-        // `listArray ((0,0),(2,2)) [1.0]` reached this function with
-        // `expected = None` — 34 of 34, all taking `branch=IS-direct
-        // target=Integer`. The old `unwrap_or(Integer)` turned "the type is not
-        // known here" into "the type IS Integer", returned the `IS` payload as
-        // the RESULT and skipped the conversion, so the type claimed `Integer`
-        // while the value's own path never performed one. An absent target is not
-        // a decision; `fromInteger` is the form that carries an absent target.
-        //
-        // GHC draws the same line: a PROVEN type folds to the constructor over
-        // the unboxed payload (`I#`, `D#`), while a polymorphic position keeps
-        // `fromInteger $dNum (IS 1#)`.
+        // A provably-`Int` literal is `I# 7#` — the constructor over the
+        // payload, with no `Integer` and no conversion. `IntLit::truncated_i64`
+        // applies GHC's low-64-bit rule without allocating a `BigInt`.
         if expected.as_ref().is_some_and(|t| self.env.is_int_ty(t)) {
-            // `I# 7#`: the constructor over the payload, with no `Integer` and
-            // no conversion. The payload is `Value::Int` — the SAME word GHC
-            // stores: `I#` costs a register move and no allocation, so the
-            // constructor exists for the TYPE, and `Value::IntHash(7)` is at once
-            // `7#` and `I# 7#`.
             let payload = self.fresh_value_reg();
             self.emit_value(Stmt::Let {
                 dst: Some(payload),
-                rhs: Rhs::Atom(Atom::Lit(Lit::Int(literal_to_i64(v)))),
+                rhs: Rhs::Atom(Atom::Lit(Lit::Int(v.truncated_i64()))),
             });
             let dst = self.fresh_value_reg();
             self.emit_value(Stmt::Let {
@@ -1236,18 +1218,15 @@ impl<'a> Lowerer<'a> {
             });
             return Ok((dst, expected.expect("the branch tested it")));
         }
+        // A provably-`Double` literal FOLDS to `D# 42.0##` — `fromInteger`'s
+        // only implicit conversion, safe while the value rounds correctly.
+        // `IntLit::to_f64` converts an `i64` directly and parses the decimal
+        // text only for the arbitrary-precision case.
         if expected.as_ref().is_some_and(|t| self.env.is_double_ty(t)) {
-            // A provably-`Double` literal FOLDS to `D# 42.0##`, the way GHC
-            // does. Both spellings are legal for the same value (measured:
-            // `a :: Double; a = 42` and `b :: Double; b = fromInteger (42 ::
-            // Integer)` both print `42.0`), so the choice is the compiler's, and
-            // folding keeps a runtime `fromInteger` out of the common case in a
-            // signal program. `literal_to_f64` parses the DECIMAL text, so an
-            // out-of-range magnitude saturates exactly as GHC's does.
             let payload = self.fresh_value_reg();
             self.emit_value(Stmt::Let {
                 dst: Some(payload),
-                rhs: Rhs::Atom(Atom::Lit(Lit::Double(literal_to_f64(v)))),
+                rhs: Rhs::Atom(Atom::Lit(Lit::Double(v.to_f64()))),
             });
             let dst = self.fresh_value_reg();
             self.emit_value(Stmt::Let {
@@ -1259,10 +1238,12 @@ impl<'a> Lowerer<'a> {
             });
             return Ok((dst, expected.expect("the branch tested it")));
         }
-        // The `Num` path: `fromInteger (IS 42#)`. The argument is an `Integer` —
-        // a constructor application — and the target is whatever the position
+        // The `Num` path: `fromInteger (IS 42#)`. The argument is the exact
+        // `Integer` constructor application; the target is whatever the position
         // names, or `Integer` when nothing pinned it (§4.3.4's first default).
-        let exact = self.emit_integer_constructor(v);
+        // For a compact literal this is the `IS` constructor over the inline
+        // `i64` — no `BigInt` is allocated.
+        let exact = self.emit_integer_literal_constructor(v);
         let target = expected.unwrap_or_else(|| {
             ValueTy::Con(
                 self.env.intern("Integer"),
@@ -1280,6 +1261,93 @@ impl<'a> Lowerer<'a> {
         let id = self.intern_builtin(symbol, 1);
         self.emit_prim(dst, Op::BuiltinValue(id), vec![Atom::Reg(exact)]);
         Ok((dst, target))
+    }
+
+    /// Emit a `[Char]` cons chain (`'a' : 'b' : … : []`) for a host string.
+    /// Host text only exists at the FFI/diagnostic boundary; the value IS an
+    /// ordinary list of `Char` constructor applications.
+    fn emit_string_chain(&mut self, text: &str) -> usize {
+        let nil = self.fresh_value_reg();
+        self.emit_value(Stmt::Let {
+            dst: Some(nil),
+            rhs: Rhs::Prim {
+                op: Op::Nil,
+                args: vec![],
+            },
+        });
+        let mut acc = nil;
+        for c in text.chars().rev() {
+            let pay = self.fresh_value_reg();
+            self.emit_value(Stmt::Let {
+                dst: Some(pay),
+                rhs: Rhs::Atom(Atom::Lit(Lit::Char(c as u32))),
+            });
+            let ch = self.fresh_value_reg();
+            self.emit_value(Stmt::Let {
+                dst: Some(ch),
+                rhs: Rhs::Con {
+                    tag: 0,
+                    fields: vec![Atom::Reg(pay)],
+                },
+            });
+            let id = self.intern_builtin(":", 2);
+            let cons = self.fresh_value_reg();
+            self.emit_value(Stmt::Let {
+                dst: Some(cons),
+                rhs: Rhs::Prim {
+                    op: Op::BuiltinValue(id),
+                    args: vec![Atom::Reg(ch), Atom::Reg(acc)],
+                },
+            });
+            acc = cons;
+        }
+        acc
+    }
+
+    /// Emit the `Integer` constructor application for a compact literal: `IS`
+    /// over the inline `i64` when it fits, else the `IP`/`IN` magnitude bytes.
+    /// Avoids building a `BigInt` for the common small case.
+    fn emit_integer_literal_constructor(&mut self, v: &crate::ast::IntLit) -> usize {
+        let (tag, fields) = match v {
+            crate::ast::IntLit::Small(i) => {
+                let r = self.fresh_value_reg();
+                self.emit_value(Stmt::Let {
+                    dst: Some(r),
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Int(*i))),
+                });
+                (0u32, vec![Atom::Reg(r)])
+            }
+            crate::ast::IntLit::Big(b) => {
+                let big = (**b).clone();
+                let (tag, payload) = match big.to_i64() {
+                    Some(i) => (0u32, Atom::Lit(Lit::Int(i))),
+                    None => {
+                        let mut bytes = big.magnitude().to_bytes_be();
+                        while !bytes.len().is_multiple_of(8) {
+                            bytes.insert(0, 0);
+                        }
+                        let tag = if big.sign() == num_bigint::Sign::Minus {
+                            2u32
+                        } else {
+                            1u32
+                        };
+                        (tag, Atom::Lit(Lit::Bytes(bytes)))
+                    }
+                };
+                let r = self.fresh_value_reg();
+                self.emit_value(Stmt::Let {
+                    dst: Some(r),
+                    rhs: Rhs::Atom(payload),
+                });
+                (tag, vec![Atom::Reg(r)])
+            }
+        };
+        let dst = self.fresh_value_reg();
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Con { tag, fields },
+        });
+        dst
     }
 
     /// Emit the `Integer` sum for `v`: `IS` when it fits `Int#`, else `IP`/`IN`
@@ -2696,10 +2764,7 @@ impl<'a> Lowerer<'a> {
                 let (r, _) = self.lower_value_expected(e, expected)?;
                 return Ok(r);
             }
-            Expr::Lambda { .. }
-            | Expr::FractionalLit(_, _, _)
-            | Expr::IntegerLit(_, _)
-            | Expr::Str(_, _) => {
+            Expr::Lambda { .. } | Expr::FractionalLit(_, _, _) | Expr::IntegerLit(_, _) => {
                 let (r, _) = self.lower_value_expected(e, expected)?;
                 return Ok(r);
             }
@@ -2711,8 +2776,7 @@ impl<'a> Lowerer<'a> {
                 Expr::Ref(..)
                 | Expr::Lambda { .. }
                 | Expr::FractionalLit(_, _, _)
-                | Expr::IntegerLit(_, _)
-                | Expr::Str(_, _) => {
+                | Expr::IntegerLit(_, _) => {
                     let (r, _) = self.lower_value_expected(e, expected)?;
                     return Ok(r);
                 }
@@ -6997,12 +7061,13 @@ impl<'a> Lowerer<'a> {
                                 rhs: Rhs::Atom(Atom::Lit(Lit::Int(0))),
                             });
                         } else if self.env.is_integer_ty(&inner_ty) {
+                            // Zero as `IS 0#` — the `Integer` constructor
+                            // application; there is no literal instruction.
+                            let z = self
+                                .emit_integer_literal_constructor(&crate::ast::IntLit::Small(0));
                             self.emit_value(Stmt::Let {
                                 dst: Some(zero),
-                                rhs: Rhs::Prim {
-                                    op: Op::IntegerLit(Box::new(0.into())),
-                                    args: vec![],
-                                },
+                                rhs: Rhs::Atom(Atom::Reg(z)),
                             });
                         } else {
                             self.emit_value(Stmt::Let {
@@ -7205,17 +7270,6 @@ impl<'a> Lowerer<'a> {
                     },
                 });
                 Ok((dst, ValueTy::unit_ty(&self.env)))
-            }
-            Expr::Str(s, _) => {
-                let dst = self.fresh_value_reg();
-                self.emit_value(Stmt::Let {
-                    dst: Some(dst),
-                    rhs: Rhs::Prim {
-                        op: Op::StringLit(s.clone()),
-                        args: vec![],
-                    },
-                });
-                Ok((dst, ValueTy::string_ty(&self.env)))
             }
             Expr::Ch(c, _) => {
                 // `data Char = C# Char#` — GHC's own declaration, so a character
@@ -7893,11 +7947,16 @@ impl<'a> Lowerer<'a> {
                 // with "has type `Array (Integer, Integer) Int`, but its
                 // signature declares `Array (Integer, Integer) Double`".
                 let index = self.env.pair_index_ty(args.first());
+                // The element type comes from the association list's `Tuple2`
+                // second component. When the list element is not a known
+                // `Tuple2` (a still-unresolved type), the element stays
+                // unknown: the caller's expected type / the numeric default
+                // decides it, never a fabricated `Int`.
                 let elem = args
                     .get(2)
                     .and_then(|t| self.env.list_type_args(t))
                     .and_then(|i| i.first())
-                    .map(|first| self.env.pair_second_ty(Some(first)));
+                    .and_then(|first| self.env.pair_second_ty(Some(first)));
                 Ok(ValueTy::builtin_ty(
                     &self.env,
                     "Array",
@@ -12694,16 +12753,17 @@ impl<'a> Lowerer<'a> {
                     // and `listArray (0,2) [(8 :: Integer), …] ! 1` reported
                     // "body of `!` has type `Double`, but its signature declares
                     // `Integer`".
+                    let elem = {
+                        let v = self.next_tyvar;
+                        self.next_tyvar += 1;
+                        ValueTy::Var(v)
+                    };
                     return Ok((
                         dst,
                         ValueTy::Con(
                             self.env.intern(&sum_name),
                             self.env.tycon_owner_in(&sum_name, self.module),
-                            vec![{
-                                let v = self.next_tyvar;
-                                self.next_tyvar += 1;
-                                ValueTy::Var(v)
-                            }],
+                            vec![elem],
                         ),
                     ));
                 }
@@ -13689,7 +13749,6 @@ impl<'a> Lowerer<'a> {
             Expr::IntegerLit(_, _)
             | Expr::FractionalLit(_, _, _)
             | Expr::Void(_)
-            | Expr::Str(_, _)
             | Expr::Ch(_, _) => {}
             // An annotation is transparent to free-variable analysis: the type
             // it names is compile-time only, so only the inner expression can
@@ -15558,14 +15617,8 @@ impl<'a> Lowerer<'a> {
         // (`totality_is_dynamic`), because a thread that must never reach ⊥ cannot
         // be given one.
         let Some(selected) = selected else {
-            let msg = self.fresh_value_reg();
-            self.emit_value(Stmt::Let {
-                dst: Some(msg),
-                rhs: Rhs::Prim {
-                    op: Op::StringLit(format!("non-exhaustive match: `{cname}` not covered")),
-                    args: vec![],
-                },
-            });
+            let text = format!("non-exhaustive match: `{cname}` not covered");
+            let msg = self.emit_string_chain(&text);
             let dst = self.fresh_value_reg();
             self.emit_value(Stmt::Let {
                 dst: Some(dst),
@@ -15759,40 +15812,31 @@ impl<'a> Lowerer<'a> {
                 // The pattern literal takes its representation from the
                 // SCRUTINEE's type — the one expected type a pattern has. An
                 // `Integer`/`Double` scrutinee therefore compares against an
-                // `Integer`/`Double` constant built from the arbitrary-precision
-                // value, not against a truncated `Int` (a cross-kind comparison
-                // that silently never matched).
+                // `Integer`/`Double` constant built from the exact value, not
+                // against a truncated `Int`.
                 let lit_reg = self.fresh_value_reg();
                 match vty {
                     ty if self.env.is_integer_ty(ty) => {
-                        self.emit_value(Stmt::Let {
-                            dst: Some(lit_reg),
-                            rhs: Rhs::Prim {
-                                op: Op::IntegerLit(Box::new(v.clone())),
-                                args: vec![],
-                            },
-                        });
+                        let exact = self.emit_integer_literal_constructor(v);
+                        Ok(self.emit_literal_test(scrutinee_reg, exact, else_t))
                     }
                     ty if self.env.is_double_ty(ty) => {
                         self.emit_value(Stmt::Let {
                             dst: Some(lit_reg),
-                            rhs: Rhs::Atom(Atom::Lit(Lit::Double(literal_to_f64(v)))),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Double(v.to_f64()))),
                         });
+                        let lit_reg = self.emit_lift_literal(lit_reg);
+                        Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
                     }
-                    _ => self.emit_value(Stmt::Let {
-                        dst: Some(lit_reg),
-                        rhs: Rhs::Atom(Atom::Lit(Lit::Int(literal_to_i64(v)))),
-                    }),
+                    _ => {
+                        self.emit_value(Stmt::Let {
+                            dst: Some(lit_reg),
+                            rhs: Rhs::Atom(Atom::Lit(Lit::Int(v.truncated_i64()))),
+                        });
+                        let lit_reg = self.emit_lift_literal(lit_reg);
+                        Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
+                    }
                 }
-                // `Integer`'s constant is ALREADY a lifted `Sum` (its three
-                // constructors are named); `Int`/`Double` constants are bare
-                // payloads and must be lifted to compare against the scrutinee.
-                let lit_reg = if self.env.is_integer_ty(vty) {
-                    lit_reg
-                } else {
-                    self.emit_lift_literal(lit_reg)
-                };
-                Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
             Pattern::FractionalLit(v, _) => {
                 let lit_reg = self.fresh_value_reg();
@@ -15808,27 +15852,16 @@ impl<'a> Lowerer<'a> {
                 let lit_reg = self.emit_lift_literal(lit_reg);
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
-            Pattern::LitStr(v) => {
+            Pattern::Lit(lit) => {
+                // A primitive-literal pattern carries an unlifted payload
+                // (`Char#` for `'a'`), so the test compares the raw payload
+                // value the way an `Int` literal test does — no lifting, the
+                // scrutinee here is already the unlifted payload.
                 let lit_reg = self.fresh_value_reg();
                 self.emit_value(Stmt::Let {
                     dst: Some(lit_reg),
-                    rhs: Rhs::Prim {
-                        op: Op::StringLit(v.clone()),
-                        args: vec![],
-                    },
+                    rhs: Rhs::Atom(Atom::Lit(lit.clone())),
                 });
-                Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
-            }
-            Pattern::LitCh(c) => {
-                // The payload IS the code point (`Char#` is unlifted), so the
-                // test compares numbers exactly as an `Int` literal test does.
-                let lit_reg = self.fresh_value_reg();
-                self.emit_value(Stmt::Let {
-                    dst: Some(lit_reg),
-                    rhs: Rhs::Atom(Atom::Lit(Lit::Int(*c as u32 as i64))),
-                });
-                // `data Char = C# Char#`: lift the code point into its constructor.
-                let lit_reg = self.emit_lift_literal(lit_reg);
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
             Pattern::Ctor(name, _, args) => {
@@ -17382,11 +17415,7 @@ fn qualify_refs(
             }
         }
         // Values with no reference inside them.
-        Expr::Void(..)
-        | Expr::Str(..)
-        | Expr::Ch(..)
-        | Expr::IntegerLit(..)
-        | Expr::FractionalLit(..) => e.clone(),
+        Expr::Void(..) | Expr::Ch(..) | Expr::IntegerLit(..) | Expr::FractionalLit(..) => e.clone(),
     }
 }
 
@@ -17662,11 +17691,9 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 span: *span,
             }
         }
-        Expr::IntegerLit(_, _)
-        | Expr::FractionalLit(_, _, _)
-        | Expr::Void(_)
-        | Expr::Str(_, _)
-        | Expr::Ch(_, _) => e.clone(),
+        Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _) | Expr::Void(_) | Expr::Ch(_, _) => {
+            e.clone()
+        }
     }
 }
 
@@ -17818,7 +17845,6 @@ fn body_carries_class_demand(
         | Expr::IntegerLit(..)
         | Expr::FractionalLit(..)
         | Expr::Void(..)
-        | Expr::Str(..)
         | Expr::Ch(..) => {}
         Expr::Apply { callee, arg, .. } => {
             kids.push(callee.as_ref());
@@ -17949,9 +17975,13 @@ fn expr_names_any_of(e: &Expr, names: &HashSet<String>) -> bool {
 /// constant must stay on the Int track (`Expr::Neg` of an integer literal) and
 /// deciding whether a literal is an integer constant at all.
 fn const_bigint(e: &Expr) -> Option<BigInt> {
+    const_intlit(e).map(|v| v.to_bigint())
+}
+
+fn const_intlit(e: &Expr) -> Option<crate::ast::IntLit> {
     match e {
         Expr::IntegerLit(v, _) => Some(v.clone()),
-        Expr::Neg(inner, _) => const_bigint(inner).map(|v| -v),
+        Expr::Neg(inner, _) => const_intlit(inner).map(|v| v.negated()),
         _ => None,
     }
 }
@@ -17990,7 +18020,7 @@ pub(crate) fn literal_to_i64(v: &BigInt) -> i64 {
 /// goes through Rust's correctly rounded `str::parse`; `num-bigint`'s own
 /// `to_f64` truncates the mantissa instead of rounding, and `num-traits` is not
 /// a direct dependency of this crate.
-fn literal_to_f64(v: &BigInt) -> f64 {
+pub(crate) fn literal_to_f64(v: &BigInt) -> f64 {
     // UNREACHABLE failure: `to_str_radix(10)` yields an optionally-signed run of
     // ASCII digits, which is always a valid `f64` literal (out-of-range
     // magnitudes parse to `INFINITY` rather than `Err`). A silent `NAN` here
@@ -18027,7 +18057,7 @@ fn rational_to_f64(v: &BigRational) -> f64 {
 fn const_f64(e: &Expr) -> Option<f64> {
     match e {
         Expr::FractionalLit(v, _, _) => Some(rational_to_f64(v)),
-        Expr::IntegerLit(v, _) => Some(literal_to_f64(v)),
+        Expr::IntegerLit(v, _) => Some(v.to_f64()),
         Expr::Neg(inner, _) => const_f64(inner).map(|v| -v),
         // Constant arithmetic: an infix operator IS an application of the
         // method (`a + b` ≡ `(+) a b`), so folding matches the same shape.
@@ -18657,7 +18687,6 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
             // The bound is computed from the literal's own bytes, so it is
             // exact rather than estimated: no program can make this chain
             // longer than the literal it was built from.
-            Stmt::Let { rhs: Rhs::Prim { op: Op::StringLit(value), .. }, .. } => 1 + 3 * value.chars().count(),
             other => usize::from(is_alloc_producing(other)),
         })
         .sum::<usize>()

@@ -136,7 +136,18 @@ impl TyCtxt {
         if let Some(id) = self.env.module_named("Prelude") {
             self.env.add_import(module, id);
         }
-        self.env.register_decls_into(module, decls)?;
+        // ADOPT the module's declarations (§5.1): a reference the desugaring
+        // synthesized (`do`'s `>>=`, a string literal's list cons) carries the
+        // placeholder owner until it is stamped with this module's id, and
+        // inference resolves a qualified reference in its OWNER's scope. The
+        // whole-program path does this in `infer_module`; the incremental
+        // entry must do the same or `Ref("[]", 0)` resolves from a module that
+        // does not exist.
+        let mut decls: Vec<crate::ast::Decl> = decls.to_vec();
+        for d in decls.iter_mut() {
+            d.adopt(module);
+        }
+        self.env.register_decls_into(module, &decls)?;
         self.env.derive_eq_ord();
         let mut ctxt = crate::types::infer::Ctx::for_module(
             std::rc::Rc::new(self.env.clone()),
@@ -145,7 +156,7 @@ impl TyCtxt {
             &prev.schemes,
             prev.next,
         );
-        crate::types::infer::infer_module_into(&mut ctxt, decls)?;
+        crate::types::infer::infer_module_into(&mut ctxt, &decls)?;
         Ok(ctxt.into_module_out())
     }
 

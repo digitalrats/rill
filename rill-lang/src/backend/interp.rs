@@ -2454,22 +2454,6 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         }
                     }
                 }
-                Op::IntegerLit(value) => {
-                    let dst_val = dst.expect("statement must bind a register");
-                    let dst = &dst_val;
-                    let value = value;
-                    {
-                        // Release the previous occupant first: the payload is a heap
-                        // `BigInt`, so a re-assigned register must not leak it. (Registers
-                        // are SSA in lowering, so this is the defensive hand-written-IR
-                        // case, exactly like `ValueMove`.)
-                        if let Some(old) = world.machine.value_regs[*dst + base].take() {
-                            drops.push(old);
-                        }
-                        world.machine.value_regs[*dst + base] =
-                            alloc_integer(ir, world, (**value).clone());
-                    }
-                }
                 Op::Builtin(ValueBuiltinOp::IntegerTag) => {
                     let dst_val = dst.expect("statement must bind a register");
                     let dst = &dst_val;
@@ -2577,14 +2561,6 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                             drops.push(old);
                         }
                         world.machine.value_regs[*dst + base] = out;
-                    }
-                }
-                Op::StringLit(value) => {
-                    let dst_val = dst.expect("statement must bind a register");
-                    let dst = &dst_val;
-                    let value = value;
-                    {
-                        world.machine.value_regs[*dst + base] = chars_to_chain(ir, world, value);
                     }
                 }
                 Op::Opaque(handle) => {

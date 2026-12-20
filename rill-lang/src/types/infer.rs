@@ -2406,10 +2406,7 @@ fn collect_static_calls(
                 out.push((src.to_string(), name.clone()));
             }
         }
-        Expr::IntegerLit(_, _)
-        | Expr::FractionalLit(_, _, _)
-        | Expr::Str(_, _)
-        | Expr::Ch(_, _) => {}
+        Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _) | Expr::Ch(_, _) => {}
         Expr::Neg(inner, _) => collect_static_calls(inner, src, bound, nodes, out),
         Expr::Let { decls, body, .. } => {
             // A `let` binding shadows its own name ONLY inside its own
@@ -9622,13 +9619,22 @@ fn bind_pattern(
             }
             Ok(())
         }
-        Pattern::IntegerLit(_)
-        | Pattern::FractionalLit(..)
-        | Pattern::LitStr(_)
-        | Pattern::LitCh(_) => Err(CompileError::Type {
+        Pattern::IntegerLit(_) | Pattern::FractionalLit(..) => Err(CompileError::Type {
             msg: "literal pattern requires a scalar scrutinee".into(),
             span: arm_span,
         }),
+        Pattern::Lit(lit) => {
+            // A primitive-literal pattern (`'a'` is `C# 'a'#`, so the inner
+            // pattern sits against the unlifted payload `Char#`): the scrutinee
+            // must be that primitive type.
+            let ty = match lit {
+                crate::ir::Lit::Char(_) => ValueTy::Prim(ctx.env.names.intern("Char#")),
+                crate::ir::Lit::Int(_) => ValueTy::Prim(ctx.env.names.intern("Int#")),
+                crate::ir::Lit::Double(_) => ValueTy::Prim(ctx.env.names.intern("Double#")),
+                crate::ir::Lit::Bytes(_) => ValueTy::Prim(ctx.env.names.intern("ByteArray#")),
+            };
+            unify_value(&ctx.env, vty, &ty, &mut ctx.subst, arm_span)
+        }
         // A bang pattern forces the matched value at runtime but does not change
         // its type: bind/check the inner pattern.
         Pattern::Bang(inner) => bind_pattern(ctx, inner, vty, fallback_sum, arm_span),
@@ -9757,20 +9763,18 @@ fn check_scalar_pattern(
             &mut ctx.subst,
             arm_span,
         ),
-        Pattern::LitStr(_) => unify_value(
-            &ctx.env,
-            scrutinee_vty,
-            &ValueTy::string_ty(&ctx.env),
-            &mut ctx.subst,
-            arm_span,
-        ),
-        Pattern::LitCh(_) => unify_value(
-            &ctx.env,
-            scrutinee_vty,
-            &ValueTy::builtin_ty(&ctx.env, "Char", Vec::new()),
-            &mut ctx.subst,
-            arm_span,
-        ),
+        Pattern::Lit(lit) => {
+            // A primitive-literal pattern (`'a'` is `C# 'a'#`, so the payload
+            // is an unlifted `Char#`/`Int#`/`Double#` atom): the scrutinee must
+            // be that primitive type.
+            let ty = match lit {
+                crate::ir::Lit::Char(_) => ValueTy::Prim(ctx.env.names.intern("Char#")),
+                crate::ir::Lit::Int(_) => ValueTy::Prim(ctx.env.names.intern("Int#")),
+                crate::ir::Lit::Double(_) => ValueTy::Prim(ctx.env.names.intern("Double#")),
+                crate::ir::Lit::Bytes(_) => ValueTy::Prim(ctx.env.names.intern("ByteArray#")),
+            };
+            unify_value(&ctx.env, scrutinee_vty, &ty, &mut ctx.subst, arm_span)
+        }
         Pattern::Ctor(_, _, _) => Err(CompileError::Type {
             msg: "constructor pattern requires a sum scrutinee".into(),
             span: arm_span,
@@ -10506,7 +10510,6 @@ fn infer_expr_expected(
         // A Prelude-internal kernel, bound at parse time. Its typing rule lives
         // in [`infer_kernel`], shared with the name-based fallback, so this node
         // and a hand-built application of the same kernel cannot disagree.
-        Expr::Str(_, _) => Ok(ArrowTy::value_channel(ValueTy::string_ty(&ctx.env))),
         // `Char` is `data Char = C# Char#` (GHC's own declaration), so a
         // character literal has the declared application, not a leaf.
         Expr::Ch(_, _) => Ok(ArrowTy::value_channel(ValueTy::builtin_ty(
@@ -15752,7 +15755,29 @@ fn infer_param(
             span,
         });
     }
-    if !matches!(&args[0], Expr::Str(_, _)) {
+    // A string literal is desugared to a `[Char]` cons chain; accept that
+    // shape (a literal chain of `Ch` elements ending in `[]`).
+    fn is_string_literal_expr(e: &Expr) -> bool {
+        match e {
+            Expr::Ref(n, _, _) if n.as_str() == crate::types::ty::LIST_TY => true,
+            Expr::Apply { callee, arg, .. } => {
+                if let Expr::Apply {
+                    callee: head,
+                    arg: elem,
+                    ..
+                } = callee.as_ref()
+                {
+                    matches!(head.as_ref(), Expr::Ref(n, _, _) if n.as_str() == ":")
+                        && matches!(elem.as_ref(), Expr::Ch(_, _))
+                        && is_string_literal_expr(arg)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+    if !is_string_literal_expr(&args[0]) {
         return Err(CompileError::Type {
             msg: "param first argument must be a string literal".into(),
             span: args[0].span(),

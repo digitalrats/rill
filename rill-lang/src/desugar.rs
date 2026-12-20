@@ -251,11 +251,8 @@ fn bound_pattern_vars(p: &Pattern) -> Vec<String> {
 fn collect_bound_vars(p: &Pattern, out: &mut Vec<String>) {
     match p {
         Pattern::Var(n) => out.push(n.clone()),
-        Pattern::Wild
-        | Pattern::IntegerLit(_)
-        | Pattern::FractionalLit(_, _)
-        | Pattern::LitStr(_)
-        | Pattern::LitCh(_) => {}
+        Pattern::Wild | Pattern::IntegerLit(_) | Pattern::FractionalLit(_, _) | Pattern::Lit(_) => {
+        }
         Pattern::Ctor(_, _, ps) => {
             for p in ps {
                 collect_bound_vars(p, out);
@@ -1053,7 +1050,6 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
         other @ (Expr::IntegerLit(..)
         | Expr::FractionalLit(..)
         | Expr::Void(..)
-        | Expr::Str(..)
         | Expr::Ch(..)
         | Expr::Ref(..)) => other,
     })

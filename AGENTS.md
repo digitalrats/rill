@@ -272,6 +272,36 @@ correctness requirement, not an aspiration.
   functions. When the two disagree, follow the Report for syntax/semantics and
   the Prelude for library surface.
 
+### Point fixes are forbidden — fix the model, not the symptom
+
+**A special case that only makes a measured symptom disappear is a defect, not a
+fix.** When a change opens failures, the right response is to find which
+INVARIANT the change violated and restore the invariant — or to decide the new
+behaviour is correct and rewrite the tests that encode the old reading. Adding a
+condition that recognizes one symptom shape (a particular literal, a particular
+name, a particular AST node, a particular test input) and exempts it is strictly
+forbidden, even when it makes the gate green and even when it looks harmless.
+
+This applies in particular to representation questions:
+
+- **A string literal IS a list** — `String = [Char]` (Haskell 2010 §6.1.2). It
+  has no special size, no special type, no special lowering, and no special
+  accounting anywhere. A rule that treats a string differently from the list it
+  is desugared to is wrong on its face.
+- If a desugared form breaks a size heuristic (`expr_nodes`, `MAX_INLINE_NODES`),
+  arity checks, type inference or lowering, the failure is in the
+  representation-dependent heuristic — the desugared AST must be measured exactly
+  like the source it came from, with no shape-specific exemption. Counting a
+  string chain as one node but a list chain as many is exactly the kind of
+  one-sided rule this section forbids.
+- A rule must hold for EVERY member of the shape it names. "Strings count as
+  one" is a point fix; "a list literal counts as its elements" (or the reverse,
+  uniformly for every list expression) is a model.
+
+Before writing any `if` that tests a specific AST shape, name, or value to
+avoid a failure, ask: is this the general rule or just this test's shape? If only
+the latter, stop and fix the underlying invariant.
+
 ### Measuring is part of the method — a claim about behaviour needs a measurement
 
 Every rule above is a claim about what rill DOES. Such a claim is only worth what

@@ -12,6 +12,90 @@ use serde::{Deserialize, Serialize};
 /// A type name reference in a declaration (`Double`, `Hz`, `Point`, ...).
 pub type TypeName = String;
 
+/// A source integer literal: the value an integer literal denotes before the
+/// `Num` target decides its representation.
+///
+/// Haskell 2010 §6.4.1 makes an integer literal denote
+/// `fromInteger (n :: Integer)`, so the literal's value is exact. Most
+/// literals fit a machine word, so the common case is stored inline
+/// ([`IntLit::Small`]); only a magnitude outside `i64` pays for a boxed
+/// [`BigInt`] ([`IntLit::Big`]).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum IntLit {
+    /// A literal whose value fits `i64`.
+    Small(i64),
+    /// A literal outside `i64`, boxed to keep the AST node small.
+    Big(Box<BigInt>),
+}
+
+impl IntLit {
+    /// Build from an exact `BigInt`, choosing the compact representation when
+    /// the value fits `i64`.
+    pub fn from_bigint(v: BigInt) -> IntLit {
+        match num_traits::ToPrimitive::to_i64(&v) {
+            Some(i) => IntLit::Small(i),
+            None => IntLit::Big(Box::new(v)),
+        }
+    }
+
+    /// The exact value.
+    pub fn to_bigint(&self) -> BigInt {
+        match self {
+            IntLit::Small(i) => BigInt::from(*i),
+            IntLit::Big(b) => (**b).clone(),
+        }
+    }
+
+    /// The `i64` the `Int` track carries, with GHC's overflow semantics: a
+    /// value outside `i64` is reduced modulo `2^64` and reinterpreted as
+    /// two's-complement (GHC warns `-Woverflowed-literals` and takes the low
+    /// 64 bits). In-range values are returned unchanged.
+    pub fn truncated_i64(&self) -> i64 {
+        match self {
+            IntLit::Small(i) => *i,
+            IntLit::Big(b) => crate::lower::literal_to_i64(b),
+        }
+    }
+
+    /// The `Double` this literal denotes through `fromInteger`: correctly
+    /// rounded (the compact case converts the `i64` directly, which rounds to
+    /// nearest-even in Rust; the big case parses the decimal text).
+    pub fn to_f64(&self) -> f64 {
+        match self {
+            IntLit::Small(i) => *i as f64,
+            IntLit::Big(b) => crate::lower::literal_to_f64(b),
+        }
+    }
+
+    /// The negated literal (Haskell 2010 §3.8's negative literal is one
+    /// literal, not an application).
+    pub fn negated(&self) -> IntLit {
+        match self {
+            IntLit::Small(i) => match i.checked_neg() {
+                Some(n) => IntLit::Small(n),
+                None => IntLit::Big(Box::new(-BigInt::from(*i))),
+            },
+            IntLit::Big(b) => IntLit::from_bigint(-(**b).clone()),
+        }
+    }
+}
+
+impl From<i64> for IntLit {
+    fn from(v: i64) -> Self {
+        IntLit::Small(v)
+    }
+}
+
+impl std::fmt::Display for IntLit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IntLit::Small(i) => write!(f, "{i}"),
+            IntLit::Big(b) => write!(f, "{b}"),
+        }
+    }
+}
+
 /// A type expression in a declaration: concrete names, type variables,
 /// constructor application, function types, and capacity literals.
 /// A type-expression node in a declaration signature.
@@ -117,10 +201,11 @@ pub enum Pattern {
     Var(String),
     /// Matches anything, binds nothing (`_`).
     Wild,
-    /// Integer literal, at arbitrary precision. A case-pattern integer is
-    /// matched against the scrutinee's `Num` type, so lowering converts it with
-    /// the same `fromInteger` conversion the expression form uses.
-    IntegerLit(BigInt),
+    /// Integer literal (compact `i64` when it fits, exact `BigInt` otherwise).
+    /// A case-pattern integer is matched against the scrutinee's `Num` type, so
+    /// lowering converts it with the same `fromInteger` conversion the
+    /// expression form uses.
+    IntegerLit(IntLit),
     /// Fractional literal, at arbitrary precision: the EXACT value the source
     /// digits denote, plus the source spelling.
     ///
@@ -130,10 +215,11 @@ pub enum Pattern {
     /// from the digits, and the text is what `render` reproduces. The ratio is
     /// boxed for the same size reason as the expression's variant.
     FractionalLit(Box<BigRational>, String),
-    /// String literal.
-    LitStr(String),
-    /// A character literal pattern (`'a'`), matched against `Char`.
-    LitCh(char),
+    /// A primitive-literal pattern carrying an UNLIFTED payload (`Char#`,
+    /// `Int#`, `Double#`). A character literal pattern `'a'` is `C# 'a'#'`
+    /// lowered through this atom; a string literal pattern is desugared by the
+    /// parser into a list of these, because `String` is `[Char]`.
+    Lit(crate::ir::Lit),
     /// Constructor application with (possibly nested) argument patterns.
     ///
     /// `True` / `False` are ordinary constructor patterns of the Prelude's
@@ -188,8 +274,7 @@ impl Pattern {
             | Pattern::Wild
             | Pattern::IntegerLit(_)
             | Pattern::FractionalLit(_, _)
-            | Pattern::LitStr(_)
-            | Pattern::LitCh(_) => {}
+            | Pattern::Lit(_) => {}
         }
     }
 
@@ -259,7 +344,7 @@ pub enum Expr {
     /// it lands on is decided at lowerering by the `fromInteger` application it
     /// becomes (`fromInteger (42 :: Integer)`), and by unification with the
     /// position's expected type.
-    IntegerLit(BigInt, Span),
+    IntegerLit(IntLit, Span),
     /// Fractional literal, at arbitrary precision: the EXACT value the source
     /// digits denote, plus the source spelling.
     ///
@@ -278,10 +363,9 @@ pub enum Expr {
     /// Imaginary literal is gone (Haskell 2010 has no imaginary literal).
     /// Unit literal `()` — the sole inhabitant of the unit type, `Con("()", [])`.
     Void(Span),
-    /// String literal, e.g. `"cutoff"`.
-    Str(String, Span),
     /// Character literal, e.g. `'a'` — Haskell 2010 §6.1.2 makes it a nullary
-    /// constructor of `Char`.
+    /// constructor of `Char`. A string literal is desugared by the parser into
+    /// a list of these (`String` is `[Char]`).
     Ch(char, Span),
     /// A HANDLE to a name — a definition or a bound parameter.
     ///
@@ -638,11 +722,7 @@ impl Expr {
                 }
                 result.adopt(id);
             }
-            Expr::IntegerLit(..)
-            | Expr::FractionalLit(..)
-            | Expr::Void(_)
-            | Expr::Str(..)
-            | Expr::Ch(..) => {}
+            Expr::IntegerLit(..) | Expr::FractionalLit(..) | Expr::Void(_) | Expr::Ch(..) => {}
         }
     }
 
@@ -822,8 +902,19 @@ impl Expr {
     /// only the FINAL `Int`/`Double` conversion truncates or rounds.
     pub fn int_literal_value(&self) -> Option<BigInt> {
         match self {
-            Expr::IntegerLit(v, _) => Some(v.clone()),
+            Expr::IntegerLit(v, _) => Some(v.to_bigint()),
             Expr::Neg(inner, _) => inner.int_literal_value().map(|v| -v),
+            _ => None,
+        }
+    }
+
+    /// The compact integer literal this node is, with the sign folded in
+    /// (`-3` is `IntLit::Small(-3)`). This is the fast path that avoids a
+    /// `BigInt` for literals that fit `i64`.
+    pub fn int_literal(&self) -> Option<IntLit> {
+        match self {
+            Expr::IntegerLit(v, _) => Some(v.clone()),
+            Expr::Neg(inner, _) => inner.int_literal().map(|v| v.negated()),
             _ => None,
         }
     }
@@ -834,7 +925,6 @@ impl Expr {
             Expr::IntegerLit(_, s)
             | Expr::FractionalLit(_, _, s)
             | Expr::Void(s)
-            | Expr::Str(_, s)
             | Expr::Ch(_, s)
             | Expr::Ref(_, _, s)
             | Expr::Neg(_, s) => *s,

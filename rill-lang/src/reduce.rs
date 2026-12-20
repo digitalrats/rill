@@ -450,7 +450,6 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
         | Expr::FractionalLit(..)
         | Expr::Ch(..)
         | Expr::Void(_)
-        | Expr::Str(..)
         | Expr::Ref(..) => {}
         Expr::Neg(inner, _) => f(inner),
         Expr::Annot { expr, .. } => f(expr),
@@ -648,11 +647,9 @@ fn eta_redex_target<'e>(e: &'e Expr, param: &str) -> Option<&'e Expr> {
 fn is_free_in(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Ref(n, _, _) => n == name,
-        Expr::IntegerLit(_, _)
-        | Expr::FractionalLit(_, _, _)
-        | Expr::Void(_)
-        | Expr::Str(_, _)
-        | Expr::Ch(_, _) => false,
+        Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _) | Expr::Void(_) | Expr::Ch(_, _) => {
+            false
+        }
         Expr::Apply { callee, arg, .. } => is_free_in(callee, name) || is_free_in(arg, name),
         Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => is_free_in(inner, name),
         Expr::FieldProject { record, .. } => is_free_in(record, name),
@@ -699,11 +696,9 @@ fn is_free_in(e: &Expr, name: &str) -> bool {
 /// a bet.
 fn is_total(e: &Expr, ctx: &HashMap<String, Decl>, seen: &mut Vec<String>) -> bool {
     match e {
-        Expr::IntegerLit(_, _)
-        | Expr::FractionalLit(_, _, _)
-        | Expr::Void(_)
-        | Expr::Str(_, _)
-        | Expr::Ch(_, _) => true,
+        Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _) | Expr::Void(_) | Expr::Ch(_, _) => {
+            true
+        }
         // A reference is total when the thing it names is total. The CYCLE guard
         // makes a self-referential definition answer `false` (its totality is
         // exactly what is in doubt), which is the sound direction.

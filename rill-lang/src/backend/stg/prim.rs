@@ -1573,10 +1573,6 @@ pub(crate) fn run<T: Transcendental, const BUF: usize>(
                 }
             }
         }
-        Prim::StringLit(text) => match alloc_text_chain(vm, text) {
-            Ok(r) => PrimResult::Value(r),
-            Err(f) => PrimResult::Fault(f),
-        },
         Prim::ReadParam(idx) => {
             let name = prog.param_names.get(*idx).map(|s| s.as_str()).unwrap_or("");
             let v = match vm.world.param_value(name) {
@@ -1591,10 +1587,6 @@ pub(crate) fn run<T: Transcendental, const BUF: usize>(
                 }),
             }
         }
-        Prim::IntegerLit(v) => match alloc_integer(vm, (**v).clone()) {
-            Ok(r) => PrimResult::Value(r),
-            Err(f) => PrimResult::Fault(f),
-        },
         Prim::Opaque(id) => match vm.heap.arena.alloc(Value::Opaque(*id)) {
             Ok(r) => PrimResult::Value(r),
             Err(_) => PrimResult::Fault(Fault::Exhausted {

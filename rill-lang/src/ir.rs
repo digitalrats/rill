@@ -1360,10 +1360,6 @@ pub enum Op {
     SetError,
     /// `ValueArrayHoleFault`: latch the clean array-hole fault.
     ArrayHoleFault,
-    /// Build a `[Char]` cons chain from host text.
-    StringLit(String),
-    /// Build an `Integer` sum from an exact `BigInt`.
-    IntegerLit(Box<BigInt>),
     /// An opaque runtime handle constant.
     Opaque(u32),
     /// Allocate the empty lazy list (`Value::Nil`).

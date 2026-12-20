@@ -265,10 +265,18 @@ import Prelude hiding (from, take)
 from n = n : (from (n + 1.0));
 take n xs = if n == 0.0 then [] else head xs : (take (n - 1.0) (tail xs));
 probe = take 2.0 (from 10.0);";
-    let (prog, v) = eval_complete(src);
+    let (mut prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Cons(h, _) => {
-            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(10.0));
+            // `take`'s head is `head xs` — an application in a lazy cons
+            // field, i.e. a thunk until demanded (Haskell 2010 §3.17). Demand
+            // it the way any consumer of the list would.
+            let h = *h;
+            let head = prog.test_force(h);
+            assert_eq!(
+                un_double(&prog, prog.arena().get(head).unwrap()),
+                Some(10.0)
+            );
         }
         other => panic!("expected Cons head 10.0, got {other:?}"),
     }
@@ -299,10 +307,12 @@ fn complete_fibs_self_referential_local() {
     // `fibs = 0.0 : (1.0 : fibs)` — recursion resolves through the cell,
     // not inline.
     let src = "{-# MODE complete #-}\nfibs = 0.0 : (1.0 : fibs);\nprobe = fibs;";
-    let (prog, v) = eval_complete(src);
+    let (mut prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Cons(h, _) => {
-            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(0.0));
+            let h = *h;
+            let head = prog.test_force(h);
+            assert_eq!(un_double(&prog, prog.arena().get(head).unwrap()), Some(0.0));
         }
         other => panic!("expected Cons head 0.0, got {other:?}"),
     }
@@ -334,10 +344,15 @@ import Prelude hiding (repeat, take)
 repeat x = x : (repeat x);
 take n xs = if n == 0.0 then [] else head xs : (take (n - 1.0) (tail xs));
 probe = take 3.0 (repeat 42.0);";
-    let (prog, v) = eval_complete(src);
+    let (mut prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Cons(h, _) => {
-            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(42.0));
+            let h = *h;
+            let head = prog.test_force(h);
+            assert_eq!(
+                un_double(&prog, prog.arena().get(head).unwrap()),
+                Some(42.0)
+            );
         }
         other => panic!("expected Cons head 42.0, got {other:?}"),
     }
@@ -351,10 +366,12 @@ import Prelude hiding (iterate, take)
 iterate f x = x : (iterate f (f x));
 take n xs = if n == 0.0 then [] else head xs : (take (n - 1.0) (tail xs));
 probe = take 4.0 (iterate (\x -> x + 1.0) 0.0);";
-    let (prog, v) = eval_complete(src);
+    let (mut prog, v) = eval_complete(src);
     match prog.arena().get(v).unwrap() {
         crate::arena::Value::Cons(h, _) => {
-            assert_eq!(un_double(&prog, prog.arena().get(*h).unwrap()), Some(0.0));
+            let h = *h;
+            let head = prog.test_force(h);
+            assert_eq!(un_double(&prog, prog.arena().get(head).unwrap()), Some(0.0));
         }
         other => panic!("expected Cons head 0.0, got {other:?}"),
     }

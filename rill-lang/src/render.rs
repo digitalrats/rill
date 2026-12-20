@@ -580,10 +580,6 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             .ok();
             Ok(())
         }
-        Expr::Str(s, _) => {
-            write!(buf, "\"{s}\"").ok();
-            Ok(())
-        }
         Expr::Ref(name, _, _) => {
             render_ref_name(name, buf);
             Ok(())
@@ -910,12 +906,21 @@ fn render_pattern(p: &Pattern, buf: &mut String) {
         Pattern::FractionalLit(_, text) => {
             write!(buf, "{text}").ok();
         }
-        Pattern::LitStr(s) => {
-            write!(buf, "\"{s}\"").ok();
-        }
-        Pattern::LitCh(c) => {
-            write!(buf, "'{c}'").ok();
-        }
+        Pattern::Lit(lit) => match lit {
+            crate::ir::Lit::Char(c) => {
+                let c = char::from_u32(*c).unwrap_or(char::REPLACEMENT_CHARACTER);
+                write!(buf, "'{c}'").ok();
+            }
+            crate::ir::Lit::Int(i) => {
+                write!(buf, "{i}").ok();
+            }
+            crate::ir::Lit::Double(f) => {
+                write!(buf, "{f:?}").ok();
+            }
+            crate::ir::Lit::Bytes(_) => {
+                write!(buf, "#bytes").ok();
+            }
+        },
         Pattern::Ctor(n, _, args) => {
             write!(buf, "{n}").ok();
             for a in args {

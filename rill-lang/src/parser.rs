@@ -593,11 +593,17 @@ impl<'a> Parser<'a> {
             }
             Tok::Str(s) => {
                 self.bump();
-                Ok(Pattern::LitStr(s.clone()))
+                // `String` is `[Char]`, so a string pattern is the list
+                // pattern `'a' : 'b' : … : []` over character literals.
+                let mut acc = Pattern::Ctor("[]".to_string(), 0, Vec::new());
+                for c in s.chars().rev() {
+                    acc = Pattern::Ctor(":".to_string(), 0, vec![char_pattern(c), acc]);
+                }
+                Ok(acc)
             }
             Tok::Ch(c) => {
                 self.bump();
-                Ok(Pattern::LitCh(*c))
+                Ok(char_pattern(*c))
             }
             Tok::Ident(name) => {
                 // `true` / `false` are ALIASES of the constructors `True` /
@@ -3531,7 +3537,45 @@ impl<'a> Parser<'a> {
                 text.clone(),
                 t.span,
             )),
-            Tok::Str(s) => Ok(Expr::Str(s, t.span)),
+            Tok::Str(s) => {
+                // `String` is `[Char]` (Haskell 2010 §6.1.2), so a string
+                // literal is a character list: `'a' : 'b' : … : []`. The
+                // desugaring happens here, so the AST has one list
+                // representation and no string-literal node.
+                //
+                // Spans mirror the list-literal desugaring: the cons links and
+                // the trailing `[]` share the literal's whole span (every one
+                // denotes `[Char]`), while each character gets its own
+                // one-byte sub-span so inference's span-keyed type map does
+                // not overwrite a character's `Char` type with the list type.
+                let span = t.span;
+                let mut acc =
+                    Expr::Ref(crate::types::ty::LIST_TY.to_string(), self.module_id, span);
+                if s.is_empty() {
+                    // An EMPTY string is `[]` typed as `String` = `[Char]`,
+                    // not the polymorphic empty list `[a]`: `show ""` and
+                    // `"" == ""` must select the `[Char]` instances.
+                    acc = Expr::Annot {
+                        expr: Box::new(acc),
+                        ty: crate::ast::TypeExpr::TApp(
+                            crate::types::ty::LIST_TY.to_string(),
+                            vec![crate::ast::TypeExpr::TName("Char".to_string())],
+                        ),
+                        span,
+                    };
+                    return Ok(acc);
+                }
+                for (i, c) in s.chars().enumerate().collect::<Vec<_>>().into_iter().rev() {
+                    let ch_span = crate::error::Span::new(span.start + i, span.start + i + 1);
+                    acc = Expr::apply_chain(
+                        ":",
+                        vec![Expr::Ch(c, ch_span), acc],
+                        self.module_id,
+                        span,
+                    );
+                }
+                Ok(acc)
+            }
             // `'a'` — a character literal, `C#` applied to its code point
             // (Haskell 2010 §6.1.2: the literals are the type's constructors).
             Tok::Ch(c) => Ok(Expr::Ch(c, t.span)),
@@ -3869,6 +3913,17 @@ impl<'a> Parser<'a> {
             }),
         }
     }
+}
+
+/// A character-literal pattern: `C#` applied to an unlifted `Char#` payload
+/// (Haskell 2010 §6.1.2 — `data Char = C# Char#`, so the literal IS the
+/// constructor applied to its code point).
+fn char_pattern(c: char) -> Pattern {
+    Pattern::Ctor(
+        "C#".to_string(),
+        0,
+        vec![Pattern::Lit(crate::ir::Lit::Char(c as u32))],
+    )
 }
 
 /// Resolve the legacy lowercase boolean spelling to the Prelude constructor it
@@ -4578,7 +4633,9 @@ mod tests {
                 Some(("f", args)) => {
                     assert_eq!(args.len(), 2);
                     assert!(matches!(args[0], Expr::Ref(g, _, _) if g == "g"));
-                    assert!(matches!(&args[1], Expr::IntegerLit(v, _) if *v == 2.into()));
+                    assert!(
+                        matches!(&args[1], Expr::IntegerLit(v, _) if *v == crate::ast::IntLit::Small(2))
+                    );
                 }
                 other => panic!("expected Apply, got {other:?}"),
             },
@@ -4821,7 +4878,9 @@ mod tests {
                 assert_eq!(ctor, "mixer");
                 assert_eq!(fields.len(), 1);
                 assert_eq!(fields[0].0.as_deref(), Some("channels"));
-                assert!(matches!(&fields[0].1, Expr::IntegerLit(v, _) if *v == 3.into()));
+                assert!(
+                    matches!(&fields[0].1, Expr::IntegerLit(v, _) if *v == crate::ast::IntLit::Small(3))
+                );
             }
             other => panic!("expected Ctor, got {other:?}"),
         }
@@ -5388,7 +5447,9 @@ mod tests {
             arms[0].guards[0].0.is_none(),
             "a bare `Circle r -> r` arm carries no guard at all"
         );
-        assert!(matches!(&arms[1].pattern, Pattern::IntegerLit(v) if *v == 0.into()));
+        assert!(
+            matches!(&arms[1].pattern, Pattern::IntegerLit(v) if *v == crate::ast::IntLit::Small(0))
+        );
         assert!(matches!(arms[2].pattern, Pattern::Wild));
         assert!(matches!(&arms[3].pattern, Pattern::Var(v) if v == "n"));
         assert!(
@@ -5599,7 +5660,9 @@ mod tests {
                 // Task 6b split the names: `!` desugars to `(!)`, not `index`.
                 // The stash's rename `Expr::Int` -> `Expr::IntegerLit` stands.
                 assert!(matches!(curry_head(args[0]), Some(("!", inner)) if inner.len() == 2));
-                assert!(matches!(&args[1], Expr::IntegerLit(v, _) if *v == 1.into()));
+                assert!(
+                    matches!(&args[1], Expr::IntegerLit(v, _) if *v == crate::ast::IntLit::Small(1))
+                );
             }
             other => panic!("expected `+` at the root, got {other:?}"),
         }
@@ -5626,7 +5689,7 @@ mod tests {
             panic!("expected a `(!)` application for `main = a!1`, got {e:?}");
         };
         assert_eq!(args.len(), 2);
-        assert!(matches!(&args[1], Expr::IntegerLit(v, _) if *v == 1.into()));
+        assert!(matches!(&args[1], Expr::IntegerLit(v, _) if *v == crate::ast::IntLit::Small(1)));
     }
 
     #[test]

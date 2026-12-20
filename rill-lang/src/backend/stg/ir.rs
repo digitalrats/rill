@@ -490,10 +490,6 @@ pub(crate) enum Prim {
     SetError,
     /// Latch the array-hole fault.
     ArrayHoleFault,
-    /// Build a `[Char]` cons chain from host text.
-    StringLit(String),
-    /// Build an `Integer` sum from an exact `BigInt`.
-    IntegerLit(Box<BigInt>),
     /// An opaque runtime handle constant.
     Opaque(u32),
     /// Fill a whole buffer with a constant.
@@ -769,8 +765,6 @@ impl Prim {
             Prim::Fault => "__error_fault".into(),
             Prim::SetError => "__set_error".into(),
             Prim::ArrayHoleFault => "__array_hole".into(),
-            Prim::StringLit(_) => "stringLit".into(),
-            Prim::IntegerLit(_) => "integerLit".into(),
             Prim::Opaque(id) => format!("opaque#{id}"),
             Prim::BufferConst(_) => "bufferConst".into(),
             Prim::BufferUn(_) => "bufferUn".into(),
@@ -788,8 +782,6 @@ impl Prim {
     pub(crate) fn arity(&self) -> usize {
         match self {
             Prim::ListEmpty
-            | Prim::StringLit(_)
-            | Prim::IntegerLit(_)
             | Prim::Opaque(_)
             | Prim::BufferConst(_)
             | Prim::SetError

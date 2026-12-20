@@ -1,5 +1,6 @@
 //! Hand-written tokeniser. Produces `Token`s carrying source spans.
 
+use crate::ast::IntLit;
 use crate::error::{CompileError, Span};
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -11,10 +12,10 @@ pub enum Tok {
     /// Carries the EXACT value its digits spell plus the source text, so `0.1`
     /// is `1/10` rather than the nearest `f64`.
     FractionalLit(BigRational, String),
-    /// Numeric literal with no `.` — an integer. Carries arbitrary precision:
-    /// `123456789012345678901234567890` is a valid literal (GHC accepts it as
-    /// an `Integer`).
-    Int(BigInt),
+    /// Numeric literal with no `.` — an integer. Compact: an `i64` when the
+    /// value fits, a boxed `BigInt` otherwise (`123456789012345678901234567890`
+    /// is a valid literal; GHC accepts it as an `Integer`).
+    Int(IntLit),
     /// Identifier / keyword (`sin`, `min`, `process`, user names).
     Ident(String),
     /// String literal, e.g. `"cutoff"`.
@@ -675,10 +676,18 @@ fn tokenize_impl(src: &str) -> Result<Vec<Token>, CompileError> {
                     span,
                 });
             } else {
-                let v: BigInt = text.parse().map_err(|_| CompileError::Lex {
-                    msg: format!("invalid int literal `{text}`"),
-                    span,
-                })?;
+                // Parse the common case straight into `i64`; only a literal
+                // outside `i64` allocates a `BigInt`.
+                let v = match text.parse::<i64>() {
+                    Ok(i) => IntLit::Small(i),
+                    Err(_) => {
+                        let big: BigInt = text.parse().map_err(|_| CompileError::Lex {
+                            msg: format!("invalid int literal `{text}`"),
+                            span,
+                        })?;
+                        IntLit::Big(Box::new(big))
+                    }
+                };
                 out.push(Token {
                     tok: Tok::Int(v),
                     span,

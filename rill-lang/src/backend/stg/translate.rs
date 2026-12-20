@@ -192,14 +192,6 @@ fn translate_prim_stmt(
             let func = interner.op(Prim::ArrayHoleFault);
             (StgOp::Call(func), args.to_vec())
         }
-        Op::StringLit(text) => {
-            let func = interner.op(Prim::StringLit(text.clone()));
-            (StgOp::Call(func), args.to_vec())
-        }
-        Op::IntegerLit(v) => {
-            let func = interner.op(Prim::IntegerLit(v.clone()));
-            (StgOp::Call(func), args.to_vec())
-        }
         Op::Opaque(id) => {
             let func = interner.op(Prim::Opaque(*id));
             (StgOp::Call(func), args.to_vec())

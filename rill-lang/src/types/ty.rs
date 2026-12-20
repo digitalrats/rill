@@ -6378,21 +6378,19 @@ impl TypeEnv {
     }
 
     /// The `Tuple2 i e` association-list element's SECOND type argument (the
-    /// element type `e` of an index-typed `List (Tuple2 i e)`), or the builtin `Int`
-    /// when the argument is not a `Tuple2` (mirrors [`pair_index_ty`] but reads the
-    /// value side of the pair).
-    pub fn pair_second_ty(&self, t: Option<&ValueTy>) -> ValueTy {
+    /// element type `e` of an index-typed `List (Tuple2 i e)`).
+    ///
+    /// `None` when the argument is not a known `Tuple2` (a still-unresolved
+    /// element type must stay UNKNOWN, not be pinned to a numeric default).
+    pub fn pair_second_ty(&self, t: Option<&ValueTy>) -> Option<ValueTy> {
         match t {
             Some(ValueTy::Con(name, owner, inner))
                 if name.is(self, crate::types::ty::tuple_name(2).as_str())
                     && *owner == self.builtin_owner(&crate::types::ty::tuple_name(2)) =>
             {
-                inner
-                    .get(1)
-                    .cloned()
-                    .unwrap_or_else(|| ValueTy::int_ty(self))
+                inner.get(1).cloned()
             }
-            _ => ValueTy::int_ty(self),
+            _ => None,
         }
     }
 
@@ -12843,7 +12841,6 @@ impl TypeEnv {
             Expr::IntegerLit(..)
             | Expr::FractionalLit(..)
             | Expr::Void(..)
-            | Expr::Str(..)
             | Expr::Ch(..)
             | Expr::Ref(..) => Ok(()),
         }
