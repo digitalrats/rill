@@ -15,7 +15,7 @@ use crate::backend::stg::ir::{
     CoreBlock, CoreBody, CoreFragment, CoreProgram, CtorKind, FuncId, FuncKind, Prim, StgOp,
     StgStmt,
 };
-use crate::backend::stg::prim::{self, CallbackState};
+use crate::backend::stg::prim;
 use crate::backend::stg::runtime::{self, PrimResult};
 use crate::ir::{Alt, Atom, Fault, Term};
 use crate::vm::Vm;
@@ -99,15 +99,6 @@ pub(crate) enum Cont {
         /// Where the WHNF value goes.
         inner: Box<Cont>,
     },
-    /// Resume a builtin after its callback/forcing request returned.
-    Prim {
-        /// The builtin symbol.
-        symbol: String,
-        /// The builtin's continuation state.
-        payload: CallbackState,
-        /// Where the builtin's final value goes.
-        inner: Box<Cont>,
-    },
     /// Demand forcing for a pending call.
     Demand {
         /// The pending call specification.
@@ -143,12 +134,6 @@ impl Cont {
                 inner.release(vm);
             }
             Cont::Force { inner } => inner.release(vm),
-            Cont::Prim {
-                mut payload, inner, ..
-            } => {
-                payload.release(vm);
-                inner.release(vm);
-            }
             Cont::Demand { vals, inner, .. } => {
                 for v in vals {
                     vm.heap.arena.drop_ref(v);
@@ -1155,9 +1140,6 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
         match out {
             PrimResult::Value(v) => self.deliver(inner, Some(v)),
             PrimResult::Fault(f) => Err(f),
-            PrimResult::Callback { .. } | PrimResult::Force { .. } => Err(Fault::User {
-                message: "function entry cannot callback".into(),
-            }),
         }
     }
 
@@ -1175,24 +1157,6 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
         match out {
             PrimResult::Value(v) => self.deliver(inner, Some(v)),
             PrimResult::Fault(f) => Err(f),
-            PrimResult::Callback { callee, arg, state } => {
-                let payload = state.unwrap_or(CallbackState::Simple);
-                let cont = Cont::Prim {
-                    symbol: symbol.clone(),
-                    payload,
-                    inner: Box::new(inner),
-                };
-                self.apply_to_cont(callee, arg, cont)
-            }
-            PrimResult::Force { value, state } => {
-                let payload = state.unwrap_or(CallbackState::Simple);
-                let cont = Cont::Prim {
-                    symbol: symbol.clone(),
-                    payload,
-                    inner: Box::new(inner),
-                };
-                self.force_to_cont(value, cont)
-            }
         }
     }
 
@@ -1310,46 +1274,6 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                     self.deliver(*inner, None)
                 }
             },
-            Cont::Prim {
-                symbol: prim_kind,
-                mut payload,
-                inner,
-            } => {
-                let Some(result) = result else {
-                    payload.release(self.vm);
-                    return self.deliver(*inner, None);
-                };
-                let out =
-                    prim::resume_callback(self.prog, self.vm, &prim_kind, &mut payload, result);
-                match out {
-                    PrimResult::Value(v) => {
-                        payload.release(self.vm);
-                        self.deliver(*inner, Some(v))
-                    }
-                    PrimResult::Fault(f) => {
-                        payload.release(self.vm);
-                        Err(f)
-                    }
-                    PrimResult::Callback { callee, arg, state } => {
-                        let payload = state.unwrap_or(payload);
-                        let cont = Cont::Prim {
-                            symbol: prim_kind,
-                            payload,
-                            inner,
-                        };
-                        self.apply_to_cont(callee, arg, cont)
-                    }
-                    PrimResult::Force { value, state } => {
-                        let payload = state.unwrap_or(payload);
-                        let cont = Cont::Prim {
-                            symbol: prim_kind,
-                            payload,
-                            inner,
-                        };
-                        self.force_to_cont(value, cont)
-                    }
-                }
-            }
             Cont::Demand {
                 spec,
                 mut vals,

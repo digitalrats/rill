@@ -1,9 +1,7 @@
 //! Primitive implementations for the STG runtime.
 //!
 //! Each arm is a pure runtime function over `(CoreProgram, Vm)` returning a
-//! [`PrimResult`]. No arm calls the machine recursively: primitives that need
-//! a language closure return `PrimResult::Callback` and resume through
-//! [`CallbackState`].
+//! [`PrimResult`]: a value or a fault.
 
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
@@ -14,21 +12,6 @@ use crate::backend::stg::ir::{CoreProgram, CtorKind, FuncId, Prim};
 use crate::backend::stg::runtime::PrimResult;
 use crate::ir::Fault;
 use crate::vm::Vm;
-
-/// Opaque continuation payload for a primitive that is waiting for a callback.
-pub(crate) enum CallbackState {
-    /// A primitive whose callback needs no extra state.
-    Simple,
-}
-
-impl CallbackState {
-    /// Release any arena claims owned by this continuation payload.
-    pub(crate) fn release<T: Transcendental, const BUF: usize>(&mut self, _vm: &mut Vm<T, BUF>) {
-        match self {
-            CallbackState::Simple => {}
-        }
-    }
-}
 
 /// The result of allocating a constructor value.
 pub(crate) fn alloc_sum<T: Transcendental, const BUF: usize>(
@@ -2077,24 +2060,6 @@ pub(crate) fn run<T: Transcendental, const BUF: usize>(
         other => PrimResult::Fault(Fault::User {
             message: format!("primitive {:?} is not implemented yet", other),
         }),
-    }
-}
-
-/// Resume a primitive after its callback returned.
-pub(crate) fn resume_callback<T: Transcendental, const BUF: usize>(
-    prog: &CoreProgram,
-    vm: &mut Vm<T, BUF>,
-    symbol: &str,
-    state: &mut CallbackState,
-    result: ArenaRef,
-) -> PrimResult {
-    match state {
-        CallbackState::Simple => {
-            let _ = (prog, vm, symbol, result);
-            PrimResult::Fault(Fault::User {
-                message: "callback continuation not implemented".into(),
-            })
-        }
     }
 }
 
