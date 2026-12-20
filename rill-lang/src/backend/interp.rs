@@ -2876,6 +2876,31 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                                             // A value operation that still wants arguments
                                             // cannot be completed by a niladic application.
                                             crate::arena::PrimOp::Value(_) => None,
+                                            // A symbol-keyed builtin with arity 0 runs here,
+                                            // through the unified registry.
+                                            crate::arena::PrimOp::Builtin { id, arity }
+                                                if arity == 0 =>
+                                            {
+                                                let symbol = ir
+                                                    .builtin_table
+                                                    .get(id as usize)
+                                                    .map(|b| b.symbol.clone())
+                                                    .unwrap_or_default();
+                                                let out = crate::backend::registry::invoke(
+                                                    &symbol,
+                                                    crate::backend::registry::ProgramView::Legacy(
+                                                        ir,
+                                                    ),
+                                                    world,
+                                                    &[],
+                                                );
+                                                world.heap.arena.drop_ref(env);
+                                                match out {
+                                                    crate::backend::stg::runtime::PrimResult::Value(v) => Some(v),
+                                                    _ => None,
+                                                }
+                                            }
+                                            crate::arena::PrimOp::Builtin { .. } => None,
                                         },
                                         NilKind::Func(fid, env) => {
                                             match ir.fragments.get(fid as usize).cloned() {
@@ -3308,6 +3333,99 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                             },
                         );
                     }
+                }
+                Op::BuiltinValue(id) => {
+                    let dst_val = dst.expect("statement must bind a register");
+                    let dst = &dst_val;
+                    let arity = ir
+                        .builtin_table
+                        .get(*id as usize)
+                        .map(|b| b.arity)
+                        .unwrap_or(0);
+                    if args.is_empty() {
+                        // A first-class builtin VALUE: an empty-env callable that
+                        // the `Op::Apply` chain curries and runs.
+                        let empty = match world.heap.arena.alloc(Value::Sum(0, Vec::new())) {
+                            Ok(e) => e,
+                            Err(_) => {
+                                world.machine.value_regs[*dst + base] = None;
+                                return;
+                            }
+                        };
+                        world.machine.value_regs[*dst + base] = alloc_owned(
+                            ir,
+                            world,
+                            Value::BuiltinCallable {
+                                op: crate::arena::PrimOp::Builtin { id: *id, arity },
+                                env: empty,
+                                cell: None,
+                            },
+                        );
+                        return;
+                    }
+                    // A direct call with its operand atoms (the constructor-like
+                    // shape `:` uses): run the symbol with those arguments.
+                    let mut fields: Vec<ArenaRef> = Vec::with_capacity(args.len());
+                    for a in args.iter() {
+                        match world.machine.value_regs.get(*a + base).copied().flatten() {
+                            Some(r) => match copy_owned(ir, world, r) {
+                                Some(c) => fields.push(c),
+                                None => {
+                                    for f in &fields {
+                                        world.heap.arena.drop_ref(*f);
+                                    }
+                                    world.machine.value_regs[*dst + base] = None;
+                                    return;
+                                }
+                            },
+                            None => {
+                                for f in &fields {
+                                    world.heap.arena.drop_ref(*f);
+                                }
+                                world.machine.value_regs[*dst + base] = None;
+                                return;
+                            }
+                        }
+                    }
+                    let symbol = ir
+                        .builtin_table
+                        .get(*id as usize)
+                        .map(|b| b.symbol.clone())
+                        .unwrap_or_default();
+                    let env = match alloc_owned(ir, world, Value::Sum(0, fields)) {
+                        Some(e) => e,
+                        None => {
+                            world.machine.value_regs[*dst + base] = None;
+                            return;
+                        }
+                    };
+                    let out = match crate::ir::legacy_symbol_op(&symbol) {
+                        Some(op) => exec_value_call_builtin(ir, world, op, env, drops),
+                        None => {
+                            let arg_refs: Vec<ArenaRef> = match world.heap.arena.get(env) {
+                                Some(Value::Sum(_, fs)) => fs.clone(),
+                                _ => Vec::new(),
+                            };
+                            match crate::backend::registry::invoke(
+                                &symbol,
+                                crate::backend::registry::ProgramView::Legacy(ir),
+                                world,
+                                &arg_refs,
+                            ) {
+                                crate::backend::stg::runtime::PrimResult::Value(v) => Some(v),
+                                crate::backend::stg::runtime::PrimResult::Fault(f) => {
+                                    latch_fault(ir, world, &format!("{f:?}"));
+                                    None
+                                }
+                                _ => None,
+                            }
+                        }
+                    };
+                    world.heap.arena.drop_ref(env);
+                    if let Some(old) = world.machine.value_regs[*dst + base].take() {
+                        drops.push(old);
+                    }
+                    world.machine.value_regs[*dst + base] = out;
                 }
                 Op::CallForeign => {
                     let dst_val = dst.expect("statement must bind a register");
@@ -5875,6 +5993,89 @@ fn fields_len_of<T: Transcendental, const BUF: usize>(world: &Vm<T, BUF>, env: A
     }
 }
 
+/// Apply a SYMBOL-KEYED builtin callable ([`crate::arena::PrimOp::Builtin`])
+/// to its next argument (if any). The callable's env holds the arguments
+/// received so far; when it is still short of its arity the grown callable is
+/// returned, otherwise the builtin runs.
+///
+/// During migration a symbol that still has a legacy variant runs through
+/// [`exec_value_call_builtin`] (keeping the legacy demand semantics); a
+/// migrated symbol goes through the unified registry
+/// ([`crate::backend::registry::invoke`]).
+fn apply_symbol_builtin<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    world: &mut Vm<T, BUF>,
+    id: u32,
+    arity: usize,
+    env: ArenaRef,
+    arg: Option<ArenaRef>,
+    drops: &mut Vec<ArenaRef>,
+) -> Option<ArenaRef> {
+    let symbol = ir
+        .builtin_table
+        .get(id as usize)
+        .map(|b| b.symbol.clone())
+        .unwrap_or_default();
+    let mut fields: Vec<ArenaRef> = match world.heap.arena.get(env) {
+        Some(Value::Sum(_, fs)) => {
+            let fs = fs.clone();
+            for f in &fs {
+                let _ = world.heap.arena.copy(*f);
+            }
+            fs
+        }
+        _ => return None,
+    };
+    if let Some(a) = arg {
+        fields.push(match world.heap.arena.copy(a) {
+            Ok(c) => c,
+            Err(_) => {
+                for f in &fields {
+                    world.heap.arena.drop_ref(*f);
+                }
+                return None;
+            }
+        });
+    }
+    let grown = alloc_owned(ir, world, Value::Sum(0, fields));
+    let Some(grown) = grown else { return None };
+    if fields_len_of(world, grown) < arity {
+        return alloc_owned(
+            ir,
+            world,
+            Value::BuiltinCallable {
+                op: crate::arena::PrimOp::Builtin { id, arity },
+                env: grown,
+                cell: None,
+            },
+        );
+    }
+    let out = match crate::ir::legacy_symbol_op(&symbol) {
+        Some(op) => exec_value_call_builtin(ir, world, op, grown, drops),
+        None => {
+            let out = crate::backend::registry::invoke(
+                &symbol,
+                crate::backend::registry::ProgramView::Legacy(ir),
+                world,
+                &match world.heap.arena.get(grown) {
+                    Some(Value::Sum(_, fs)) => fs.clone(),
+                    _ => Vec::new(),
+                },
+            );
+            match out {
+                crate::backend::stg::runtime::PrimResult::Value(v) => Some(v),
+                crate::backend::stg::runtime::PrimResult::Fault(f) => {
+                    latch_fault(ir, world, &format!("{f:?}"));
+                    None
+                }
+                _ => None,
+            }
+        }
+    };
+    world.heap.arena.drop_ref(grown);
+    out
+}
+
 fn apply_callable<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut Vm<T, BUF>,
@@ -5945,6 +6146,9 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
         }
         CallableKind::Effect(crate::arena::PrimOp::Effect(e), env) => {
             exec_effect(ir, world, e, env, Some(arg), drops)
+        }
+        CallableKind::Effect(crate::arena::PrimOp::Builtin { id, arity }, env) => {
+            apply_symbol_builtin(ir, world, id, arity, env, Some(arg), drops)
         }
         CallableKind::Func(fragment, env) => {
             let frag = ir.fragments.get(fragment as usize).cloned()?;
@@ -8651,6 +8855,7 @@ mod closure_dispatch_tests {
             names: Default::default(),
             state: Default::default(),
             builtins: Vec::new(),
+            builtin_table: Vec::new(),
             params: Vec::new(),
             decls: __decls,
             exports: vec!["main".to_string()],
@@ -8702,6 +8907,7 @@ mod closure_dispatch_tests {
             names: Default::default(),
             state: Default::default(),
             builtins: Vec::new(),
+            builtin_table: Vec::new(),
             params: Vec::new(),
             decls: crate::backend::interp::entry_decl(
                 "main",
@@ -8842,6 +9048,7 @@ mod value_track_tests {
             exports: vec!["main".to_string()],
             state: StateLayout::default(),
             builtins: Vec::new(),
+            builtin_table: Vec::new(),
             params: Vec::new(),
             num_value_regs,
             fragments: Vec::new(),
@@ -9790,6 +9997,7 @@ mod lazy_track_tests {
             exports,
             state: StateLayout::default(),
             builtins: Vec::new(),
+            builtin_table: Vec::new(),
             params: Vec::new(),
             num_value_regs,
             fragments,

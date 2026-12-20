@@ -112,10 +112,10 @@ pub(crate) enum CoreBody {
         /// Entry block of the body.
         entry: usize,
     },
-    /// A body that is one primitive function with a known arity.
-    Prim {
-        /// The primitive the body runs.
-        prim: Prim,
+    /// A body that is one builtin function with a known arity.
+    Builtin {
+        /// The builtin symbol (resolved in the unified registry).
+        symbol: String,
         /// How many arguments the body consumes before it runs.
         arity: usize,
     },
@@ -134,11 +134,12 @@ pub(crate) struct CoreFragment {
 }
 
 impl CoreFragment {
-    /// The block graph when this body is a block graph; empty for a `Prim` body.
+    /// The block graph when this body is a block graph; empty for a builtin
+    /// body.
     pub(crate) fn blocks_ref(&self) -> &[CoreBlock] {
         match &self.body {
             CoreBody::Blocks { blocks, .. } => blocks,
-            CoreBody::Prim { .. } => &[],
+            CoreBody::Builtin { .. } => &[],
         }
     }
 
@@ -146,22 +147,22 @@ impl CoreFragment {
     pub(crate) fn entry(&self) -> usize {
         match &self.body {
             CoreBody::Blocks { entry, .. } => *entry,
-            CoreBody::Prim { .. } => 0,
+            CoreBody::Builtin { .. } => 0,
         }
     }
 
-    /// The primitive of a primitive body, if any.
-    pub(crate) fn prim(&self) -> Option<&Prim> {
+    /// The builtin symbol of a builtin body, if any.
+    pub(crate) fn builtin_symbol(&self) -> Option<&str> {
         match &self.body {
-            CoreBody::Prim { prim, .. } => Some(prim),
+            CoreBody::Builtin { symbol, .. } => Some(symbol.as_str()),
             CoreBody::Blocks { .. } => None,
         }
     }
 
-    /// The arity of a primitive body, if any.
-    pub(crate) fn prim_arity(&self) -> Option<usize> {
+    /// The arity of a builtin body, if any.
+    pub(crate) fn builtin_arity(&self) -> Option<usize> {
         match &self.body {
-            CoreBody::Prim { arity, .. } => Some(*arity),
+            CoreBody::Builtin { arity, .. } => Some(*arity),
             CoreBody::Blocks { .. } => None,
         }
     }
@@ -191,7 +192,18 @@ pub(crate) enum CtorKind {
 /// The kind of a function-table entry.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FuncKind {
-    /// A primitive operation with a uniform runtime implementation.
+    /// A builtin function entry, resolved by SYMBOL in the unified builtin
+    /// registry (`crate::backend::registry`). Compiler primitives and host
+    /// entries share this one shape: the registry decides which implementation
+    /// the symbol names.
+    Builtin {
+        /// The canonical symbol (`__add_int`, `map`, `runST`, …).
+        symbol: String,
+    },
+    /// A representation-level operation that still carries a payload (a
+    /// comparison operator, a literal, an opaque handle, a buffer kernel, a
+    /// parameter index): the migration bridge until these become machine
+    /// intrinsics or payload-free registry entries.
     Prim(Prim),
     /// A data constructor.
     Ctor(CtorKind),
@@ -201,12 +213,6 @@ pub(crate) enum FuncKind {
         fragment: u32,
         /// Whether the closure is a suspended thunk.
         lazy: bool,
-    },
-    /// A host FFI function/constructor, resolved by symbol in the world's
-    /// `ForeignRegistry`.
-    Host {
-        /// The host symbol (or the language-side name when no symbol was given).
-        symbol: String,
     },
 }
 

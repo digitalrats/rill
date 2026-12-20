@@ -99,13 +99,13 @@ pub(crate) enum Cont {
         /// Where the WHNF value goes.
         inner: Box<Cont>,
     },
-    /// Resume a primitive after its callback/forcing request returned.
+    /// Resume a builtin after its callback/forcing request returned.
     Prim {
-        /// The primitive kind.
-        prim: Prim,
-        /// The primitive's continuation state.
+        /// The builtin symbol.
+        symbol: String,
+        /// The builtin's continuation state.
         payload: CallbackState,
-        /// Where the primitive's final value goes.
+        /// Where the builtin's final value goes.
         inner: Box<Cont>,
     },
     /// Demand forcing for a pending call.
@@ -127,8 +127,8 @@ pub(crate) enum Cont {
 pub(crate) enum PendingSpec {
     /// Call a function-table entry.
     Call(FuncId),
-    /// Run a primitive with an already-collected argument vector.
-    Prim(Prim),
+    /// Run a builtin symbol with an already-collected argument vector.
+    Builtin(String),
 }
 
 impl Cont {
@@ -795,7 +795,62 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                             )?;
                             return self.deliver(cont, Some(grown));
                         }
-                        self.begin_demand(PendingSpec::Prim(p), vals, 0, cont)
+                        let out = prim::run(self.prog, self.vm, &p, &vals);
+                        for v in vals {
+                            self.vm.heap.arena.drop_ref(v);
+                        }
+                        self.finish_func_output(out, cont)
+                    }
+                    FuncKind::Builtin { symbol } => {
+                        let fields: Vec<ArenaRef> = match self.vm.heap.arena.get(env) {
+                            Some(Value::Sum(0, fs)) => fs.clone(),
+                            _ => Vec::new(),
+                        };
+                        let mut vals: Vec<ArenaRef> = Vec::with_capacity(fields.len() + 1);
+                        for f in &fields {
+                            match prim::copy_owned(self.vm, *f) {
+                                Ok(c) => vals.push(c),
+                                Err(f) => {
+                                    for x in vals {
+                                        self.vm.heap.arena.drop_ref(x);
+                                    }
+                                    self.vm.heap.arena.drop_ref(callee);
+                                    if let Some(a) = arg {
+                                        self.vm.heap.arena.drop_ref(a);
+                                    }
+                                    return Err(f);
+                                }
+                            }
+                        }
+                        if let Some(a) = arg {
+                            vals.push(a);
+                        }
+                        self.vm.heap.arena.drop_ref(callee);
+                        if vals.len() < def.arity {
+                            let new_env = match prim::make_env(self.vm, &vals) {
+                                Ok(e) => e,
+                                Err(f) => {
+                                    for v in vals {
+                                        self.vm.heap.arena.drop_ref(v);
+                                    }
+                                    return Err(f);
+                                }
+                            };
+                            for v in vals {
+                                self.vm.heap.arena.drop_ref(v);
+                            }
+                            let grown = alloc_value(
+                                self.vm,
+                                Value::StgPrim {
+                                    func,
+                                    env: new_env,
+                                    arg: None,
+                                    cell: None,
+                                },
+                            )?;
+                            return self.deliver(cont, Some(grown));
+                        }
+                        self.begin_demand(PendingSpec::Builtin(symbol), vals, 0, cont)
                     }
                     FuncKind::Ctor(kind) => {
                         let mut vals: Vec<ArenaRef> = Vec::new();
@@ -826,36 +881,6 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                             self.vm.heap.arena.drop_ref(v);
                         }
                         let _ = kind;
-                        self.finish_func_output(out, cont)
-                    }
-                    FuncKind::Host { symbol } => {
-                        let mut vals: Vec<ArenaRef> = Vec::new();
-                        if let Some(Value::Sum(0, fs)) = self.vm.heap.arena.get(env) {
-                            let fs = fs.clone();
-                            for f in fs {
-                                match prim::copy_owned(self.vm, f) {
-                                    Ok(c) => vals.push(c),
-                                    Err(f) => {
-                                        for x in vals {
-                                            self.vm.heap.arena.drop_ref(x);
-                                        }
-                                        self.vm.heap.arena.drop_ref(callee);
-                                        if let Some(a) = arg {
-                                            self.vm.heap.arena.drop_ref(a);
-                                        }
-                                        return Err(f);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(a) = arg {
-                            vals.push(a);
-                        }
-                        self.vm.heap.arena.drop_ref(callee);
-                        let out = prim::run_host(self.prog, self.vm, &symbol, &vals);
-                        for v in vals {
-                            self.vm.heap.arena.drop_ref(v);
-                        }
                         self.finish_func_output(out, cont)
                     }
                 }
@@ -932,7 +957,13 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                 };
                 runtime::demand_mask(def)
             }
-            PendingSpec::Prim(_) => vec![true; vals.len()],
+            PendingSpec::Builtin(symbol) => {
+                if symbol == ":" {
+                    vec![false; vals.len()]
+                } else {
+                    vec![true; vals.len()]
+                }
+            }
         };
         let mut i = start;
         while i < vals.len() {
@@ -1023,7 +1054,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
         inner: Cont,
     ) -> Result<Step, Fault> {
         match spec {
-            PendingSpec::Prim(prim) => self.dispatch_prim(prim, vals, inner),
+            PendingSpec::Builtin(symbol) => self.dispatch_prim(symbol, vals, inner),
             PendingSpec::Call(func) => {
                 let def = self.prog.func(func).cloned();
                 let Some(def) = def else {
@@ -1081,6 +1112,13 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                         self.finish_func_output(out, inner)
                     }
                     FuncKind::Prim(p) => {
+                        let out = prim::run(self.prog, self.vm, &p, &vals);
+                        for v in vals {
+                            self.vm.heap.arena.drop_ref(v);
+                        }
+                        self.finish_func_output(out, inner)
+                    }
+                    FuncKind::Builtin { symbol } => {
                         if vals.len() < def.arity {
                             let env = match prim::make_env(self.vm, &vals) {
                                 Ok(e) => e,
@@ -1105,15 +1143,8 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                             )?;
                             self.deliver(inner, Some(callable))
                         } else {
-                            self.dispatch_prim(p, vals, inner)
+                            self.dispatch_prim(symbol, vals, inner)
                         }
-                    }
-                    FuncKind::Host { symbol } => {
-                        let out = prim::run_host(self.prog, self.vm, &symbol, &vals);
-                        for v in vals {
-                            self.vm.heap.arena.drop_ref(v);
-                        }
-                        self.finish_func_output(out, inner)
                     }
                 }
             }
@@ -1133,11 +1164,11 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
     /// Run a primitive with its already-demanded owned argument claims.
     fn dispatch_prim(
         &mut self,
-        prim_kind: Prim,
+        symbol: String,
         args: Vec<ArenaRef>,
         inner: Cont,
     ) -> Result<Step, Fault> {
-        let out = prim::run(self.prog, self.vm, &prim_kind, &args);
+        let out = runtime::run_symbol(&symbol, self.prog, self.vm, &args);
         for a in args {
             self.vm.heap.arena.drop_ref(a);
         }
@@ -1147,7 +1178,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
             PrimResult::Callback { callee, arg, state } => {
                 let payload = state.unwrap_or(CallbackState::Simple);
                 let cont = Cont::Prim {
-                    prim: prim_kind,
+                    symbol: symbol.clone(),
                     payload,
                     inner: Box::new(inner),
                 };
@@ -1156,7 +1187,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
             PrimResult::Force { value, state } => {
                 let payload = state.unwrap_or(CallbackState::Simple);
                 let cont = Cont::Prim {
-                    prim: prim_kind,
+                    symbol: symbol.clone(),
                     payload,
                     inner: Box::new(inner),
                 };
@@ -1280,7 +1311,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                 }
             },
             Cont::Prim {
-                prim: prim_kind,
+                symbol: prim_kind,
                 mut payload,
                 inner,
             } => {
@@ -1302,7 +1333,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                     PrimResult::Callback { callee, arg, state } => {
                         let payload = state.unwrap_or(payload);
                         let cont = Cont::Prim {
-                            prim: prim_kind,
+                            symbol: prim_kind,
                             payload,
                             inner,
                         };
@@ -1311,7 +1342,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                     PrimResult::Force { value, state } => {
                         let payload = state.unwrap_or(payload);
                         let cont = Cont::Prim {
-                            prim: prim_kind,
+                            symbol: prim_kind,
                             payload,
                             inner,
                         };
@@ -2040,7 +2071,7 @@ pub(crate) fn eval_entry<T: Transcendental, const BUF: usize>(
     let Some(frag) = fragment_ref_of(prog, frag_ref) else {
         return Err(Fault::NoValue);
     };
-    if matches!(frag.body, CoreBody::Prim { .. }) {
+    if matches!(frag.body, CoreBody::Builtin { .. }) {
         return Err(Fault::User {
             message: "a primitive body is not an entry".into(),
         });

@@ -2092,13 +2092,13 @@ pub(crate) fn run<T: Transcendental, const BUF: usize>(
 pub(crate) fn resume_callback<T: Transcendental, const BUF: usize>(
     prog: &CoreProgram,
     vm: &mut Vm<T, BUF>,
-    prim: &Prim,
+    symbol: &str,
     state: &mut CallbackState,
     result: ArenaRef,
 ) -> PrimResult {
     match state {
         CallbackState::Simple => {
-            let _ = (prog, vm, prim, result);
+            let _ = (prog, vm, symbol, result);
             PrimResult::Fault(Fault::User {
                 message: "callback continuation not implemented".into(),
             })

@@ -73,6 +73,11 @@ impl<'a> ProgramView<'a> {
 /// the table is modest and this keeps every entry in one readable place.
 const BUILTINS: &[BuiltinMeta] = &[
     BuiltinMeta {
+        symbol: ":",
+        arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
         symbol: "__abs_buffer",
         arity: 1,
         capabilities: Capabilities::Pure,
@@ -656,7 +661,8 @@ pub(crate) fn invoke<T: Transcendental, const BUF: usize>(
     vm: &mut Vm<T, BUF>,
     args: &[ArenaRef],
 ) -> PrimResult {
-    if meta(symbol).is_none() {
+    let known = meta(symbol).is_some() || legacy_prim(symbol).is_some();
+    if !known {
         return PrimResult::Fault(Fault::User {
             message: format!("unknown builtin symbol `{symbol}`"),
         });
@@ -692,6 +698,9 @@ pub(crate) fn legacy_prim(symbol: &str) -> Option<Prim> {
     }
     if let Some(op) = crate::ir::effect_op_of(symbol) {
         return Some(Prim::from_effect(op));
+    }
+    if symbol == ":" {
+        return Some(Prim::LazyCons);
     }
     None
 }

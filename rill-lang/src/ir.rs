@@ -780,10 +780,13 @@ pub fn effect_op_of(name: &str) -> Option<ValueEffectOp> {
 /// every family is registry-backed (final task of the STG unified-builtins
 /// plan).
 pub(crate) fn legacy_symbol_op(symbol: &str) -> Option<ValueBuiltinOp> {
-    if matches!(
-        symbol,
-        "cons" | "length" | "listEmpty" | "__recip_double" | "__recip_buffer" | "__error_fault"
-    ) {
+    match symbol {
+        "__recip_double" => return Some(ValueBuiltinOp::RecipDouble),
+        "__recip_buffer" => return Some(ValueBuiltinOp::RecipBuffer),
+        ":" => return Some(ValueBuiltinOp::LazyCons),
+        _ => {}
+    }
+    if matches!(symbol, "cons" | "length" | "listEmpty" | "__error_fault") {
         return None;
     }
     ValueBuiltinOp::of_name(symbol)
@@ -1321,6 +1324,9 @@ pub enum Op {
     CreateBuiltin(usize),
     /// Create a curried built-in VALUE for this primitive.
     CreateBuiltinCallable(crate::arena::PrimOp),
+    /// Create a first-class builtin VALUE from `Ir::builtin_table[id]`: a
+    /// callable that resolves its symbol in the unified builtin registry.
+    BuiltinValue(u32),
     /// Read a named parameter by its IR declaration index.
     ReadParam(usize),
     /// Read a variable cell (capture index inside a fragment, register otherwise).
@@ -1629,6 +1635,22 @@ pub struct DeclIr {
 /// (a fresh table is empty until a name is asked for). Nothing compared `Ir`
 /// before, and a "same program" question belongs to the IR it lowered, not to
 /// the table that spells it.
+/// One entry of the per-program BUILTIN TABLE: the symbol and metadata of a
+/// builtin a fragment refers to by ID ([`Op::BuiltinValue`]).
+///
+/// The table is the IR's half of the unified builtin registry
+/// ([`crate::backend::registry`]): the IR carries an index, the symbol is looked
+/// up here, and the registry holds the implementation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinDesc {
+    /// The canonical builtin symbol (`__add_int`, `map`, `runST`, …).
+    pub symbol: String,
+    /// How many arguments the entry consumes before it runs.
+    pub arity: usize,
+    /// Which capability class the entry belongs to.
+    pub capabilities: crate::backend::registry::Capabilities,
+}
+
 #[derive(Debug, Clone)]
 pub struct Ir {
     /// Which module this artifact IS.
@@ -1659,6 +1681,8 @@ pub struct Ir {
     pub state: StateLayout,
     /// Built-in construction RECIPES, indexed by [`Op::CreateBuiltin`].
     pub builtins: Vec<BuiltinSpec>,
+    /// The per-program BUILTIN TABLE, indexed by [`Op::BuiltinValue`].
+    pub builtin_table: Vec<BuiltinDesc>,
     /// Named parameter definitions, indexed by [`Instr::ReadParam::idx`].
     pub params: Vec<ParamDef>,
     /// Every top-level declaration of `module Main`.

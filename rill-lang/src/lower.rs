@@ -852,6 +852,8 @@ struct Lowerer<'a> {
     /// decides.
     fragment_intern: HashMap<u64, Vec<u32>>,
     builtins: Vec<BuiltinSpec>,
+    /// Per-program builtin table, indexed by [`Op::BuiltinValue`].
+    builtin_table: Vec<crate::ir::BuiltinDesc>,
     params: Vec<ParamDef>,
     param_names: HashMap<String, usize>,
     /// Value-track blocks, executed once per run by
@@ -1269,13 +1271,14 @@ impl<'a> Lowerer<'a> {
             )
         });
         let dst = self.fresh_value_reg();
-        let op = match self.conversion_tag(&target) {
-            crate::ir::ValueTyTag::Int => ValueBuiltinOp::FromIntegerInt,
-            crate::ir::ValueTyTag::Integer => ValueBuiltinOp::FromIntegerInteger,
-            crate::ir::ValueTyTag::Double => ValueBuiltinOp::FromIntegerDouble,
-            crate::ir::ValueTyTag::Buffer => ValueBuiltinOp::FromIntegerBuffer,
+        let symbol = match self.conversion_tag(&target) {
+            crate::ir::ValueTyTag::Int => "__from_integer_int",
+            crate::ir::ValueTyTag::Integer => "__from_integer_integer",
+            crate::ir::ValueTyTag::Double => "__from_integer_double",
+            crate::ir::ValueTyTag::Buffer => "__from_integer_buffer",
         };
-        self.emit_prim(dst, Op::Builtin(op), vec![Atom::Reg(exact)]);
+        let id = self.intern_builtin(symbol, 1);
+        self.emit_prim(dst, Op::BuiltinValue(id), vec![Atom::Reg(exact)]);
         Ok((dst, target))
     }
 
@@ -1523,11 +1526,12 @@ impl<'a> Lowerer<'a> {
         // ordinary method whose body the instance supplies (for `Double` it is
         // the correctly-rounded widening of the exact ratio).
         let dst = self.fresh_value_reg();
-        let op = match self.conversion_tag(&target) {
-            crate::ir::ValueTyTag::Buffer => ValueBuiltinOp::FromRationalBuffer,
-            _ => ValueBuiltinOp::FromRationalDouble,
+        let symbol = match self.conversion_tag(&target) {
+            crate::ir::ValueTyTag::Buffer => "__from_rational_buffer",
+            _ => "__from_rational_double",
         };
-        self.emit_prim(dst, Op::Builtin(op), vec![Atom::Reg(payload)]);
+        let id = self.intern_builtin(symbol, 1);
+        self.emit_prim(dst, Op::BuiltinValue(id), vec![Atom::Reg(payload)]);
         Ok((dst, target))
     }
 
@@ -1944,6 +1948,27 @@ impl<'a> Lowerer<'a> {
             dst: None,
             rhs: Rhs::Prim { op, args },
         });
+    }
+
+    /// Intern one builtin symbol in the per-program builtin table, returning its
+    /// id for [`Op::BuiltinValue`]. Arity and capability class come from the
+    /// registry metadata (falling back to the caller's arity for an unregistered
+    /// migration symbol).
+    fn intern_builtin(&mut self, symbol: &str, fallback_arity: usize) -> u32 {
+        if let Some(i) = self.builtin_table.iter().position(|b| b.symbol == symbol) {
+            return i as u32;
+        }
+        let meta = crate::backend::registry::meta(symbol);
+        let arity = meta.map_or(fallback_arity, |m| m.arity);
+        let capabilities = meta.map_or(crate::backend::registry::Capabilities::Pure, |m| {
+            m.capabilities
+        });
+        self.builtin_table.push(crate::ir::BuiltinDesc {
+            symbol: symbol.to_string(),
+            arity,
+            capabilities,
+        });
+        (self.builtin_table.len() - 1) as u32
     }
 
     /// Emit a constructor application.
@@ -4634,7 +4659,7 @@ impl<'a> Lowerer<'a> {
                 // `infer_collection_call` — and `length 5.0` COMPILED because
                 // the table's `Var(_) => {}` arm deferred every operand. With
                 // the signature as the authority it is a type error.
-                if let Some(op) = self
+                if let Some(symbol) = self
                     // `decl_of_at`, not `decl_of`: the reducer INLINES a
                     // Prelude body into its caller's AST, so the node sits in
                     // `Main` while its text — and its scope — is the Prelude's,
@@ -4647,10 +4672,12 @@ impl<'a> Lowerer<'a> {
                         // A HOST declaration has no operation: its
                         // implementation is looked up in `ForeignRegistry` by
                         // name, which is the other arm's business.
-                        Decl::Foreign { body, .. } => crate::ir::legacy_symbol_op(body.symbol()),
+                        Decl::Foreign { body, .. } => {
+                            let sym = body.symbol();
+                            crate::ir::legacy_symbol_op(sym).map(|_| sym.to_string())
+                        }
                         _ => None,
                     })
-                    .inspect(|op| {})
                     .filter(|_| {
                         self.value_builtin_from(name, call_args.len(), resolve_from)
                             .is_none()
@@ -4669,11 +4696,12 @@ impl<'a> Lowerer<'a> {
                     let ret = self
                         .value_ty_at((span.start, span.end))
                         .unwrap_or_else(|| ValueTy::double_ty(&self.env));
+                    let id = self.intern_builtin(&symbol, arg_regs.len());
                     let callee = self.fresh_value_reg();
                     self.emit_value(Stmt::Let {
                         dst: Some(callee),
                         rhs: Rhs::Prim {
-                            op: Op::CreateBuiltinCallable(crate::arena::PrimOp::Value(op)),
+                            op: Op::BuiltinValue(id),
                             args: vec![],
                         },
                     });
@@ -4795,11 +4823,13 @@ impl<'a> Lowerer<'a> {
                     // allocated AFTER all operands have been lowered: giving an
                     // intermediate a register before an operand is lowered let
                     // the two collide.
+                    let symbol = crate::backend::stg::ir::Prim::from_builtin(op).symbol();
+                    let id = self.intern_builtin(&symbol, arg_regs.len());
                     let callee = self.fresh_value_reg();
                     self.emit_value(Stmt::Let {
                         dst: Some(callee),
                         rhs: Rhs::Prim {
-                            op: Op::CreateBuiltinCallable(crate::arena::PrimOp::Value(op)),
+                            op: Op::BuiltinValue(id),
                             args: vec![],
                         },
                     });
@@ -5023,10 +5053,11 @@ impl<'a> Lowerer<'a> {
                     // because every list consumer reads the dedicated variants.
                     if sum_name == crate::types::ty::LIST_TY {
                         debug_assert_eq!(payload_regs.len(), 2, "`(:)` takes a head and a tail");
+                        let id = self.intern_builtin(":", 2);
                         self.emit_value(Stmt::Let {
                             dst: Some(dst),
                             rhs: Rhs::Prim {
-                                op: Op::Builtin(ValueBuiltinOp::LazyCons),
+                                op: Op::BuiltinValue(id),
                                 args: vec![Atom::Reg(payload_regs[0]), Atom::Reg(payload_regs[1])],
                             },
                         });
@@ -6927,13 +6958,14 @@ impl<'a> Lowerer<'a> {
                         return Ok((exact, target));
                     }
                     let dst = self.fresh_value_reg();
-                    let op = match self.conversion_tag(&target) {
-                        crate::ir::ValueTyTag::Int => ValueBuiltinOp::FromIntegerInt,
-                        crate::ir::ValueTyTag::Integer => ValueBuiltinOp::FromIntegerInteger,
-                        crate::ir::ValueTyTag::Double => ValueBuiltinOp::FromIntegerDouble,
-                        crate::ir::ValueTyTag::Buffer => ValueBuiltinOp::FromIntegerBuffer,
+                    let symbol = match self.conversion_tag(&target) {
+                        crate::ir::ValueTyTag::Int => "__from_integer_int",
+                        crate::ir::ValueTyTag::Integer => "__from_integer_integer",
+                        crate::ir::ValueTyTag::Double => "__from_integer_double",
+                        crate::ir::ValueTyTag::Buffer => "__from_integer_buffer",
                     };
-                    self.emit_prim(dst, Op::Builtin(op), vec![Atom::Reg(exact)]);
+                    let id = self.intern_builtin(symbol, 1);
+                    self.emit_prim(dst, Op::BuiltinValue(id), vec![Atom::Reg(exact)]);
                     return Ok((dst, target));
                 }
                 // A negated FRACTIONAL literal is `fromRational` of the exact
@@ -6979,12 +7011,17 @@ impl<'a> Lowerer<'a> {
                             });
                         }
                         let dst = self.fresh_value_reg();
-                        let op = match &inner_ty {
-                            t if self.env.is_int_ty(t) => ValueBuiltinOp::SubInt,
-                            t if self.env.is_integer_ty(t) => ValueBuiltinOp::SubInteger,
-                            _ => ValueBuiltinOp::SubDouble,
+                        let symbol = match &inner_ty {
+                            t if self.env.is_int_ty(t) => "__sub_int",
+                            t if self.env.is_integer_ty(t) => "__sub_integer",
+                            _ => "__sub_double",
                         };
-                        self.emit_prim(dst, Op::Builtin(op), vec![Atom::Reg(zero), Atom::Reg(ir)]);
+                        let id = self.intern_builtin(symbol, 2);
+                        self.emit_prim(
+                            dst,
+                            Op::BuiltinValue(id),
+                            vec![Atom::Reg(zero), Atom::Reg(ir)],
+                        );
                         Ok((dst, inner_ty))
                     }
                 }
@@ -12868,14 +12905,17 @@ impl<'a> Lowerer<'a> {
             // DECLARATION, not from a table keyed by name, and the result type is
             // the declared signature's.
             Decl::Foreign { body, sig, .. }
-                if crate::ir::legacy_symbol_op(body.symbol()).is_some() =>
+                if crate::ir::legacy_symbol_op(body.symbol()).is_some()
+                    || crate::backend::registry::meta(body.symbol()).is_some() =>
             {
-                let op = crate::ir::legacy_symbol_op(body.symbol()).expect("checked above");
+                let symbol = body.symbol().to_string();
+                let arity = crate::backend::registry::meta(&symbol).map_or(1, |m| m.arity);
+                let id = self.intern_builtin(&symbol, arity);
                 let dst = self.fresh_value_reg();
                 self.emit_value(Stmt::Let {
                     dst: Some(dst),
                     rhs: Rhs::Prim {
-                        op: Op::CreateBuiltinCallable(crate::arena::PrimOp::Value(op)),
+                        op: Op::BuiltinValue(id),
                         args: vec![],
                     },
                 });
@@ -18169,6 +18209,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         decls,
         fragment_intern: HashMap::new(),
         builtins: Vec::new(),
+        builtin_table: Vec::new(),
         params: Vec::new(),
         param_names: HashMap::new(),
         value_blocks: vec![ValueBlock::default()],
@@ -18789,6 +18830,7 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         exports: export_names,
         state: StateLayout { _reserved: () },
         builtins: lw.builtins,
+        builtin_table: lw.builtin_table,
         params: lw.params,
         num_value_regs: widest_track,
         fragments: lw.fragments,
@@ -18921,6 +18963,7 @@ mod tests {
             decl_schemes: &no_schemes,
             fragment_intern: HashMap::new(),
             builtins: Vec::new(),
+            builtin_table: Vec::new(),
             params: Vec::new(),
             param_names: HashMap::new(),
             value_blocks: vec![ValueBlock::default()],

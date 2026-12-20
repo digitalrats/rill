@@ -256,17 +256,14 @@ fn a_parameter_binds_as_a_plain_local() {
                             i,
                             crate::ir::Stmt::Let {
                                 rhs: crate::ir::Rhs::Prim {
-                                    op: crate::ir::Op::CreateBuiltinCallable(
-                                        crate::arena::PrimOp::Value(
-                                            crate::ir::ValueBuiltinOp::AddInt
-                                                | crate::ir::ValueBuiltinOp::AddInteger
-                                                | crate::ir::ValueBuiltinOp::AddDouble
-                                        )
-                                    ),
+                                    op: crate::ir::Op::BuiltinValue(id),
                                     ..
                                 },
                                 ..
-                            }
+                            } if matches!(
+                                ir.builtin_table.get(*id as usize).map(|b| b.symbol.as_str()),
+                                Some("__add_int" | "__add_integer" | "__add_double")
+                            )
                         )
                     })
                 })
@@ -286,19 +283,24 @@ fn a_parameter_binds_as_a_plain_local() {
             crate::ir::Stmt::Let {
                 rhs:
                     crate::ir::Rhs::Prim {
-                        op:
-                            crate::ir::Op::Builtin(
-                                crate::ir::ValueBuiltinOp::AddInt
-                                | crate::ir::ValueBuiltinOp::AddInteger
-                                | crate::ir::ValueBuiltinOp::AddDouble,
-                            ),
+                        op: crate::ir::Op::BuiltinValue(id),
                         args,
                     },
                 ..
-            } => match (args.first(), args.get(1)) {
-                (Some(crate::ir::Atom::Reg(a)), Some(crate::ir::Atom::Reg(b))) => Some((*a, *b)),
-                _ => None,
-            },
+            } if matches!(
+                ir.builtin_table
+                    .get(*id as usize)
+                    .map(|b| b.symbol.as_str()),
+                Some("__add_int" | "__add_integer" | "__add_double")
+            ) =>
+            {
+                match (args.first(), args.get(1)) {
+                    (Some(crate::ir::Atom::Reg(a)), Some(crate::ir::Atom::Reg(b))) => {
+                        Some((*a, *b))
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         })
         .collect();

@@ -38,15 +38,31 @@ impl FuncInterner {
         id
     }
 
+    /// Intern a symbol-keyed builtin entry (a `ValueBuiltinOp`/`ValueEffectOp`
+    /// translated through `Prim::symbol`).
     fn prim(&mut self, prim: Prim) -> FuncId {
+        let name = prim.symbol();
+        let arity = prim.arity();
+        self.intern(name.clone(), FuncKind::Builtin { symbol: name }, arity)
+    }
+
+    /// Intern a payload-carrying representation operation (`Compare`,
+    /// literals, buffer kernels, …) under the bridge `FuncKind::Prim`.
+    fn op(&mut self, prim: Prim) -> FuncId {
         let name = prim.symbol();
         let arity = prim.arity();
         self.intern(name, FuncKind::Prim(prim), arity)
     }
+
+    /// Intern a builtin entry by its SYMBOL, reading arity from the registry.
+    fn builtin(&mut self, symbol: String) -> FuncId {
+        let arity = crate::backend::registry::meta(&symbol).map_or(0, |m| m.arity);
+        self.intern(symbol.clone(), FuncKind::Builtin { symbol }, arity)
+    }
 }
 
 /// Translate one fragment body (block graph or primitive body).
-fn translate_fragment(frag: &FragmentIr, interner: &mut FuncInterner) -> CoreFragment {
+fn translate_fragment(frag: &FragmentIr, ir: &Ir, interner: &mut FuncInterner) -> CoreFragment {
     let body = match &frag.body {
         FragmentBody::Blocks {
             value_blocks,
@@ -54,12 +70,12 @@ fn translate_fragment(frag: &FragmentIr, interner: &mut FuncInterner) -> CoreFra
         } => CoreBody::Blocks {
             blocks: value_blocks
                 .iter()
-                .map(|b| translate_block(b, interner))
+                .map(|b| translate_block(b, ir, interner))
                 .collect(),
             entry: *entry,
         },
-        FragmentBody::Builtin { op, arity } => CoreBody::Prim {
-            prim: Prim::from_builtin(*op),
+        FragmentBody::Builtin { op, arity } => CoreBody::Builtin {
+            symbol: Prim::from_builtin(*op).symbol(),
             arity: *arity,
         },
     };
@@ -70,11 +86,11 @@ fn translate_fragment(frag: &FragmentIr, interner: &mut FuncInterner) -> CoreFra
     }
 }
 
-fn translate_block(block: &ValueBlock, interner: &mut FuncInterner) -> CoreBlock {
+fn translate_block(block: &ValueBlock, ir: &Ir, interner: &mut FuncInterner) -> CoreBlock {
     let stmts = block
         .instrs
         .iter()
-        .map(|s| translate_stmt(s, interner))
+        .map(|s| translate_stmt(s, ir, interner))
         .collect();
     CoreBlock {
         stmts,
@@ -82,7 +98,7 @@ fn translate_block(block: &ValueBlock, interner: &mut FuncInterner) -> CoreBlock
     }
 }
 
-fn translate_stmt(stmt: &Stmt, interner: &mut FuncInterner) -> StgStmt {
+fn translate_stmt(stmt: &Stmt, ir: &Ir, interner: &mut FuncInterner) -> StgStmt {
     let Stmt::Let { dst, rhs } = stmt;
     match rhs {
         Rhs::Atom(atom) => StgStmt {
@@ -121,7 +137,7 @@ fn translate_stmt(stmt: &Stmt, interner: &mut FuncInterner) -> StgStmt {
                 args: captures.clone(),
             }
         }
-        Rhs::Prim { op, args } => translate_prim_stmt(*dst, op, args, interner),
+        Rhs::Prim { op, args } => translate_prim_stmt(*dst, op, args, ir, interner),
     }
 }
 
@@ -129,6 +145,7 @@ fn translate_prim_stmt(
     dst: Option<usize>,
     op: &Op,
     args: &[Atom],
+    ir: &Ir,
     interner: &mut FuncInterner,
 ) -> StgStmt {
     use crate::arena::PrimOp;
@@ -160,63 +177,63 @@ fn translate_prim_stmt(
             (StgOp::Call(func), args.to_vec())
         }
         Op::Compare(cmp) => {
-            let func = interner.prim(Prim::Compare(*cmp));
+            let func = interner.op(Prim::Compare(*cmp));
             (StgOp::Call(func), args.to_vec())
         }
         Op::Fault => {
-            let func = interner.prim(Prim::Fault);
+            let func = interner.op(Prim::Fault);
             (StgOp::Call(func), args.to_vec())
         }
         Op::SetError => {
-            let func = interner.prim(Prim::SetError);
+            let func = interner.op(Prim::SetError);
             (StgOp::Call(func), args.to_vec())
         }
         Op::ArrayHoleFault => {
-            let func = interner.prim(Prim::ArrayHoleFault);
+            let func = interner.op(Prim::ArrayHoleFault);
             (StgOp::Call(func), args.to_vec())
         }
         Op::StringLit(text) => {
-            let func = interner.prim(Prim::StringLit(text.clone()));
+            let func = interner.op(Prim::StringLit(text.clone()));
             (StgOp::Call(func), args.to_vec())
         }
         Op::IntegerLit(v) => {
-            let func = interner.prim(Prim::IntegerLit(v.clone()));
+            let func = interner.op(Prim::IntegerLit(v.clone()));
             (StgOp::Call(func), args.to_vec())
         }
         Op::Opaque(id) => {
-            let func = interner.prim(Prim::Opaque(*id));
+            let func = interner.op(Prim::Opaque(*id));
             (StgOp::Call(func), args.to_vec())
         }
         Op::BufferConst(v) => {
-            let func = interner.prim(Prim::BufferConst(*v));
+            let func = interner.op(Prim::BufferConst(*v));
             (StgOp::Call(func), args.to_vec())
         }
         Op::BufferUn(u) => {
-            let func = interner.prim(Prim::BufferUn(*u));
+            let func = interner.op(Prim::BufferUn(*u));
             (StgOp::Call(func), args.to_vec())
         }
         Op::BufferBin(b) => {
-            let func = interner.prim(Prim::BufferBin(*b));
+            let func = interner.op(Prim::BufferBin(*b));
             (StgOp::Call(func), args.to_vec())
         }
         Op::BufferFill => {
-            let func = interner.prim(Prim::BufferFill);
+            let func = interner.op(Prim::BufferFill);
             (StgOp::Call(func), args.to_vec())
         }
         Op::BufferScan => {
-            let func = interner.prim(Prim::BufferScan);
+            let func = interner.op(Prim::BufferScan);
             (StgOp::Call(func), args.to_vec())
         }
         Op::CreateBuiltin(i) => {
-            let func = interner.prim(Prim::CreateBuiltin(*i));
+            let func = interner.op(Prim::CreateBuiltin(*i));
             (StgOp::Call(func), args.to_vec())
         }
         Op::ReadParam(i) => {
-            let func = interner.prim(Prim::ReadParam(*i));
+            let func = interner.op(Prim::ReadParam(*i));
             (StgOp::Call(func), args.to_vec())
         }
         Op::CallForeign => {
-            let func = interner.prim(Prim::CallForeign);
+            let func = interner.op(Prim::CallForeign);
             (StgOp::Call(func), args.to_vec())
         }
         Op::CreateBuiltinCallable(PrimOp::Value(vbo)) => {
@@ -225,6 +242,24 @@ fn translate_prim_stmt(
         }
         Op::CreateBuiltinCallable(PrimOp::Effect(eop)) => {
             let func = interner.prim(Prim::from_effect(*eop));
+            (StgOp::Call(func), args.to_vec())
+        }
+        Op::BuiltinValue(id) => {
+            let symbol = ir
+                .builtin_table
+                .get(*id as usize)
+                .map(|b| b.symbol.clone())
+                .unwrap_or_default();
+            let func = interner.builtin(symbol);
+            (StgOp::Call(func), args.to_vec())
+        }
+        Op::CreateBuiltinCallable(PrimOp::Builtin { id, .. }) => {
+            let symbol = ir
+                .builtin_table
+                .get(*id as usize)
+                .map(|b| b.symbol.clone())
+                .unwrap_or_default();
+            let func = interner.builtin(symbol);
             (StgOp::Call(func), args.to_vec())
         }
     };
@@ -238,7 +273,7 @@ impl CoreProgram {
         let fragments: Vec<CoreFragment> = ir
             .fragments
             .iter()
-            .map(|f| translate_fragment(f, &mut interner))
+            .map(|f| translate_fragment(f, ir, &mut interner))
             .collect();
         let decls: Vec<CoreDecl> = ir
             .decls
@@ -248,7 +283,7 @@ impl CoreProgram {
                 fragment: d
                     .fragment
                     .as_ref()
-                    .map(|f| translate_fragment(f, &mut interner)),
+                    .map(|f| translate_fragment(f, ir, &mut interner)),
             })
             .collect();
         CoreProgram {

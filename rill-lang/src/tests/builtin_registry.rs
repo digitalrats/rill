@@ -189,3 +189,207 @@ fn primitive_call_types_from_declared_signature() {
         "`show (1 :: Int)` must type from declared signatures"
     );
 }
+
+fn program_ops(ir: &crate::ir::Ir) -> Vec<&crate::ir::Op> {
+    let mut out = Vec::new();
+    for f in &ir.fragments {
+        for b in f.blocks_ref() {
+            for s in &b.instrs {
+                if let crate::ir::Stmt::Let {
+                    rhs: crate::ir::Rhs::Prim { op, .. },
+                    ..
+                } = s
+                {
+                    out.push(op);
+                }
+            }
+        }
+    }
+    for d in &ir.decls {
+        if let Some(f) = &d.fragment {
+            for b in f.blocks_ref() {
+                for s in &b.instrs {
+                    if let crate::ir::Stmt::Let {
+                        rhs: crate::ir::Rhs::Prim { op, .. },
+                        ..
+                    } = s
+                    {
+                        out.push(op);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn ir_call_uses_builtin_table() {
+    let ir = legacy_ir("f x = x + 1.0", "f 2.0");
+    let ops = program_ops(&ir);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, crate::ir::Op::BuiltinValue(id)
+            if ir.builtin_table[*id as usize].symbol == "__add_double")),
+        "the arithmetic call must go through `Op::BuiltinValue` indexed into `Ir::builtin_table`"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            op,
+            crate::ir::Op::Builtin(_)
+                | crate::ir::Op::Effect(_)
+                | crate::ir::Op::CreateBuiltinCallable(_)
+        )),
+        "the compiled arithmetic must not emit any legacy op variant, got {ops:?}"
+    );
+    let prog = crate::backend::stg::ir::CoreProgram::from_ir(&ir);
+    assert!(
+        prog.funcs.funcs.iter().any(|f| matches!(
+            &f.kind,
+            crate::backend::stg::ir::FuncKind::Builtin { symbol } if symbol == "__add_double"
+        )),
+        "STG function table must carry a `FuncKind::Builtin` for `__add_double`"
+    );
+}
+
+#[test]
+fn stg_builtin_symbol_call_runs() {
+    use crate::backend::stg::machine::run_core_for_tests;
+    use crate::backend::stg::materialize::{int_payload, materialize};
+
+    let ir = legacy_ir("", "(1 :: Int) + 2");
+    let prog = crate::backend::stg::ir::CoreProgram::from_ir(&ir);
+    let mut vm = empty_vm();
+    let r = run_core_for_tests(&prog, &mut vm, "entry").expect("run");
+    let v = materialize(&prog, &mut vm, r).expect("materialize");
+    assert_eq!(
+        int_payload(&v),
+        Some(3),
+        "(1 :: Int) + 2 through the STG builtin table"
+    );
+}
+
+#[test]
+fn partial_builtin_curries_by_symbol() {
+    use crate::backend::stg::ir::{
+        CoreBlock, CoreBody, CoreDecl, CoreFragment, CoreProgram, FuncDef, FuncId, FuncKind,
+        FuncTable, StgOp, StgStmt,
+    };
+    use crate::backend::stg::machine::run_core_for_tests;
+    use crate::backend::stg::materialize::{double_payload, materialize};
+    use crate::ir::{Atom, Lit, Term};
+
+    let builtin = FuncId(0);
+    let prog = CoreProgram {
+        funcs: FuncTable {
+            funcs: vec![FuncDef {
+                name: "__add_double".into(),
+                arity: 2,
+                kind: FuncKind::Builtin {
+                    symbol: "__add_double".into(),
+                },
+            }],
+        },
+        decls: vec![CoreDecl {
+            name: "main".into(),
+            fragment: Some(CoreFragment {
+                body: CoreBody::Blocks {
+                    blocks: vec![CoreBlock {
+                        stmts: vec![
+                            StgStmt {
+                                dst: Some(0),
+                                op: StgOp::Call(builtin),
+                                args: vec![],
+                            },
+                            StgStmt {
+                                dst: Some(1),
+                                op: StgOp::Apply { lazy: false },
+                                args: vec![Atom::Reg(0), Atom::Lit(Lit::Double(1.5))],
+                            },
+                            StgStmt {
+                                dst: Some(2),
+                                op: StgOp::Apply { lazy: false },
+                                args: vec![Atom::Reg(1), Atom::Lit(Lit::Double(2.5))],
+                            },
+                        ],
+                        term: Term::Halt,
+                    }],
+                    entry: 0,
+                },
+                num_value_regs: 3,
+                num_capture_cells: 0,
+            }),
+        }],
+        fragments: vec![],
+        array_hole_frag: None,
+        suspends_calls: false,
+        param_names: Vec::new(),
+    };
+    let mut vm = empty_vm();
+    vm.seat(&legacy_ir("", "1.0")).expect("seat");
+    // The hand-built program needs 3 value registers; the seated scalar IR
+    // only sizes 2.
+    vm.machine.value_regs.resize(16, None);
+    vm.machine.value_regs_top = 3;
+    let r = run_core_for_tests(&prog, &mut vm, "main").expect("run");
+    let v = materialize(&prog, &mut vm, r).expect("materialize");
+    assert_eq!(
+        double_payload(&v),
+        Some(4.0),
+        "a partially applied builtin callable must curry by symbol"
+    );
+}
+
+#[test]
+fn unknown_builtin_symbol_faults_cleanly() {
+    use crate::backend::stg::ir::{
+        CoreBlock, CoreBody, CoreDecl, CoreFragment, CoreProgram, FuncDef, FuncId, FuncKind,
+        FuncTable, StgOp, StgStmt,
+    };
+    use crate::backend::stg::machine::run_core_for_tests;
+    use crate::ir::Term;
+
+    let func = FuncId(0);
+    let prog = CoreProgram {
+        funcs: FuncTable {
+            funcs: vec![FuncDef {
+                name: "__nope".into(),
+                arity: 0,
+                kind: FuncKind::Builtin {
+                    symbol: "__nope".into(),
+                },
+            }],
+        },
+        decls: vec![CoreDecl {
+            name: "main".into(),
+            fragment: Some(CoreFragment {
+                body: CoreBody::Blocks {
+                    blocks: vec![CoreBlock {
+                        stmts: vec![StgStmt {
+                            dst: Some(0),
+                            op: StgOp::Call(func),
+                            args: vec![],
+                        }],
+                        term: Term::Halt,
+                    }],
+                    entry: 0,
+                },
+                num_value_regs: 1,
+                num_capture_cells: 0,
+            }),
+        }],
+        fragments: vec![],
+        array_hole_frag: None,
+        suspends_calls: false,
+        param_names: Vec::new(),
+    };
+    let mut vm = empty_vm();
+    vm.seat(&legacy_ir("", "1.0")).expect("seat");
+    match run_core_for_tests(&prog, &mut vm, "main") {
+        Err(Fault::User { message }) => assert!(
+            message.contains("__nope"),
+            "unknown builtin symbol fault must name the symbol, got: {message}"
+        ),
+        other => panic!("expected a clean user fault naming `__nope`, got {other:?}"),
+    }
+}

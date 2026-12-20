@@ -88,8 +88,8 @@ pub(crate) fn demand_mask(func: &FuncDef) -> Vec<bool> {
         FuncKind::Ctor(CtorKind::Sum(_)) => vec![false; func.arity],
         FuncKind::Closure { .. } => vec![false; func.arity],
         // `:` is a constructor: it must not force its tail (or its head).
-        FuncKind::Prim(Prim::LazyCons) => vec![false; func.arity],
-        FuncKind::Prim(_) | FuncKind::Host { .. } => vec![true; func.arity],
+        FuncKind::Builtin { symbol } if symbol == ":" => vec![false; func.arity],
+        FuncKind::Builtin { .. } | FuncKind::Prim(_) => vec![true; func.arity],
     }
 }
 
@@ -110,16 +110,28 @@ pub(crate) fn run_func_call<T: Transcendental, const BUF: usize>(
         FuncKind::Closure { fragment, lazy } => {
             prim::make_closure(prog, vm, *fragment, *lazy, args)
         }
+        FuncKind::Builtin { symbol } => {
+            // A builtin function-table entry called with fewer arguments is a
+            // curried callable value; with enough arguments it runs through the
+            // symbol-keyed registry.
+            if args.len() < def.arity {
+                prim::make_prim_closure(prog, vm, func, args)
+            } else {
+                crate::backend::registry::invoke(
+                    symbol,
+                    crate::backend::registry::ProgramView::Core(prog),
+                    vm,
+                    args,
+                )
+            }
+        }
         FuncKind::Prim(p) => {
-            // A primitive function-table entry called with fewer arguments is a
-            // curried callable value; with enough arguments it runs.
             if args.len() < def.arity {
                 prim::make_prim_closure(prog, vm, func, args)
             } else {
                 prim::run(prog, vm, p, args)
             }
         }
-        FuncKind::Host { symbol } => prim::run_host(prog, vm, symbol, args),
     }
 }
 
@@ -224,13 +236,57 @@ pub(crate) fn apply_callable<T: Transcendental, const BUF: usize>(
                             }),
                         };
                     }
+                    let args: Vec<ArenaRef> = fields
+                        .iter()
+                        .filter_map(|r| vm.heap.arena.copy(*r).ok())
+                        .collect();
+                    let out = prim::run(prog, vm, p, &args);
+                    for a in args {
+                        vm.heap.arena.drop_ref(a);
+                    }
+                    out
+                }
+                FuncKind::Builtin { symbol } => {
+                    if fields.len() < def.arity {
+                        let owned: Vec<ArenaRef> = fields
+                            .iter()
+                            .filter_map(|r| vm.heap.arena.copy(*r).ok())
+                            .collect();
+                        return match prim::alloc_sum(vm, 0, owned) {
+                            Some(new_env) => {
+                                let v = Value::StgPrim {
+                                    func,
+                                    env: new_env,
+                                    arg: None,
+                                    cell: None,
+                                };
+                                match vm.heap.arena.alloc(v) {
+                                    Ok(r) => PrimResult::Value(r),
+                                    Err((_, v)) => {
+                                        prim::drop_children(vm, &v);
+                                        PrimResult::Fault(Fault::Exhausted {
+                                            what: "value arena capacity",
+                                        })
+                                    }
+                                }
+                            }
+                            None => PrimResult::Fault(Fault::Exhausted {
+                                what: "value arena capacity",
+                            }),
+                        };
+                    }
                     // Copy args out of the env so the arena can be borrowed
                     // mutably by the primitive.
                     let args: Vec<ArenaRef> = fields
                         .iter()
                         .filter_map(|r| vm.heap.arena.copy(*r).ok())
                         .collect();
-                    let out = prim::run(prog, vm, p, &args);
+                    let out = crate::backend::registry::invoke(
+                        symbol,
+                        crate::backend::registry::ProgramView::Core(prog),
+                        vm,
+                        &args,
+                    );
                     for a in args {
                         vm.heap.arena.drop_ref(a);
                     }
