@@ -124,3 +124,68 @@ fn runtime_run_symbol_uses_the_registry() {
         _ => panic!("`__mul_int` must return a value"),
     }
 }
+
+#[test]
+fn foreign_body_is_symbol_only() {
+    let src = "module Test where\nforeign foo : Double -> Double;\n";
+    let toks = crate::lexer::tokenize(src).expect("lex");
+    let prog = crate::parser::parse(&toks, src.as_bytes()).expect("parse");
+    let decl = prog.decl_named("foo").expect("`foo` is declared");
+    match decl {
+        Decl::Foreign { body, .. } => match body {
+            ForeignBody::Host { symbol } => assert_eq!(symbol, "foo"),
+            _ => panic!("a parsed `foreign` declaration must carry `ForeignBody::Host`"),
+        },
+        _ => panic!("`foo` must be a `Decl::Foreign`"),
+    }
+    let env = TypeEnv::with_builtins_mode(Mode::Complete);
+    let compiler = env
+        .module_named(crate::types::ty::COMPILER_MODULE)
+        .expect("RLC.base exists");
+    let (_, decl) = env
+        .value_decl("__add_int", compiler)
+        .expect("`__add_int` is declared in RLC.base");
+    match decl {
+        Decl::Foreign { body, sig, .. } => {
+            match body {
+                ForeignBody::Host { symbol } => assert_eq!(symbol, "__add_int"),
+                _ => panic!("a compiler primitive must be symbol-only"),
+            }
+            assert!(
+                matches!(sig, crate::ast::TypeExpr::TFunc(_, _)),
+                "`__add_int` must have a declared function signature"
+            );
+        }
+        _ => panic!("`__add_int` must be a `Decl::Foreign`"),
+    }
+}
+
+#[test]
+fn builtin_decl_answers_for_builtin_symbols() {
+    let env = TypeEnv::with_builtins_mode(Mode::Complete);
+    let compiler = env
+        .module_named(crate::types::ty::COMPILER_MODULE)
+        .expect("RLC.base exists");
+    assert!(
+        env.builtin_decl("__add_int", compiler).is_some(),
+        "`__add_int` must be a builtin declaration"
+    );
+    assert_eq!(
+        env.binding_count("__add_int", crate::types::ty::NameSpace::Var),
+        1,
+        "`__add_int` is declared once, in RLC.base"
+    );
+}
+
+#[test]
+fn primitive_call_types_from_declared_signature() {
+    // `__gcd` and `show (1 :: Int)` still type and evaluate with the op enums
+    // out of the typing path: the declared signature is the authority.
+    let ok = crate::compile_eval::<f32, 256>("", "gcd 12 18", Mode::Complete);
+    assert!(ok.is_ok(), "`gcd 12 18` must type from declared signatures");
+    let ok = crate::compile_eval::<f32, 256>("", "show (1 :: Int)", Mode::Complete);
+    assert!(
+        ok.is_ok(),
+        "`show (1 :: Int)` must type from declared signatures"
+    );
+}

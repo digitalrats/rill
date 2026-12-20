@@ -8990,12 +8990,15 @@ impl TypeEnv {
         let index = module.bodies.iter().rposition(|d| {
             d.name() == name && matches!(d, Decl::Eval { .. } | Decl::Foreign { .. })
         })?;
+        // A compiler primitive is a `Decl::Foreign` whose symbol is in the
+        // builtin registry; a host declaration is resolved through its own
+        // foreign signature. Both are answered by the declaration itself.
         let is_builtin = matches!(
             module.bodies.get(index),
             Some(Decl::Foreign {
-                body: crate::ast::ForeignBody::Primitive(_),
+                body: crate::ast::ForeignBody::Host { symbol },
                 ..
-            })
+            }) if crate::backend::registry::meta(symbol).is_some()
         );
         if is_builtin {
             return Some((owner, module.bodies.get(index)?));

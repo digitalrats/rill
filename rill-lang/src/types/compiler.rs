@@ -1318,13 +1318,13 @@ impl Compiler {
                 )),
             ),
         ] {
-            let op = crate::ir::ValueBuiltinOp::of_name(name)
-                .unwrap_or_else(|| panic!("storage primitive `{name}` must have a ValueBuiltinOp"));
             storage_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
                 name: name.to_string(),
                 sig,
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -1511,28 +1511,18 @@ impl Compiler {
         let integer_ty = crate::ast::TypeExpr::TName("Integer".to_string());
         let double_ty = crate::ast::TypeExpr::TName("Double".to_string());
         let mut show_builtins: Vec<crate::ast::Decl> = Vec::new();
-        for (name, op, from) in [
-            (
-                "__show_int",
-                crate::ir::ValueBuiltinOp::ShowInt,
-                int_ty.clone(),
-            ),
-            (
-                "__show_integer",
-                crate::ir::ValueBuiltinOp::ShowInteger,
-                integer_ty.clone(),
-            ),
-            (
-                "__show_double",
-                crate::ir::ValueBuiltinOp::ShowDouble,
-                double_ty.clone(),
-            ),
+        for (name, from) in [
+            ("__show_int", int_ty.clone()),
+            ("__show_integer", integer_ty.clone()),
+            ("__show_double", double_ty.clone()),
         ] {
             show_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
                 name: name.to_string(),
                 sig: crate::ast::TypeExpr::TFunc(vec![from], Box::new(string_ty.clone())),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -1576,31 +1566,18 @@ impl Compiler {
         };
         // The monomorphic primitives: one declared shape each, read straight
         // from the signature by every caller.
-        for (name, params, ret, op) in [
-            (
-                "__gcd",
-                vec![integer_t(), integer_t()],
-                integer_t(),
-                crate::ir::ValueBuiltinOp::Gcd,
-            ),
-            (
-                "__integer_tag",
-                vec![integer_t()],
-                int_t(),
-                crate::ir::ValueBuiltinOp::IntegerTag,
-            ),
-            (
-                "__integer_magnitude_bytes",
-                vec![integer_t()],
-                int_t(),
-                crate::ir::ValueBuiltinOp::IntegerMagnitudeBytes,
-            ),
+        for (name, params, ret) in [
+            ("__gcd", vec![integer_t(), integer_t()], integer_t()),
+            ("__integer_tag", vec![integer_t()], int_t()),
+            ("__integer_magnitude_bytes", vec![integer_t()], int_t()),
         ] {
             show_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
                 name: name.to_string(),
                 sig: crate::ast::TypeExpr::TFunc(params, Box::new(ret)),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -1618,54 +1595,25 @@ impl Compiler {
         // payload — so `abs (minBound :: Int)` computed exactly in `BigInt` and
         // came back as `IP` (`Sum(1, Bytes([128,0,…]))`), i.e. the `Int`
         // instance silently answered on the `Integer` track.
-        for (name, op, ty) in [
-            (
-                "__negate_int",
-                crate::ir::ValueBuiltinOp::NegateInt,
-                int_t(),
-            ),
-            (
-                "__negate_integer",
-                crate::ir::ValueBuiltinOp::NegateInteger,
-                integer_t(),
-            ),
-            (
-                "__negate_double",
-                crate::ir::ValueBuiltinOp::NegateDouble,
-                crate::ast::TypeExpr::TName("Double".to_string()),
-            ),
-            ("__abs_int", crate::ir::ValueBuiltinOp::AbsInt, int_t()),
-            (
-                "__abs_integer",
-                crate::ir::ValueBuiltinOp::AbsInteger,
-                integer_t(),
-            ),
-            (
-                "__abs_double",
-                crate::ir::ValueBuiltinOp::AbsDouble,
-                crate::ast::TypeExpr::TName("Double".to_string()),
-            ),
-            (
-                "__signum_int",
-                crate::ir::ValueBuiltinOp::SignumInt,
-                int_t(),
-            ),
-            (
-                "__signum_integer",
-                crate::ir::ValueBuiltinOp::SignumInteger,
-                integer_t(),
-            ),
-            (
-                "__signum_double",
-                crate::ir::ValueBuiltinOp::SignumDouble,
-                crate::ast::TypeExpr::TName("Double".to_string()),
-            ),
+        let double_t = || crate::ast::TypeExpr::TName("Double".to_string());
+        for (name, ty) in [
+            ("__negate_int", int_t()),
+            ("__negate_integer", integer_t()),
+            ("__negate_double", double_t()),
+            ("__abs_int", int_t()),
+            ("__abs_integer", integer_t()),
+            ("__abs_double", double_t()),
+            ("__signum_int", int_t()),
+            ("__signum_integer", integer_t()),
+            ("__signum_double", double_t()),
         ] {
             show_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
                 name: name.to_string(),
                 sig: crate::ast::TypeExpr::TFunc(vec![ty.clone()], Box::new(ty)),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -1683,39 +1631,15 @@ impl Compiler {
         // runtime shape but different ranges, and `Double` needs IEEE semantics,
         // which is neither an integer order nor a total order (`NaN` is
         // unordered, so `NaN == NaN` is `False` while `<` is `False` too).
-        for (name, op, ty) in [
-            ("__lt_int", crate::ir::ValueBuiltinOp::LtInt, int_t()),
-            ("__eq_int", crate::ir::ValueBuiltinOp::EqInt, int_t()),
-            (
-                "__lt_integer",
-                crate::ir::ValueBuiltinOp::LtInteger,
-                integer_t(),
-            ),
-            (
-                "__eq_integer",
-                crate::ir::ValueBuiltinOp::EqInteger,
-                integer_t(),
-            ),
-            (
-                "__lt_double",
-                crate::ir::ValueBuiltinOp::LtDouble,
-                crate::ast::TypeExpr::TName("Double".to_string()),
-            ),
-            (
-                "__eq_double",
-                crate::ir::ValueBuiltinOp::EqDouble,
-                crate::ast::TypeExpr::TName("Double".to_string()),
-            ),
-            (
-                "__lt_char",
-                crate::ir::ValueBuiltinOp::LtChar,
-                crate::ast::TypeExpr::TName("Char".to_string()),
-            ),
-            (
-                "__eq_char",
-                crate::ir::ValueBuiltinOp::EqChar,
-                crate::ast::TypeExpr::TName("Char".to_string()),
-            ),
+        for (name, ty) in [
+            ("__lt_int", int_t()),
+            ("__eq_int", int_t()),
+            ("__lt_integer", integer_t()),
+            ("__eq_integer", integer_t()),
+            ("__lt_double", double_t()),
+            ("__eq_double", double_t()),
+            ("__lt_char", crate::ast::TypeExpr::TName("Char".to_string())),
+            ("__eq_char", crate::ast::TypeExpr::TName("Char".to_string())),
         ] {
             show_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
@@ -1724,7 +1648,9 @@ impl Compiler {
                     vec![ty.clone(), ty.clone()],
                     Box::new(crate::ast::TypeExpr::TName("Bool".to_string())),
                 ),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -1735,60 +1661,40 @@ impl Compiler {
         // DECLARATION states
         // whether to wrap at 64 bits or stay exact, and `quot` vs `div` states
         // WHICH rounding (§6.4.2: `(-7) quot 2 = -3`, `(-7) div 2 = -4`).
-        for (name, op, ty) in [
-            ("__quot_int", crate::ir::ValueBuiltinOp::QuotInt, int_t()),
-            ("__rem_int", crate::ir::ValueBuiltinOp::RemInt, int_t()),
-            ("__div_int", crate::ir::ValueBuiltinOp::DivInt, int_t()),
-            ("__mod_int", crate::ir::ValueBuiltinOp::ModInt, int_t()),
-            (
-                "__quot_integer",
-                crate::ir::ValueBuiltinOp::QuotInteger,
-                integer_t(),
-            ),
-            (
-                "__rem_integer",
-                crate::ir::ValueBuiltinOp::RemInteger,
-                integer_t(),
-            ),
-            (
-                "__div_integer",
-                crate::ir::ValueBuiltinOp::DivInteger,
-                integer_t(),
-            ),
-            (
-                "__mod_integer",
-                crate::ir::ValueBuiltinOp::ModInteger,
-                integer_t(),
-            ),
+        for (name, ty) in [
+            ("__quot_int", int_t()),
+            ("__rem_int", int_t()),
+            ("__div_int", int_t()),
+            ("__mod_int", int_t()),
+            ("__quot_integer", integer_t()),
+            ("__rem_integer", integer_t()),
+            ("__div_integer", integer_t()),
+            ("__mod_integer", integer_t()),
         ] {
             show_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
                 name: name.to_string(),
                 sig: crate::ast::TypeExpr::TFunc(vec![ty.clone(), ty.clone()], Box::new(ty)),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
         // `toInteger :: a -> Integer` at the two `Integral` types. One per
         // SOURCE type, because the argument's representation is what the
         // operation has to decode.
-        for (name, op, ty) in [
-            (
-                "__to_integer_int",
-                crate::ir::ValueBuiltinOp::ToIntegerInt,
-                int_t(),
-            ),
-            (
-                "__to_integer_integer",
-                crate::ir::ValueBuiltinOp::ToIntegerInteger,
-                integer_t(),
-            ),
+        for (name, ty) in [
+            ("__to_integer_int", int_t()),
+            ("__to_integer_integer", integer_t()),
         ] {
             show_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
                 name: name.to_string(),
                 sig: crate::ast::TypeExpr::TFunc(vec![ty], Box::new(integer_t())),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -1799,22 +1705,10 @@ impl Compiler {
         // The signature is the `Num (FixedBuffer e)` occurrence the class
         // declares — `abs :: fb -> fb` — spelled over the element type so the
         // instance key (`FixedBuffer Double`) matches its own parameter.
-        for (name, op, method) in [
-            (
-                "__negate_buffer",
-                crate::ir::ValueBuiltinOp::NegateBuffer,
-                "FixedBuffer",
-            ),
-            (
-                "__abs_buffer",
-                crate::ir::ValueBuiltinOp::AbsBuffer,
-                "FixedBuffer",
-            ),
-            (
-                "__signum_buffer",
-                crate::ir::ValueBuiltinOp::SignumBuffer,
-                "FixedBuffer",
-            ),
+        for (name, method) in [
+            ("__negate_buffer", "FixedBuffer"),
+            ("__abs_buffer", "FixedBuffer"),
+            ("__signum_buffer", "FixedBuffer"),
         ] {
             let elem = crate::ast::TypeExpr::TName("a".to_string());
             let block = crate::ast::TypeExpr::TApp(method.to_string(), vec![elem]);
@@ -1828,7 +1722,9 @@ impl Compiler {
                         Box::new(block),
                     )),
                 ),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -1836,11 +1732,11 @@ impl Compiler {
         let ratio_t = || crate::ast::TypeExpr::TApp("Ratio".to_string(), vec![integer_t()]);
         // The BUFFER family: one declaration per operation, because the element
         // type is a variable in `instance Num a => Num (FixedBuffer a)`.
-        for (name, op) in [
-            ("__add_buffer", crate::ir::ValueBuiltinOp::AddBuffer),
-            ("__sub_buffer", crate::ir::ValueBuiltinOp::SubBuffer),
-            ("__mul_buffer", crate::ir::ValueBuiltinOp::MulBuffer),
-            ("__div_buffer", crate::ir::ValueBuiltinOp::DivBuffer),
+        for name in [
+            "__add_buffer",
+            "__sub_buffer",
+            "__mul_buffer",
+            "__div_buffer",
         ] {
             let elem = crate::ast::TypeExpr::TName("a".to_string());
             let block = crate::ast::TypeExpr::TApp("FixedBuffer".to_string(), vec![elem]);
@@ -1854,20 +1750,13 @@ impl Compiler {
                         Box::new(block),
                     )),
                 ),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
-        for (name, op) in [
-            (
-                "__from_integer_buffer",
-                crate::ir::ValueBuiltinOp::FromIntegerBuffer,
-            ),
-            (
-                "__from_rational_buffer",
-                crate::ir::ValueBuiltinOp::FromRationalBuffer,
-            ),
-        ] {
+        for name in ["__from_integer_buffer", "__from_rational_buffer"] {
             let elem = crate::ast::TypeExpr::TName("a".to_string());
             let block = crate::ast::TypeExpr::TApp("FixedBuffer".to_string(), vec![elem]);
             let arg = if name.contains("rational") {
@@ -1882,7 +1771,9 @@ impl Compiler {
                     vec!["a".to_string()],
                     Box::new(crate::ast::TypeExpr::TFunc(vec![arg], Box::new(block))),
                 ),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -1890,37 +1781,19 @@ impl Compiler {
         // (§6.4.1) and `fromRational :: Rational -> a` (§6.4.4) both take their
         // argument on ONE track and build the instance's — so the target is the
         // declaration's business, never a runtime guess.
-        for (name, op, arg, ret) in [
-            (
-                "__from_integer_int",
-                crate::ir::ValueBuiltinOp::FromIntegerInt,
-                integer_t(),
-                int_t(),
-            ),
-            (
-                "__from_integer_integer",
-                crate::ir::ValueBuiltinOp::FromIntegerInteger,
-                integer_t(),
-                integer_t(),
-            ),
-            (
-                "__from_integer_double",
-                crate::ir::ValueBuiltinOp::FromIntegerDouble,
-                integer_t(),
-                double_t(),
-            ),
-            (
-                "__from_rational_double",
-                crate::ir::ValueBuiltinOp::FromRationalDouble,
-                ratio_t(),
-                double_t(),
-            ),
+        for (name, arg, ret) in [
+            ("__from_integer_int", integer_t(), int_t()),
+            ("__from_integer_integer", integer_t(), integer_t()),
+            ("__from_integer_double", integer_t(), double_t()),
+            ("__from_rational_double", ratio_t(), double_t()),
         ] {
             show_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
                 name: name.to_string(),
                 sig: crate::ast::TypeExpr::TFunc(vec![arg], Box::new(ret)),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -1928,72 +1801,43 @@ impl Compiler {
         // methods. `Int` and `Integer` are the same runtime shape, so the
         // declaration is what names the track; `(/)` exists only for `Double`
         // because §6.4.4 gives `Fractional` no integral instance.
-        let ratio_t = || crate::ast::TypeExpr::TApp("Ratio".to_string(), vec![integer_t()]);
-        for (name, op, ty) in [
-            ("__add_int", crate::ir::ValueBuiltinOp::AddInt, int_t()),
-            ("__sub_int", crate::ir::ValueBuiltinOp::SubInt, int_t()),
-            ("__mul_int", crate::ir::ValueBuiltinOp::MulInt, int_t()),
-            (
-                "__add_integer",
-                crate::ir::ValueBuiltinOp::AddInteger,
-                integer_t(),
-            ),
-            (
-                "__sub_integer",
-                crate::ir::ValueBuiltinOp::SubInteger,
-                integer_t(),
-            ),
-            (
-                "__mul_integer",
-                crate::ir::ValueBuiltinOp::MulInteger,
-                integer_t(),
-            ),
-            (
-                "__add_double",
-                crate::ir::ValueBuiltinOp::AddDouble,
-                double_t(),
-            ),
-            (
-                "__sub_double",
-                crate::ir::ValueBuiltinOp::SubDouble,
-                double_t(),
-            ),
-            (
-                "__mul_double",
-                crate::ir::ValueBuiltinOp::MulDouble,
-                double_t(),
-            ),
-            (
-                "__div_double",
-                crate::ir::ValueBuiltinOp::DivDouble,
-                double_t(),
-            ),
+        for (name, ty) in [
+            ("__add_int", int_t()),
+            ("__sub_int", int_t()),
+            ("__mul_int", int_t()),
+            ("__add_integer", integer_t()),
+            ("__sub_integer", integer_t()),
+            ("__mul_integer", integer_t()),
+            ("__add_double", double_t()),
+            ("__sub_double", double_t()),
+            ("__mul_double", double_t()),
+            ("__div_double", double_t()),
         ] {
             show_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
                 name: name.to_string(),
                 sig: crate::ast::TypeExpr::TFunc(vec![ty.clone(), ty.clone()], Box::new(ty)),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
         // `recip` (`Fractional`), one per type for the same reason as the `Num`
         // unaries: the DECLARATION fixes the result type, which is `Double` for
         // a scalar and the block itself for a buffer.
-        for (name, op, ty) in [(
-            "__recip_double",
-            crate::ir::ValueBuiltinOp::RecipDouble,
-            crate::ast::TypeExpr::TName("Double".to_string()),
-        )] {
+        for (name, ty) in [("__recip_double", double_t())] {
             show_builtins.push(crate::ast::Decl::Foreign {
                 module: 0,
                 name: name.to_string(),
                 sig: crate::ast::TypeExpr::TFunc(vec![ty.clone()], Box::new(ty)),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
-        for (name, op) in [("__recip_buffer", crate::ir::ValueBuiltinOp::RecipBuffer)] {
+        for name in ["__recip_buffer"] {
             let elem = crate::ast::TypeExpr::TName("a".to_string());
             let block = crate::ast::TypeExpr::TApp("FixedBuffer".to_string(), vec![elem]);
             show_builtins.push(crate::ast::Decl::Foreign {
@@ -2006,7 +1850,9 @@ impl Compiler {
                         Box::new(block),
                     )),
                 ),
-                body: crate::ast::ForeignBody::Primitive(op),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
                 span: crate::error::Span::new(0, 0),
             });
         }
@@ -2024,7 +1870,9 @@ impl Compiler {
                     Box::new(crate::ast::TypeExpr::TName("a".to_string())),
                 ),
             ),
-            body: crate::ast::ForeignBody::Primitive(crate::ir::ValueBuiltinOp::Fault),
+            body: crate::ast::ForeignBody::Host {
+                symbol: "__fault".to_string(),
+            },
             span: crate::error::Span::new(0, 0),
         });
         // `__ratio_percent :: forall a. a -> a -> Ratio a`. `Ratio Int` is a
@@ -2052,7 +1900,9 @@ impl Compiler {
                     )),
                 ),
             ),
-            body: crate::ast::ForeignBody::Primitive(crate::ir::ValueBuiltinOp::RatioPercent),
+            body: crate::ast::ForeignBody::Host {
+                symbol: "__ratio_percent".to_string(),
+            },
             span: crate::error::Span::new(0, 0),
         });
         Compiler {

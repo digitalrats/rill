@@ -272,10 +272,9 @@ fn render_decl(decl: &Decl, buf: &mut String, indent: usize) -> Result<(), Compi
             name, sig, body, ..
         } => {
             write!(buf, r"{pad}foreign ").ok();
-            if let Some(symbol) = body.host_symbol() {
-                if symbol != name {
-                    write!(buf, "{:?} ", symbol).ok();
-                }
+            let symbol = body.symbol();
+            if symbol != name {
+                write!(buf, "{:?} ", symbol).ok();
             }
             write!(buf, "{name}: ").ok();
             render_type_expr(sig, buf);

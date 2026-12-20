@@ -13360,14 +13360,13 @@ fn infer_apply_impl_scoped(
         // says which instances exist, and a primitive's type is its
         // declaration's).
         //
-        // This arm comes FIRST because `ValueBuiltinOp::of_name` covers BOTH the
-        // collection operations (`length`, `map`) and the declared primitives,
-        // and only the former have a shape `infer_collection_call` knows how to
-        // read. Without this, a migrated primitive fell into that function's
+        // This arm comes FIRST because a compiler primitive declaration covers
+        // BOTH the collection operations and the `__`-prefixed primitives (the
+        // authority is the declared signature, not a name table), and only the
+        // former have a shape `infer_collection_call` knows how to read.
+        // Without this, a migrated primitive fell into that function's
         // catch-all and reported "unknown collection op".
-        name if crate::ir::ValueBuiltinOp::of_name(name).is_some()
-            && ctx.env.builtin_decl(name, from).is_some() =>
-        {
+        name if ctx.env.builtin_decl(name, from).is_some() => {
             // THE ARM ALREADY RESOLVED IN `from`; the reference must too, or the
             // gate and the lookup disagree. MEASURED: `Ord Double`'s
             // `(<) x y = __lt_double x y`, inlined into `Main`, passed the gate

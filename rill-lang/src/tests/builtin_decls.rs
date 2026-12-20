@@ -51,11 +51,11 @@ fn a_builtin_answers_its_declared_signature() {
         matches!(
             decl,
             crate::ast::Decl::Foreign {
-                body: crate::ast::ForeignBody::Primitive(_),
+                body: crate::ast::ForeignBody::Host { .. },
                 ..
             }
         ),
-        "`__show_int` must be a declaration whose body the INTERPRETER runs, \
+        "`__show_int` must be a symbol-only foreign declaration, \
          got {decl:?}"
     );
     // Its TYPE is its declared signature — no hand-written table.

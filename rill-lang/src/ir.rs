@@ -775,6 +775,20 @@ pub fn effect_op_of(name: &str) -> Option<ValueEffectOp> {
     })
 }
 
+/// Temporary migration bridge: maps an unmigrated builtin SYMBOL to the old
+/// `ValueBuiltinOp` variant the lowering bridge still consumes. Removed when
+/// every family is registry-backed (final task of the STG unified-builtins
+/// plan).
+pub(crate) fn legacy_symbol_op(symbol: &str) -> Option<ValueBuiltinOp> {
+    if matches!(
+        symbol,
+        "cons" | "length" | "listEmpty" | "__recip_double" | "__recip_buffer" | "__error_fault"
+    ) {
+        return None;
+    }
+    ValueBuiltinOp::of_name(symbol)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueEffectOp {
     /// `runST st`: enter a fresh, isolated region; apply the `ST` value's

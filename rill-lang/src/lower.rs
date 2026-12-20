@@ -4647,7 +4647,7 @@ impl<'a> Lowerer<'a> {
                         // A HOST declaration has no operation: its
                         // implementation is looked up in `ForeignRegistry` by
                         // name, which is the other arm's business.
-                        Decl::Foreign { body, .. } => body.primitive(),
+                        Decl::Foreign { body, .. } => crate::ir::legacy_symbol_op(body.symbol()),
                         _ => None,
                     })
                     .inspect(|op| {})
@@ -6401,13 +6401,15 @@ impl<'a> Lowerer<'a> {
                     .cloned()
                     .and_then(|d| match d {
                         Decl::Foreign { body, sig, .. } => {
+                            if crate::backend::registry::meta(body.symbol()).is_some() {
+                                return None;
+                            }
                             let o = self
                                 .env
                                 .value_decl(name, self.module)
                                 .map(|(o, _)| o)
                                 .unwrap_or(self.module);
-                            body.host_symbol()
-                                .map(|symbol| (o, symbol.to_string(), sig))
+                            Some((o, body.symbol().to_string(), sig))
                         }
                         _ => None,
                     });
@@ -7525,7 +7527,7 @@ impl<'a> Lowerer<'a> {
         from: crate::types::ty::ModuleId,
     ) -> Option<ValueBuiltinOp> {
         let op = match self.lookup(name, from) {
-            Some(Decl::Foreign { body, .. }) => body.primitive()?,
+            Some(Decl::Foreign { body, .. }) => crate::ir::legacy_symbol_op(body.symbol())?,
             _ => return None,
         };
         // The two operations that build an array through a SHARED faulting hole
@@ -12542,13 +12544,15 @@ impl<'a> Lowerer<'a> {
             .cloned()
             .and_then(|d| match d {
                 Decl::Foreign { body, sig, .. } => {
+                    if crate::backend::registry::meta(body.symbol()).is_some() {
+                        return None;
+                    }
                     let o = self
                         .env
                         .value_decl(name, self.module)
                         .map(|(o, _)| o)
                         .unwrap_or(self.module);
-                    body.host_symbol()
-                        .map(|symbol| (o, symbol.to_string(), sig))
+                    Some((o, body.symbol().to_string(), sig))
                 }
                 _ => None,
             });
@@ -12863,11 +12867,10 @@ impl<'a> Lowerer<'a> {
             // callable over its Rust operation. The operation comes from the
             // DECLARATION, not from a table keyed by name, and the result type is
             // the declared signature's.
-            Decl::Foreign {
-                body: crate::ast::ForeignBody::Primitive(op),
-                sig,
-                ..
-            } => {
+            Decl::Foreign { body, sig, .. }
+                if crate::ir::legacy_symbol_op(body.symbol()).is_some() =>
+            {
+                let op = crate::ir::legacy_symbol_op(body.symbol()).expect("checked above");
                 let dst = self.fresh_value_reg();
                 self.emit_value(Stmt::Let {
                     dst: Some(dst),
@@ -13552,9 +13555,9 @@ impl<'a> Lowerer<'a> {
             matches!(
                 d,
                 crate::ast::Decl::Foreign {
-                    body: crate::ast::ForeignBody::Primitive(_),
+                    body: crate::ast::ForeignBody::Host { symbol },
                     ..
-                }
+                } if crate::backend::registry::meta(symbol).is_some()
             )
         });
         if is_builtin {

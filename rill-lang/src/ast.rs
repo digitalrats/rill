@@ -1320,55 +1320,34 @@ pub enum Decl {
 /// WHERE a [`Decl::Foreign`]'s implementation lives.
 ///
 /// A declaration says WHAT a name is (`module`, `name`, `sig`); this says where
-/// the code for it is. There are two places, and neither is AST:
+/// the code for it is. There is ONE place, and it is not AST: a SYMBOL in the
+/// unified builtin/foreign registry (`crate::backend::registry` for compiler
+/// builtins, the host's `ForeignRegistry` for embedding entries).
 ///
-/// * [`ForeignBody::Host`] — a factory in the host's `ForeignRegistry`, looked
-///   up by the declaration's EXTERNAL symbol. The symbol is stated in the
-///   declaration (`foreign "symbol" name : …`, Haskell 2010 §8.4/§8.5.1) or
-///   defaults to the local name when omitted. Its parameters and result must
-///   have host forms, which is why a `sine`/`lowpass`/`onepass` declaration
-///   states a `FixedBuffer` signature.
-/// * [`ForeignBody::Primitive`] — an operation the interpreter runs
-///   ([`crate::ir::ValueBuiltinOp`]). No host form exists for `length` or `map`,
-///   and none is needed: the value never leaves the interpreter.
-///
-/// The spelling is `Primitive` and not `Kernel`: the tree USED to have an
-/// `Expr::Kernel` node that the parser built from a reserved spelling, and it
-/// was removed deliberately — such a name is now an ordinary `Ref` that
-/// resolution answers from the module that declares it (see
-/// [`crate::ir::is_reserved_primitive`]). Reintroducing the word would suggest
-/// the AST node came back with it.
+/// The symbol is stated in the declaration (`foreign "symbol" name : …`,
+/// Haskell 2010 §8.4/§8.5.1) or defaults to the local name when omitted.
+/// Compiler-owned primitives (`__add_int`, `map`, `runST`, …) are `Decl::Foreign`
+/// assembled in Rust with the same shape and their own symbol; the registry
+/// decides which implementation the symbol names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForeignBody {
-    /// The host supplies it: the factory name in `ForeignRegistry`.
+    /// A symbol in the unified builtin/foreign registry.
     ///
     /// Haskell 2010 §8.4 and §8.5.1 make the external entity string optional;
     /// when omitted it defaults to the local variable's name. Both forms are
     /// recorded here as the resolved symbol, so lowering never guesses.
     Host {
-        /// The name looked up in the host's `ForeignRegistry`.
+        /// The symbol looked up in the unified registry.
         symbol: String,
     },
-    /// The interpreter runs it: the named Rust operation.
-    Primitive(crate::ir::ValueBuiltinOp),
 }
 
 impl ForeignBody {
-    /// The Rust operation the interpreter runs, when this declaration IS a
-    /// language primitive rather than a host boundary.
-    pub fn primitive(&self) -> Option<crate::ir::ValueBuiltinOp> {
+    /// The symbol this declaration names in the unified builtin/foreign
+    /// registry.
+    pub fn symbol(&self) -> &str {
         match self {
-            ForeignBody::Primitive(op) => Some(*op),
-            ForeignBody::Host { .. } => None,
-        }
-    }
-
-    /// The external symbol looked up in `ForeignRegistry`, when this is a host
-    /// declaration.
-    pub fn host_symbol(&self) -> Option<&str> {
-        match self {
-            ForeignBody::Host { symbol } => Some(symbol.as_str()),
-            ForeignBody::Primitive(_) => None,
+            ForeignBody::Host { symbol } => symbol.as_str(),
         }
     }
 }

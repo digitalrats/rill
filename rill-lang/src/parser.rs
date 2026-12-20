@@ -2928,7 +2928,7 @@ impl<'a> Parser<'a> {
             sig,
             // A source-written `foreign` declaration is a HOST boundary. The
             // compiler's own primitives are assembled in Rust (`compiler.rs`)
-            // with `ForeignBody::Primitive`.
+            // with the same symbol-only `ForeignBody::Host` shape.
             body: crate::ast::ForeignBody::Host { symbol },
             span: self.span_from(start),
         })
