@@ -4,4 +4,5 @@
 //! [`WorldState`]: crate::program::WorldState
 
 pub mod interp;
+pub(crate) mod registry;
 pub mod stg;

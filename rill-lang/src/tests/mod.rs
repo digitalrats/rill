@@ -248,3 +248,6 @@ mod array_hash;
 
 #[path = "unboxed_tuple_ast.rs"]
 mod unboxed_tuple_ast;
+
+#[path = "builtin_registry.rs"]
+mod builtin_registry;

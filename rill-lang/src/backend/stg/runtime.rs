@@ -55,6 +55,22 @@ pub(crate) fn run_prim<T: Transcendental, const BUF: usize>(
     prim::run(prog, vm, prim, args)
 }
 
+/// Run one builtin SYMBOL through the symbol-keyed registry (the uniform entry
+/// point for both backends' builtin dispatch).
+pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
+    symbol: &str,
+    prog: &CoreProgram,
+    vm: &mut Vm<T, BUF>,
+    args: &[ArenaRef],
+) -> PrimResult {
+    crate::backend::registry::invoke(
+        symbol,
+        crate::backend::registry::ProgramView::Core(prog),
+        vm,
+        args,
+    )
+}
+
 /// Which arguments a function entry forces to WHNF before the runtime sees
 /// them. This is the ONE demand table for calls.
 ///

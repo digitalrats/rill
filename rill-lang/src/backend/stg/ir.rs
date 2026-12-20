@@ -939,6 +939,21 @@ pub(crate) struct CoreProgram {
 }
 
 impl CoreProgram {
+    /// An empty core program (no declarations, fragments or functions): the
+    /// baseline a caller builds a hand-made program or a symbol-only call on.
+    pub(crate) fn empty() -> CoreProgram {
+        CoreProgram {
+            funcs: FuncTable::default(),
+            decls: Vec::new(),
+            fragments: Vec::new(),
+            array_hole_frag: None,
+            suspends_calls: false,
+            param_names: Vec::new(),
+        }
+    }
+}
+
+impl CoreProgram {
     /// The declaration named `name`, if present.
     pub(crate) fn decl(&self, name: &str) -> Option<&CoreDecl> {
         self.decls.iter().find(|d| d.name == name)

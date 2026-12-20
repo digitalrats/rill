@@ -295,7 +295,7 @@ fn alloc_int_leaf<T: Transcendental, const BUF: usize>(
 }
 
 /// Allocate a lifted `Int` (`I# Int#`).
-fn alloc_int<T: Transcendental, const BUF: usize>(
+pub(crate) fn alloc_int<T: Transcendental, const BUF: usize>(
     vm: &mut Vm<T, BUF>,
     v: i64,
 ) -> Result<ArenaRef, Fault> {
@@ -318,7 +318,7 @@ fn alloc_int<T: Transcendental, const BUF: usize>(
 }
 
 /// Read an `Int#`-tracked operand: a lifted `Int` or bare `Int#`.
-fn lifted_i64<T: Transcendental>(
+pub(crate) fn lifted_i64<T: Transcendental>(
     arena: &crate::arena::Arena<Value<T>>,
     r: ArenaRef,
 ) -> Option<i64> {
@@ -326,7 +326,7 @@ fn lifted_i64<T: Transcendental>(
 }
 
 /// Read a `BigInt` from an `Integer` sum or a bare `Int#` payload.
-fn lifted_big<T: Transcendental>(
+pub(crate) fn lifted_big<T: Transcendental>(
     arena: &crate::arena::Arena<Value<T>>,
     r: ArenaRef,
 ) -> Option<BigInt> {
@@ -337,7 +337,7 @@ fn lifted_big<T: Transcendental>(
 }
 
 /// Read a `Double` from a lifted `Double` or bare `Double#`.
-fn lifted_double<T: Transcendental>(
+pub(crate) fn lifted_double<T: Transcendental>(
     arena: &crate::arena::Arena<Value<T>>,
     r: ArenaRef,
 ) -> Option<f64> {
@@ -345,7 +345,7 @@ fn lifted_double<T: Transcendental>(
 }
 
 /// Read a `Char` code point from a lifted `Char` or bare payload.
-fn lifted_char<T: Transcendental>(
+pub(crate) fn lifted_char<T: Transcendental>(
     arena: &crate::arena::Arena<Value<T>>,
     r: ArenaRef,
 ) -> Option<u32> {
@@ -353,14 +353,14 @@ fn lifted_char<T: Transcendental>(
 }
 
 /// An `Integer` as a correctly rounded `f64` via its decimal text.
-fn integer_to_f64(v: &BigInt) -> f64 {
+pub(crate) fn integer_to_f64(v: &BigInt) -> f64 {
     v.to_str_radix(10)
         .parse::<f64>()
         .expect("decimal integer text always parses as f64")
 }
 
 /// `div` for `Int`: flooring division (§6.4.2).
-fn int_div_floor(a: i64, b: i64) -> Option<i64> {
+pub(crate) fn int_div_floor(a: i64, b: i64) -> Option<i64> {
     let q = a.checked_div(b)?;
     let r = a.checked_rem(b)?;
     Some(if r != 0 && ((r < 0) != (b < 0)) {
@@ -371,7 +371,7 @@ fn int_div_floor(a: i64, b: i64) -> Option<i64> {
 }
 
 /// `mod` for `Int`: remainder of flooring division.
-fn int_mod_floor(a: i64, b: i64) -> Option<i64> {
+pub(crate) fn int_mod_floor(a: i64, b: i64) -> Option<i64> {
     let r = a.checked_rem(b)?;
     Some(if r != 0 && ((r < 0) != (b < 0)) {
         r + b
@@ -381,7 +381,7 @@ fn int_mod_floor(a: i64, b: i64) -> Option<i64> {
 }
 
 /// `div` for `Integer`: flooring division.
-fn integer_div_floor(a: BigInt, b: BigInt) -> BigInt {
+pub(crate) fn integer_div_floor(a: BigInt, b: BigInt) -> BigInt {
     let q = &a / &b;
     let r = &a % &b;
     if r != BigInt::from(0) && ((r < BigInt::from(0)) != (b < BigInt::from(0))) {
@@ -392,7 +392,7 @@ fn integer_div_floor(a: BigInt, b: BigInt) -> BigInt {
 }
 
 /// `mod` for `Integer`: remainder of flooring division.
-fn integer_mod_floor(a: BigInt, b: BigInt) -> BigInt {
+pub(crate) fn integer_mod_floor(a: BigInt, b: BigInt) -> BigInt {
     let r = &a % &b;
     if r != BigInt::from(0) && ((r < BigInt::from(0)) != (b < BigInt::from(0))) {
         r + b
@@ -402,7 +402,7 @@ fn integer_mod_floor(a: BigInt, b: BigInt) -> BigInt {
 }
 
 /// Binary (Stein) gcd over magnitudes, non-negative and exact at any width.
-fn integer_gcd(a: &BigInt, b: &BigInt) -> BigInt {
+pub(crate) fn integer_gcd(a: &BigInt, b: &BigInt) -> BigInt {
     use num_bigint::BigUint;
     let mut m = a.magnitude().clone();
     let mut n = b.magnitude().clone();
@@ -431,7 +431,7 @@ fn integer_gcd(a: &BigInt, b: &BigInt) -> BigInt {
 }
 
 /// Normalise a ratio's fields (reduce by gcd, denominator positive).
-fn ratio_normalized(num: BigInt, den: BigInt) -> Result<(BigInt, BigInt), &'static str> {
+pub(crate) fn ratio_normalized(num: BigInt, den: BigInt) -> Result<(BigInt, BigInt), &'static str> {
     if den.sign() == num_bigint::Sign::NoSign {
         return Err("Ratio has zero denominator");
     }
@@ -445,7 +445,7 @@ fn ratio_normalized(num: BigInt, den: BigInt) -> Result<(BigInt, BigInt), &'stat
 }
 
 /// Build a `String` cons chain from host text.
-fn alloc_text_chain<T: Transcendental, const BUF: usize>(
+pub(crate) fn alloc_text_chain<T: Transcendental, const BUF: usize>(
     vm: &mut Vm<T, BUF>,
     text: &str,
 ) -> Result<ArenaRef, Fault> {
@@ -647,7 +647,7 @@ fn alloc_double_leaf<T: Transcendental, const BUF: usize>(
 }
 
 /// Allocate a lifted `Double` (`D# Double#`).
-fn alloc_double<T: Transcendental, const BUF: usize>(
+pub(crate) fn alloc_double<T: Transcendental, const BUF: usize>(
     vm: &mut Vm<T, BUF>,
     v: f64,
 ) -> Result<ArenaRef, Fault> {
@@ -693,7 +693,10 @@ fn alloc_char<T: Transcendental, const BUF: usize>(
 }
 
 /// The `Int#` payload of a lifted `Int`.
-fn un_int<T: Transcendental>(arena: &crate::arena::Arena<Value<T>>, r: ArenaRef) -> Option<i64> {
+pub(crate) fn un_int<T: Transcendental>(
+    arena: &crate::arena::Arena<Value<T>>,
+    r: ArenaRef,
+) -> Option<i64> {
     match arena.get(r)? {
         Value::IntHash(i) => Some(*i),
         Value::Sum(_, payload) => match arena.get(*payload.first()?)? {
@@ -705,7 +708,10 @@ fn un_int<T: Transcendental>(arena: &crate::arena::Arena<Value<T>>, r: ArenaRef)
 }
 
 /// The `Double#` payload of a lifted `Double`.
-fn un_double<T: Transcendental>(arena: &crate::arena::Arena<Value<T>>, r: ArenaRef) -> Option<f64> {
+pub(crate) fn un_double<T: Transcendental>(
+    arena: &crate::arena::Arena<Value<T>>,
+    r: ArenaRef,
+) -> Option<f64> {
     match arena.get(r)? {
         Value::DoubleHash(f) => Some(*f),
         Value::Sum(_, payload) => match arena.get(*payload.first()?)? {
@@ -748,7 +754,7 @@ fn un_integer<T: Transcendental>(
 }
 
 /// Allocate an `Integer` sum from an exact value.
-fn alloc_integer<T: Transcendental, const BUF: usize>(
+pub(crate) fn alloc_integer<T: Transcendental, const BUF: usize>(
     vm: &mut Vm<T, BUF>,
     v: BigInt,
 ) -> Result<ArenaRef, Fault> {
@@ -809,6 +815,614 @@ pub(crate) fn alloc_literal<T: Transcendental, const BUF: usize>(
                 what: "value arena capacity",
             }),
     }
+}
+
+/// Run one registry builtin by its SYMBOL.
+///
+/// The numeric, comparison, conversion, show, integer and fault entries live
+/// here as one symbol-dispatched implementation; `None`/unknown symbols fall
+/// through to the fault arm (the caller checks `registry::meta` first).
+pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
+    symbol: &str,
+    vm: &mut Vm<T, BUF>,
+    args: &[ArenaRef],
+) -> Option<PrimResult> {
+    use num_bigint::BigInt;
+    use num_traits::ToPrimitive;
+    Some(match symbol {
+        "__add_int" | "__sub_int" | "__mul_int" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Int operation needs two operands".into(),
+                }));
+            };
+            let (x, y) = (un_int(&vm.heap.arena, a), un_int(&vm.heap.arena, b));
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let v = match symbol {
+                        "__add_int" => x.wrapping_add(y),
+                        "__sub_int" => x.wrapping_sub(y),
+                        "__mul_int" => x.wrapping_mul(y),
+                        _ => unreachable!(),
+                    };
+                    match alloc_int(vm, v) {
+                        Ok(r) => PrimResult::Value(r),
+                        Err(f) => PrimResult::Fault(f),
+                    }
+                }
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Int` arithmetic needs `Int` operands".into(),
+                }),
+            }
+        }
+        "__eq_int" | "__lt_int" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Int comparison needs two operands".into(),
+                }));
+            };
+            let (x, y) = (un_int(&vm.heap.arena, a), un_int(&vm.heap.arena, b));
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let b = match symbol {
+                        "__eq_int" => x == y,
+                        "__lt_int" => x < y,
+                        _ => unreachable!(),
+                    };
+                    let v = Value::bool(b);
+                    match vm.heap.arena.alloc(v) {
+                        Ok(r) => PrimResult::Value(r),
+                        Err((_, v)) => {
+                            drop_children(vm, &v);
+                            PrimResult::Fault(Fault::Exhausted {
+                                what: "value arena capacity",
+                            })
+                        }
+                    }
+                }
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Int` comparison needs `Int` operands".into(),
+                }),
+            }
+        }
+        "__add_double" | "__sub_double" | "__mul_double" | "__div_double" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Double operation needs two operands".into(),
+                }));
+            };
+            let (x, y) = (un_double(&vm.heap.arena, a), un_double(&vm.heap.arena, b));
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let v = match symbol {
+                        "__add_double" => x + y,
+                        "__sub_double" => x - y,
+                        "__mul_double" => x * y,
+                        "__div_double" => x / y,
+                        _ => unreachable!(),
+                    };
+                    match alloc_double(vm, v) {
+                        Ok(r) => PrimResult::Value(r),
+                        Err(f) => PrimResult::Fault(f),
+                    }
+                }
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Double` arithmetic needs `Double` operands".into(),
+                }),
+            }
+        }
+        "__eq_double" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Double comparison needs two operands".into(),
+                }));
+            };
+            let (x, y) = (un_double(&vm.heap.arena, a), un_double(&vm.heap.arena, b));
+            match (x, y) {
+                (Some(x), Some(y)) => match vm.heap.arena.alloc(Value::bool(x == y)) {
+                    Ok(r) => PrimResult::Value(r),
+                    Err((_, v)) => {
+                        drop_children(vm, &v);
+                        PrimResult::Fault(Fault::Exhausted {
+                            what: "value arena capacity",
+                        })
+                    }
+                },
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Double` comparison needs `Double` operands".into(),
+                }),
+            }
+        }
+        "__error_fault" | "__fault" => {
+            let msg = args
+                .first()
+                .and_then(|r| Value::<T>::text_of(&vm.heap.arena, *r))
+                .unwrap_or_else(|| "error".to_string());
+            PrimResult::Fault(Fault::User { message: msg })
+        }
+        "__show_double" | "__show_int" | "__show_integer" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "show needs an operand".into(),
+                }));
+            };
+            let text = match symbol {
+                "__show_double" => lifted_double(&vm.heap.arena, a).map(|f| format!("{f:?}")),
+                "__show_int" => lifted_i64(&vm.heap.arena, a).map(|i| i.to_string()),
+                "__show_integer" => lifted_big(&vm.heap.arena, a).map(|i| i.to_string()),
+                _ => unreachable!(),
+            };
+            match text {
+                Some(t) => match alloc_text_chain(vm, &t) {
+                    Ok(r) => PrimResult::Value(r),
+                    Err(f) => PrimResult::Fault(f),
+                },
+                None => PrimResult::Fault(Fault::User {
+                    message: format!("show: operand is not a `{}`", symbol),
+                }),
+            }
+        }
+        "__integer_tag" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`integerTag` needs an Integer operand".into(),
+                }));
+            };
+            let Some(big) = lifted_big(&vm.heap.arena, a) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`integerTag` needs an Integer operand".into(),
+                }));
+            };
+            let tag = if big.to_i64().is_some() {
+                0
+            } else if big.sign() == num_bigint::Sign::Minus {
+                2
+            } else {
+                1
+            };
+            match alloc_int(vm, tag) {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
+        "__integer_magnitude_bytes" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`integerMagnitudeBytes` needs an Integer".into(),
+                }));
+            };
+            let Some(big) = lifted_big(&vm.heap.arena, a) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`integerMagnitudeBytes` needs an Integer".into(),
+                }));
+            };
+            let bytes = big.bits().div_ceil(64) * 8;
+            match alloc_int(vm, bytes as i64) {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
+        "__negate_int" | "__abs_int" | "__signum_int" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "unary Int operation needs an operand".into(),
+                }));
+            };
+            let Some(i) = lifted_i64(&vm.heap.arena, a) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`Int` operation needs an `Int` operand".into(),
+                }));
+            };
+            let v = match symbol {
+                "__negate_int" => 0i64.wrapping_sub(i),
+                "__abs_int" => i.wrapping_abs(),
+                "__signum_int" => i.signum(),
+                _ => unreachable!(),
+            };
+            match alloc_int(vm, v) {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
+        "__negate_integer" | "__abs_integer" | "__signum_integer" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "unary Integer operation needs an operand".into(),
+                }));
+            };
+            let Some(i) = lifted_big(&vm.heap.arena, a) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`Integer` operation needs an `Integer` operand".into(),
+                }));
+            };
+            let v = match symbol {
+                "__negate_integer" => -i,
+                "__abs_integer" => i.magnitude().clone().into(),
+                "__signum_integer" => BigInt::from(if i < BigInt::from(0) {
+                    -1
+                } else if i > BigInt::from(0) {
+                    1
+                } else {
+                    0
+                }),
+                _ => unreachable!(),
+            };
+            match alloc_integer(vm, v) {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
+        "__negate_double" | "__abs_double" | "__signum_double" | "__recip_double" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "unary Double operation needs an operand".into(),
+                }));
+            };
+            let Some(f) = lifted_double(&vm.heap.arena, a) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`Double` operation needs a `Double` operand".into(),
+                }));
+            };
+            let v = match symbol {
+                "__negate_double" => -f,
+                "__abs_double" => f.abs(),
+                "__signum_double" => {
+                    if f > 0.0 {
+                        1.0
+                    } else if f < 0.0 {
+                        -1.0
+                    } else {
+                        f
+                    }
+                }
+                "__recip_double" => 1.0 / f,
+                _ => unreachable!(),
+            };
+            match alloc_double(vm, v) {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
+        "__add_integer" | "__sub_integer" | "__mul_integer" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Integer operation needs two operands".into(),
+                }));
+            };
+            let (x, y) = (lifted_big(&vm.heap.arena, a), lifted_big(&vm.heap.arena, b));
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let v = match symbol {
+                        "__add_integer" => x + y,
+                        "__sub_integer" => x - y,
+                        "__mul_integer" => x * y,
+                        _ => unreachable!(),
+                    };
+                    match alloc_integer(vm, v) {
+                        Ok(r) => PrimResult::Value(r),
+                        Err(f) => PrimResult::Fault(f),
+                    }
+                }
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Integer` arithmetic needs `Integer` operands".into(),
+                }),
+            }
+        }
+        "__lt_integer" | "__eq_integer" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Integer comparison needs two operands".into(),
+                }));
+            };
+            let (x, y) = (lifted_big(&vm.heap.arena, a), lifted_big(&vm.heap.arena, b));
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let c = if matches!(symbol, "__lt_integer") {
+                        x < y
+                    } else {
+                        x == y
+                    };
+                    match vm.heap.arena.alloc(Value::bool(c)) {
+                        Ok(r) => PrimResult::Value(r),
+                        Err((_, v)) => {
+                            drop_children(vm, &v);
+                            PrimResult::Fault(Fault::Exhausted {
+                                what: "value arena capacity",
+                            })
+                        }
+                    }
+                }
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Integer` comparison needs `Integer` operands".into(),
+                }),
+            }
+        }
+        "__lt_double" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Double comparison needs two operands".into(),
+                }));
+            };
+            let (x, y) = (
+                lifted_double(&vm.heap.arena, a),
+                lifted_double(&vm.heap.arena, b),
+            );
+            match (x, y) {
+                (Some(x), Some(y)) => match vm.heap.arena.alloc(Value::bool(x < y)) {
+                    Ok(r) => PrimResult::Value(r),
+                    Err((_, v)) => {
+                        drop_children(vm, &v);
+                        PrimResult::Fault(Fault::Exhausted {
+                            what: "value arena capacity",
+                        })
+                    }
+                },
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Double` comparison needs `Double` operands".into(),
+                }),
+            }
+        }
+        "__lt_char" | "__eq_char" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Char comparison needs two operands".into(),
+                }));
+            };
+            let (x, y) = (
+                lifted_char(&vm.heap.arena, a),
+                lifted_char(&vm.heap.arena, b),
+            );
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let c = if matches!(symbol, "__lt_char") {
+                        x < y
+                    } else {
+                        x == y
+                    };
+                    match vm.heap.arena.alloc(Value::bool(c)) {
+                        Ok(r) => PrimResult::Value(r),
+                        Err((_, v)) => {
+                            drop_children(vm, &v);
+                            PrimResult::Fault(Fault::Exhausted {
+                                what: "value arena capacity",
+                            })
+                        }
+                    }
+                }
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Char` comparison needs `Char` operands".into(),
+                }),
+            }
+        }
+        "__quot_int" | "__rem_int" | "__div_int" | "__mod_int" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Int division needs two operands".into(),
+                }));
+            };
+            let (x, y) = (lifted_i64(&vm.heap.arena, a), lifted_i64(&vm.heap.arena, b));
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let r = match symbol {
+                        "__quot_int" => x.checked_div(y),
+                        "__rem_int" => x.checked_rem(y),
+                        "__div_int" => int_div_floor(x, y),
+                        "__mod_int" => int_mod_floor(x, y),
+                        _ => unreachable!(),
+                    };
+                    match r {
+                        Some(v) => match alloc_int(vm, v) {
+                            Ok(r) => PrimResult::Value(r),
+                            Err(f) => PrimResult::Fault(f),
+                        },
+                        None => PrimResult::Fault(Fault::User {
+                            message: "`Int` division: divide by zero or overflow".into(),
+                        }),
+                    }
+                }
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Int` division needs `Int` operands".into(),
+                }),
+            }
+        }
+        "__quot_integer" | "__rem_integer" | "__div_integer" | "__mod_integer" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "binary Integer division needs two operands".into(),
+                }));
+            };
+            let (x, y) = (lifted_big(&vm.heap.arena, a), lifted_big(&vm.heap.arena, b));
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    if y == BigInt::from(0) {
+                        return Some(PrimResult::Fault(Fault::User {
+                            message: "`Integer` division by zero".into(),
+                        }));
+                    }
+                    let v = match symbol {
+                        "__quot_integer" => x / y,
+                        "__rem_integer" => x % y,
+                        "__div_integer" => integer_div_floor(x, y),
+                        "__mod_integer" => integer_mod_floor(x, y),
+                        _ => unreachable!(),
+                    };
+                    match alloc_integer(vm, v) {
+                        Ok(r) => PrimResult::Value(r),
+                        Err(f) => PrimResult::Fault(f),
+                    }
+                }
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`Integer` division needs `Integer` operands".into(),
+                }),
+            }
+        }
+        "__to_integer_int" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`toInteger` needs one operand".into(),
+                }));
+            };
+            match lifted_i64(&vm.heap.arena, a) {
+                Some(i) => match alloc_integer(vm, BigInt::from(i)) {
+                    Ok(r) => PrimResult::Value(r),
+                    Err(f) => PrimResult::Fault(f),
+                },
+                None => PrimResult::Fault(Fault::User {
+                    message: "`__to_integer_int` needs an `Int` operand".into(),
+                }),
+            }
+        }
+        "__to_integer_integer" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`toInteger` needs one operand".into(),
+                }));
+            };
+            match lifted_big(&vm.heap.arena, a) {
+                Some(n) => match alloc_integer(vm, n) {
+                    Ok(r) => PrimResult::Value(r),
+                    Err(f) => PrimResult::Fault(f),
+                },
+                None => PrimResult::Fault(Fault::User {
+                    message: "`__to_integer_integer` needs an `Integer` operand".into(),
+                }),
+            }
+        }
+        "__from_integer_int" | "__from_integer_integer" | "__from_integer_double" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`fromInteger` needs one operand".into(),
+                }));
+            };
+            let Some(v) = lifted_big(&vm.heap.arena, a) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`fromInteger` needs a numeric operand".into(),
+                }));
+            };
+            let out = match symbol {
+                "__from_integer_int" => {
+                    let truncated = crate::lower::literal_to_i64(&v);
+                    alloc_int(vm, truncated)
+                }
+                "__from_integer_integer" => alloc_integer(vm, v),
+                "__from_integer_double" => alloc_double(vm, integer_to_f64(&v)),
+                _ => unreachable!(),
+            };
+            match out {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
+        "__from_rational_double" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`fromRational` needs one operand".into(),
+                }));
+            };
+            let Some(Value::Sum(_, fields)) = vm.heap.arena.get(a).cloned() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`fromRational` needs a Ratio operand".into(),
+                }));
+            };
+            if fields.len() != 2 {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`fromRational` needs a Ratio operand".into(),
+                }));
+            }
+            let Some(num) = lifted_big(&vm.heap.arena, fields[0]) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`fromRational` needs a Ratio operand".into(),
+                }));
+            };
+            let Some(den) = lifted_big(&vm.heap.arena, fields[1]) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`fromRational` needs a Ratio operand".into(),
+                }));
+            };
+            if den == BigInt::from(0) {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "Ratio has zero denominator".into(),
+                }));
+            }
+            use num_traits::ToPrimitive;
+            let Some(nf) = num.to_f64() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`fromRational` operand too large".into(),
+                }));
+            };
+            let Some(df) = den.to_f64() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`fromRational` operand too large".into(),
+                }));
+            };
+            match alloc_double(vm, nf / df) {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
+        "__gcd" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`gcd` needs two operands".into(),
+                }));
+            };
+            let (x, y) = (lifted_big(&vm.heap.arena, a), lifted_big(&vm.heap.arena, b));
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let g = integer_gcd(&x, &y);
+                    match alloc_integer(vm, g) {
+                        Ok(r) => PrimResult::Value(r),
+                        Err(f) => PrimResult::Fault(f),
+                    }
+                }
+                _ => PrimResult::Fault(Fault::User {
+                    message: "`gcd` needs two `Integer` operands".into(),
+                }),
+            }
+        }
+        "__ratio_percent" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`%` needs two operands".into(),
+                }));
+            };
+            let (x, y) = (lifted_big(&vm.heap.arena, a), lifted_big(&vm.heap.arena, b));
+            let (Some(x), Some(y)) = (x, y) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "`%` needs two `Integer` operands".into(),
+                }));
+            };
+            match ratio_normalized(x, y) {
+                Ok((n, d)) => {
+                    let nr = match alloc_integer(vm, n) {
+                        Ok(r) => r,
+                        Err(f) => return Some(PrimResult::Fault(f)),
+                    };
+                    let dr = match alloc_integer(vm, d) {
+                        Ok(r) => r,
+                        Err(f) => {
+                            vm.heap.arena.drop_ref(nr);
+                            return Some(PrimResult::Fault(f));
+                        }
+                    };
+                    match alloc_sum(vm, 0, vec![nr, dr]) {
+                        Some(r) => PrimResult::Value(r),
+                        None => {
+                            vm.heap.arena.drop_ref(nr);
+                            vm.heap.arena.drop_ref(dr);
+                            PrimResult::Fault(Fault::Exhausted {
+                                what: "value arena capacity",
+                            })
+                        }
+                    }
+                }
+                Err(msg) => PrimResult::Fault(Fault::User {
+                    message: msg.to_string(),
+                }),
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// Run one primitive operation.
