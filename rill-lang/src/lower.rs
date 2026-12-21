@@ -2775,9 +2775,21 @@ impl<'a> Lowerer<'a> {
         e: &Expr,
         expected: Option<&ValueTy>,
     ) -> Result<usize, CompileError> {
+        let (r, _) = self.lower_lazy_arg_with_ty(e, expected)?;
+        Ok(r)
+    }
+
+    /// Lower an argument the way Haskell 2010 demands: in `Complete` mode a
+    /// compound argument is a SUSPENDED computation (a thunk), so constructing
+    /// a function or constructor application does not evaluate its arguments.
+    /// Returns the register and the argument's static type.
+    fn lower_lazy_arg_with_ty(
+        &mut self,
+        e: &Expr,
+        expected: Option<&ValueTy>,
+    ) -> Result<(usize, ValueTy), CompileError> {
         if !self.policy.lazy_calls {
-            let (r, _) = self.lower_value_expected(e, expected)?;
-            return Ok(r);
+            return self.lower_value_expected(e, expected);
         }
         // A lazy argument that is ALREADY a value (a lambda literal → a
         // closure, a constant, or a reference to a shared-cell decl → its thunk
@@ -2789,12 +2801,10 @@ impl<'a> Lowerer<'a> {
             // thunk/closure in the cell; to anything else it is a capture or an
             // inlined constant — never a computation that must be suspended.
             Expr::Ref(..) => {
-                let (r, _) = self.lower_value_expected(e, expected)?;
-                return Ok(r);
+                return self.lower_value_expected(e, expected);
             }
             Expr::Lambda { .. } | Expr::FractionalLit(_, _, _) | Expr::IntegerLit(_, _) => {
-                let (r, _) = self.lower_value_expected(e, expected)?;
-                return Ok(r);
+                return self.lower_value_expected(e, expected);
             }
             // An annotation around an already-lazy form is equally lazy: the
             // type is erased, so `\x -> x :: T` and `x :: T` must take the same
@@ -2805,8 +2815,7 @@ impl<'a> Lowerer<'a> {
                 | Expr::Lambda { .. }
                 | Expr::FractionalLit(_, _, _)
                 | Expr::IntegerLit(_, _) => {
-                    let (r, _) = self.lower_value_expected(e, expected)?;
-                    return Ok(r);
+                    return self.lower_value_expected(e, expected);
                 }
                 // THE ANNOTATION IS THE BODY'S EXPECTATION.
                 //
@@ -2838,14 +2847,13 @@ impl<'a> Lowerer<'a> {
                     )
                     .ok();
                     let inner = annotated.or_else(|| expected.cloned());
-                    let (r, _) = self.lower_value_expected(expr, inner.as_ref())?;
-                    return Ok(r);
+                    return self.lower_value_expected(expr, inner.as_ref());
                 }
             },
             _ => {}
         }
         let free = self.free_vars(e, &HashSet::new());
-        let (fragment_id, _) = self.lower_fragment(
+        let (fragment_id, ret_ty) = self.lower_fragment(
             &[],
             e,
             &free,
@@ -2864,7 +2872,7 @@ impl<'a> Lowerer<'a> {
                 lazy: true,
             },
         });
-        Ok(dst)
+        Ok((dst, ret_ty))
     }
 
     fn new_value_block(&mut self) -> usize {
@@ -4899,161 +4907,22 @@ impl<'a> Lowerer<'a> {
                     return Ok((out, ret));
                 }
 
-                // Record constructor: `Point { x: 1.0 }`. The lookup is by
-                // CONSTRUCTOR: `data R = Mk { x }` spells its constructor `Mk`
-                // while the registry is keyed by `R` (Haskell 2010 §4.1.2), so
-                // asking `data_types` for the constructor name alone left the
-                // record literal unlowered inside a `do` block.
-                let record_ty: Option<String> = if self.data_of(name).is_some()
-                    && self.env.ctor_is_record(name, name, self.module)
-                {
-                    // `data R = R { … }`: the constructor shares the type's name.
-                    Some(name.to_string())
-                } else {
-                    self.env
-                        .type_of_ctor(name, self.module)
-                        .filter(|t| self.env.ctor_is_record(t, name, self.module))
-                };
-                // A record CONSTRUCTOR applied POSITIONALLY: `P 1.0 2.0`.
+                // CONSTRUCTOR APPLICATION (Haskell 2010 §4.2.1): ONE general
+                // path for every declared constructor — positional, record,
+                // sum and list alike. A constructor is an ordinary CURRIED
+                // function of its fields; the field NAMES a record declaration
+                // adds carry no runtime meaning, so `P { x = 1.0, y = 2.0 }` and
+                // `P 1.0 2.0` are the same application (the record spelling is
+                // put into declaration order by `record_fields_in_decl_order`
+                // before it reaches here).
                 //
-                // GHC accepts this for a record type — measured, `data P = P {
-                // x, y }` with `p = P 1.0 2.0` compiles and produces the same
-                // Core as `P { x = 1.0, y = 2.0 }` — because the fields' NAMES
-                // are not part of the value: they order the arguments, nothing
-                // more. So this is ordinary application of the constructor, and
-                // the field kinds (strictness, declared type) come from the
-                // declaration exactly as for a positional `data` constructor.
-                //
-                // A record CONSTRUCTION (`P { … }`) never reaches here: it is
-                // `Expr::Ctor`, desugared into this same application by
-                // `record_fields_in_decl_order`.
-                if self
-                    .env
-                    .type_of_ctor(name, self.module)
-                    .is_some_and(|t| self.env.ctor_is_record(&t, name, self.module))
-                {
-                    let ty_name = self
-                        .env
-                        .type_of_ctor(name, self.module)
-                        .unwrap_or_else(|| name.to_string());
-                    let info = self.env.data_of(&ty_name, self.module).cloned();
-                    let (ctor_index, fields): (u32, Vec<(String, ValueTy, bool)>) = info
-                        .as_ref()
-                        .and_then(|i| match i {
-                            DataInfo::Data(ctors) => {
-                                let idx = ctors.iter().position(|c| c.name == *name).unwrap_or(0);
-                                ctors.get(idx).map(|c| {
-                                    (
-                                        idx as u32,
-                                        c.fields
-                                            .iter()
-                                            .map(|f| {
-                                                (
-                                                    f.name.clone().unwrap_or_default(),
-                                                    f.ty.clone(),
-                                                    f.strict,
-                                                )
-                                            })
-                                            .collect(),
-                                    )
-                                })
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    if call_args.len() > fields.len() {
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "constructor `{name}` takes {} field(s), got {} arguments",
-                                fields.len(),
-                                call_args.len()
-                            ),
-                            span: *span,
-                        });
-                    }
-                    // Type arguments from the outer expectation, when it names
-                    // this type — the same rule the positional path uses.
-                    let rec_args: Option<Vec<ValueTy>> = match expected {
-                        Some(ValueTy::Con(n, _, a)) if n.is(self.env, &ty_name) => Some(a.clone()),
-                        _ => None,
-                    };
-                    let mut field_regs = Vec::with_capacity(call_args.len());
-                    let mut field_tys: Vec<ValueTy> = Vec::with_capacity(call_args.len());
-                    for (arg, (_, fty, strict)) in call_args.iter().zip(fields.iter()) {
-                        let want = match &rec_args {
-                            Some(a) if !a.is_empty() => {
-                                crate::types::infer::substitute_field_params(fty, a)
-                            }
-                            _ => fty.clone(),
-                        };
-                        let (fr, ft) = self.lower_value_expected(arg, Some(&want))?;
-                        let fr = if *strict {
-                            let forced = self.fresh_value_reg();
-                            self.emit_value(Stmt::Let {
-                                dst: Some(forced),
-                                rhs: Rhs::Prim {
-                                    op: Op::Demand,
-                                    args: vec![Atom::Reg(fr)],
-                                },
-                            });
-                            forced
-                        } else {
-                            fr
-                        };
-                        field_regs.push(fr);
-                        field_tys.push(ft);
-                    }
-                    // A PARTIAL application keeps the curried remainder: the
-                    // omitted fields stay to be supplied (GHC measures `P 1.0`
-                    // as `\ds -> P 1.0 ds`).
-                    if call_args.len() < fields.len() {
-                        let rest: Vec<Expr> = call_args.to_vec();
-                        let _ = rest;
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "partial record-constructor application is not lowered yet: \
-                                 `{name}` needs {} field(s), got {}",
-                                fields.len(),
-                                call_args.len()
-                            ),
-                            span: *span,
-                        });
-                    }
-                    let dst = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(dst),
-                        rhs: Rhs::Con {
-                            tag: ctor_index,
-                            fields: field_regs.iter().map(|r| Atom::Reg(*r)).collect(),
-                        },
-                    });
-                    let ret = match rec_args {
-                        Some(a) if !a.is_empty() => ValueTy::Con(
-                            self.env.intern(&&ty_name),
-                            self.env.tycon_owner_in(&&ty_name, self.module),
-                            a,
-                        ),
-                        _ => ValueTy::Con(
-                            self.env.intern(&ty_name),
-                            self.env.tycon_owner_in(&ty_name, self.module),
-                            record_args_from_fields(&fields, &field_tys),
-                        ),
-                    };
-                    return Ok((dst, ret));
-                }
-                // Sum constructor: `Circle 1.5`.
-                //
-                // A constructor is an ordinary CURRIED function (Haskell 2010
-                // §4.2.1): `M3 :: Double -> Double -> Three`, so supplying
-                // FEWER payload arguments than the constructor takes is a
-                // PARTIAL application and a value — `f = M3 1.0`,
-                // `map (Mk 1.0) xs`. Lower it exactly the way the bare-constructor
-                // case does (see `lower_value_ref`'s sum arm): rewrite into
-                // `\ $ctor_pK -> … C supplied… $ctor_pK` and let the closure
-                // machinery handle arity, partial application and
-                // re-application. More arguments than the payload is the arity
-                // error; inference rejects it first, and lowering keeps its own
-                // message for the paths that reach it directly.
+                // Arguments are LAZY unless the declaration marks the field
+                // strict (`!`): a non-strict field stores the unevaluated
+                // argument, so `Just (error "boom")` is a value and
+                // `case Just (error "boom") of { Just _ -> 1.0 }` does not
+                // fault. A strict field forces its argument to WHNF at
+                // construction (`data Q = Q !Double` faults on
+                // `Q (error "boom")`), which is the `!` contract.
                 if let Some((sum_name, ctor_idx, payload)) = self.sum_ctor(name) {
                     if call_args.len() > payload.len() {
                         return Err(CompileError::Type {
@@ -5069,10 +4938,35 @@ impl<'a> Lowerer<'a> {
                         return self.lower_under_applied(name, call_args, payload.len(), *span);
                     }
                     let bangs = self.ctor_payload_bangs(&sum_name, ctor_idx);
+                    // Type arguments from the outer expectation when it names
+                    // this type; otherwise they are derived from the fields.
+                    let expected_args: Option<Vec<ValueTy>> = match expected {
+                        Some(ValueTy::Con(n, _, a)) if n.is(self.env, &sum_name) => Some(a.clone()),
+                        _ => None,
+                    };
+                    let field_tys_decl = self
+                        .data_of(&sum_name)
+                        .and_then(|info| info.constructors().get(ctor_idx))
+                        .map(|c| c.fields.iter().map(|f| f.ty.clone()).collect::<Vec<_>>())
+                        .unwrap_or_default();
                     let mut payload_regs = Vec::with_capacity(call_args.len());
                     let mut payload_tys: Vec<ValueTy> = Vec::with_capacity(call_args.len());
                     for (i, a) in call_args.iter().enumerate() {
-                        let (pr, pt) = self.lower_value(a)?;
+                        // The field's declared type, with the type's parameters
+                        // bound by the expected result type when available, is
+                        // the argument's expected type.
+                        let want: Option<ValueTy> = expected_args
+                            .as_ref()
+                            .filter(|a| !a.is_empty())
+                            .and_then(|a| {
+                                field_tys_decl
+                                    .get(i)
+                                    .map(|t| crate::types::infer::substitute_field_params(t, a))
+                            });
+                        let (pr, pt) = match &want {
+                            Some(w) => self.lower_lazy_arg_with_ty(a, Some(w))?,
+                            None => self.lower_lazy_arg_with_ty(a, None)?,
+                        };
                         // A strict payload (`C !Int`, Haskell 2010) forces its
                         // argument to WHNF at construction.
                         let pr = if bangs.get(i).copied().unwrap_or(false) {
@@ -5119,16 +5013,26 @@ impl<'a> Lowerer<'a> {
                     // next dispatch on the value could no longer solve its class
                     // variable, so `rangeSize b` inside `listArray` matched the
                     // INSTANCE HEAD `Tuple2` instead of `Tuple2 i i` and was
-                    // refused as "recursive typeclass method". The record branch
-                    // below has always derived them from its fields; the
-                    // positional one did not.
-                    let arg_tys = {
+                    // refused as "recursive typeclass method".
+                    // The result's type arguments come from the FIELD types
+                    // actually supplied — the same derivation the old sum path
+                    // used. The outer expectation is only a fallback: taking it
+                    // unconditionally would turn a generic position (`(a, b)`
+                    // matched at an unsolved `Tuple2 Var Var`) into the concrete
+                    // result type and lose the field evidence that solves the
+                    // class variables.
+                    let derived = {
                         let fields: Vec<(String, ValueTy, bool)> = payload
                             .iter()
                             .enumerate()
                             .map(|(i, t)| (format!("#{i}"), t.clone(), false))
                             .collect();
                         record_args_from_fields(&fields, &payload_tys)
+                    };
+                    let arg_tys = if derived.is_empty() {
+                        expected_args.filter(|a| !a.is_empty()).unwrap_or_default()
+                    } else {
+                        derived
                     };
                     return Ok((
                         dst,
@@ -7622,6 +7526,11 @@ impl<'a> Lowerer<'a> {
     /// A construction may name its fields in any order (Haskell 2010 §3.15), and
     /// the declaration's order is what decides the argument order — a fact only
     /// the type environment has, which is why it cannot happen in the parser.
+    ///
+    /// An OMITTED field is `undefined` (GHC's `-Wmissing-fields` warning, the
+    /// missing value being bottom), except that omitting a STRICT field (`!t`)
+    /// is a compile error (GHC 9.10.3: "Constructor 'P' does not have the
+    /// required strict field(s)").
     fn record_fields_in_decl_order(
         &self,
         ctor: &str,
@@ -7638,7 +7547,7 @@ impl<'a> Lowerer<'a> {
             .env
             .type_of_ctor(ctor, self.module)
             .unwrap_or_else(|| ctor.to_string());
-        let mut declared: Vec<String> = self
+        let ctor_fields: Vec<(String, bool)> = self
             .env
             .data_of(&ty_name, self.module)
             .and_then(|info| {
@@ -7647,8 +7556,14 @@ impl<'a> Lowerer<'a> {
                     .find(|c| c.name == ctor)
                     .or_else(|| info.constructors().first())
             })
-            .map(|c| c.fields.iter().filter_map(|f| f.name.clone()).collect())
+            .map(|c| {
+                c.fields
+                    .iter()
+                    .map(|f| (f.name.clone().unwrap_or_default(), f.strict))
+                    .collect()
+            })
             .unwrap_or_default();
+        let mut declared: Vec<String> = ctor_fields.iter().map(|(n, _)| n.clone()).collect();
         // A newtype's one field is its declared name.
         if declared.is_empty() {
             if let Some(info) = self.env.newtype_of(ctor, self.module) {
@@ -7669,19 +7584,40 @@ impl<'a> Lowerer<'a> {
                 });
             }
         }
-        // A field the construction omits has no value to pass. GHC accepts that
-        // (`-Wmissing-fields` warns, and the field is bottom); an FFI record
-        // takes the DECLARED DEFAULT for it, which is what the flattening path
-        // already implements for an omitted field.
-        Ok(declared
-            .iter()
-            .filter_map(|fname| {
-                written
-                    .iter()
-                    .find(|(n, _)| n.as_deref() == Some(fname.as_str()))
-                    .map(|(_, e)| e.clone())
-            })
-            .collect())
+        let mut out = Vec::with_capacity(declared.len());
+        for (i, fname) in declared.iter().enumerate() {
+            match written
+                .iter()
+                .find(|(n, _)| n.as_deref() == Some(fname.as_str()))
+            {
+                Some((_, e)) => out.push(e.clone()),
+                None => {
+                    let strict = ctor_fields.get(i).map(|(_, s)| *s).unwrap_or(false);
+                    if strict {
+                        return Err(CompileError::Type {
+                            msg: format!(
+                                "constructor `{ctor}` does not have the required strict field `{fname}`"
+                            ),
+                            span,
+                        });
+                    }
+                    out.push(self.missing_field_expr(ctor, fname, span));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// A LAZY bottom for an omitted record field (GHC: `recConError`).
+    /// `error "missing field ..."` is a fault when forced and a value otherwise,
+    /// which is exactly what an omitted non-strict field is.
+    fn missing_field_expr(&self, ctor: &str, field: &str, span: Span) -> Expr {
+        let text = format!("missing field `{field}` in `{ctor}`");
+        let mut acc = Expr::Ref(crate::types::ty::LIST_TY.to_string(), self.module, span);
+        for c in text.chars().rev() {
+            acc = Expr::apply_chain(":", vec![Expr::Ch(c, span), acc], self.module, span);
+        }
+        Expr::apply_chain("error".to_string(), vec![acc], self.module, span)
     }
 
     fn value_builtin_ty(
@@ -12360,9 +12296,14 @@ impl<'a> Lowerer<'a> {
             .env
             .newtype_field_vty(&wrapper, &[])
             .filter(is_concrete_ty);
+        // A NEWTYPE FIELD IS LAZY (Haskell 2010 §4.2.3): the constructor is a
+        // coercion with no runtime node, so `N (error "boom")` is a value and
+        // forcing happens only when the wrapped value is demanded. Lower the
+        // argument through the lazy-argument path so a compound argument is
+        // suspended rather than evaluated at construction.
         let (src, ft) = match &expected_arg {
-            Some(exp) => self.lower_value_expected(&call_args[0], Some(exp))?,
-            None => self.lower_value(&call_args[0])?,
+            Some(exp) => self.lower_lazy_arg_with_ty(&call_args[0], Some(exp))?,
+            None => self.lower_lazy_arg_with_ty(&call_args[0], None)?,
         };
         // A NEWTYPE HAS NO RUNTIME CONSTRUCTOR, so the payload register IS the
         // value: GHC 9.10.3 measures `mk = \ds -> ds `cast`` in Core and a
@@ -17757,6 +17698,15 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
             for (_, f) in fields {
                 collect_decl_ref_names(f, out);
             }
+        }
+        // A field projection/update is a USE of its record (and value), so a
+        // `let` binding read only through `r.x` is still referenced. Omitting
+        // these arms let the reducer drop the binding, and lowering then
+        // reported "unknown `r` in value lowering".
+        Expr::FieldProject { record, .. } => collect_decl_ref_names(record, out),
+        Expr::FieldUpdate { record, value, .. } => {
+            collect_decl_ref_names(record, out);
+            collect_decl_ref_names(value, out);
         }
         Expr::ActorParam {
             default: Some(d), ..

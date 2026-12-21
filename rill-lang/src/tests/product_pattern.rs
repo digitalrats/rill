@@ -165,7 +165,57 @@ fn main_projections(ir: &crate::ir::Ir) -> usize {
         .find(|d| d.name == "main")
         .and_then(|d| d.fragment.as_ref())
         .expect("`main` must have a track");
-    projections(main)
+    // Under lazy constructor arguments the expression `f (...)` handed to
+    // `show`/`Just` is suspended as a thunk fragment, so the arm's projections
+    // may live in a fragment reachable from `main` rather than in `main`'s own
+    // track. Count every fragment reachable through closure edges, and subtract
+    // the PRELUDE/library projection cost measured by a program that never
+    // mentions `f` (the `show`/`write` path itself has its own projections).
+    fn reachable(ir: &crate::ir::Ir) -> usize {
+        let main = ir
+            .decls
+            .iter()
+            .find(|d| d.name == "main")
+            .and_then(|d| d.fragment.as_ref())
+            .expect("`main` must have a track");
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut stack: Vec<usize> = Vec::new();
+        let mut total = projections(main);
+        for b in main.blocks_ref() {
+            for i in &b.instrs {
+                if let crate::ir::Stmt::Let {
+                    rhs: crate::ir::Rhs::Closure { fragment, .. },
+                    ..
+                } = i
+                {
+                    stack.push(*fragment as usize);
+                }
+            }
+        }
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(f) = ir.fragments.get(id) else {
+                continue;
+            };
+            total += projections(f);
+            for b in f.blocks_ref() {
+                for i in &b.instrs {
+                    if let crate::ir::Stmt::Let {
+                        rhs: crate::ir::Rhs::Closure { fragment, .. },
+                        ..
+                    } = i
+                    {
+                        stack.push(*fragment as usize);
+                    }
+                }
+            }
+        }
+        total
+    }
+    let baseline = ir_of_double("", "1.0");
+    reachable(ir) - reachable(&baseline)
 }
 
 #[test]

@@ -5461,7 +5461,7 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             // buffer index is `dst` itself. `buffer_page` must not be used
             // here: it would add `base` a second time.
             let elems = match Some(args[0]).and_then(|r| world.heap.arena.get(r)) {
-                Some(Value::Array { elems, .. }) => Some(elems),
+                Some(Value::Array { elems, .. }) => Some(elems.clone()),
                 _ => None,
             };
             let Some(elems) = elems else {
@@ -5480,11 +5480,14 @@ fn exec_value_call_builtin<T: Transcendental, const BUF: usize>(
             let mut scratch = [T::ZERO; BUF];
             for (i, r) in elems.iter().enumerate() {
                 // Each element is a LIFTED `Double` (`Sum(D#, [Double#])`), so
-                // the sample is one projection down. Reading `Value::DoubleHash`
+                // the sample is one projection down. Under lazy constructor
+                // arguments the elements may be SUSPENDED computations, so the
+                // element is forced to WHNF first. Reading `Value::DoubleHash`
                 // directly left the whole buffer ZERO — measured as
                 // `[0.0, 0.0, 0.0]` for every `bufferFromArray` program once
                 // `D#` became a constructor.
-                if let Some(f) = un_double_hash(&world.heap.arena, *r) {
+                let forced = force(ir, world, *r, drops);
+                if let Some(f) = un_double_hash(&world.heap.arena, forced) {
                     scratch[i] = T::from_f64(f);
                 }
             }

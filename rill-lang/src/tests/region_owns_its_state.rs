@@ -146,6 +146,15 @@ fn ids_advance_monotonically() {
     w.seat(&ir).expect("seat");
     let before = w.region_counters();
     crate::test_eval::<f32, 256>(&ir, &mut w).ok();
+    // The tuple components are LAZY (constructor fields hold thunks), so the
+    // ST computations run only when each field is demanded.
+    if let Some(result) = w.result() {
+        if let Some(crate::arena::Value::Sum(_, fields)) = w.arena().get(result).cloned() {
+            for f in fields {
+                w.test_force(f);
+            }
+        }
+    }
     let after = w.region_counters();
     eprintln!("region counters before={before:?} after={after:?}");
     assert!(

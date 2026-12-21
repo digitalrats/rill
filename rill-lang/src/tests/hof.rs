@@ -70,21 +70,24 @@ fn map_combinator_over_fixed_shape() {
     // that name collides with it (OD-160's resolution reports the collision).
     // What this test measures is the COMBINATOR, not the spelling, so the
     // record takes a name the language does not already use.
-    let prog = run(r"data Pair = Pair { x :: Double, y :: Double };
+    let mut prog = run(r"data Pair = Pair { x :: Double, y :: Double };
          pair_map = \f -> \p -> Pair { x = f p.x, y = f p.y };
          double = \x -> x * 2.0;
          probe = pair_map double (Pair { x = 1.0, y = 2.0 })");
     let v = prog.result().unwrap();
-    match prog.arena().get(v).unwrap() {
-        crate::arena::Value::Sum(_, fields) => {
-            assert_eq!(fields.len(), 2);
-            let x = prog.arena().get(fields[0]).unwrap();
-            let y = prog.arena().get(fields[1]).unwrap();
-            assert_eq!(un_double(&prog, x), Some(2.0));
-            assert_eq!(un_double(&prog, y), Some(4.0));
-        }
+    // The record's fields are LAZY (constructor fields hold thunks), so force
+    // each field before reading its `Double` payload.
+    let fields = match prog.arena().get(v).unwrap() {
+        crate::arena::Value::Sum(_, fields) => fields.clone(),
         other => panic!("expected Record, got {other:?}"),
-    }
+    };
+    assert_eq!(fields.len(), 2);
+    let fx = prog.test_force(fields[0]);
+    let fy = prog.test_force(fields[1]);
+    let x = prog.arena().get(fx).unwrap();
+    let y = prog.arena().get(fy).unwrap();
+    assert_eq!(un_double(&prog, x), Some(2.0));
+    assert_eq!(un_double(&prog, y), Some(4.0));
 }
 
 #[test]

@@ -65,14 +65,19 @@ fn two_runst_regions_are_isolated() {
     let expr = expr.trim().trim_end_matches(';');
     let ffi = ForeignRegistry::<f32>::new();
     let prog = eval_with(decls, expr, ffi).unwrap();
+    let mut prog = prog;
     let v = prog.result().unwrap();
     let fields = match prog.arena().get(v).unwrap() {
         Value::Sum(_, fields) => fields.clone(),
         other => panic!("expected the Tuple2 record, got {other:?}"),
     };
     assert_eq!(fields.len(), 2, "the Tuple2 must have two fields");
-    let first = prog.arena().get(fields[0]).unwrap().clone();
-    let second = prog.arena().get(fields[1]).unwrap().clone();
+    // The tuple components are LAZY (constructor fields hold thunks), so each
+    // `runST` region is entered only when its field is demanded.
+    let f0 = prog.test_force(fields[0]);
+    let first = prog.arena().get(f0).unwrap().clone();
+    let f1 = prog.test_force(fields[1]);
+    let second = prog.arena().get(f1).unwrap().clone();
     assert_eq!(
         un_double(&prog, &first),
         Some(1.0),
