@@ -12,8 +12,7 @@ use rill_core::math::Transcendental;
 
 use crate::arena::{ArenaRef, ThunkState, Value};
 use crate::backend::stg::ir::{
-    CoreBlock, CoreBody, CoreFragment, CoreProgram, CtorKind, FuncId, FuncKind, Prim, StgOp,
-    StgStmt,
+    CoreBlock, CoreBody, CoreFragment, CoreProgram, FuncId, FuncKind, Prim, StgOp, StgStmt,
 };
 use crate::backend::stg::prim;
 use crate::backend::stg::runtime::{self, PrimResult};
@@ -110,6 +109,8 @@ pub(crate) enum Cont {
         /// Where the completed call result goes.
         inner: Box<Cont>,
     },
+    /// Return the delivered value from the current (builtin) frame.
+    Exit,
     /// Top-level result continuation.
     Root,
 }
@@ -126,7 +127,11 @@ impl Cont {
     /// Release any arena claims owned by this continuation (fault cleanup).
     fn release<T: Transcendental, const BUF: usize>(self, vm: &mut Vm<T, BUF>) {
         match self {
-            Cont::Bind { .. } | Cont::Case { .. } | Cont::Project { .. } | Cont::Root => {}
+            Cont::Bind { .. }
+            | Cont::Case { .. }
+            | Cont::Project { .. }
+            | Cont::Exit
+            | Cont::Root => {}
             Cont::ApplyForced { arg, inner } => {
                 if let Some(a) = arg {
                     vm.heap.arena.drop_ref(a);
@@ -837,37 +842,6 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                         }
                         self.begin_demand(PendingSpec::Builtin(symbol), vals, 0, cont)
                     }
-                    FuncKind::Ctor(kind) => {
-                        let mut vals: Vec<ArenaRef> = Vec::new();
-                        if let Some(Value::Sum(0, fs)) = self.vm.heap.arena.get(env) {
-                            let fs = fs.clone();
-                            for f in fs {
-                                match prim::copy_owned(self.vm, f) {
-                                    Ok(c) => vals.push(c),
-                                    Err(f) => {
-                                        for x in vals {
-                                            self.vm.heap.arena.drop_ref(x);
-                                        }
-                                        self.vm.heap.arena.drop_ref(callee);
-                                        if let Some(a) = arg {
-                                            self.vm.heap.arena.drop_ref(a);
-                                        }
-                                        return Err(f);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(a) = arg {
-                            vals.push(a);
-                        }
-                        self.vm.heap.arena.drop_ref(callee);
-                        let out = runtime::run_func_call(self.prog, self.vm, FuncId(func), &vals);
-                        for v in vals {
-                            self.vm.heap.arena.drop_ref(v);
-                        }
-                        let _ = kind;
-                        self.finish_func_output(out, cont)
-                    }
                 }
             }
             Some(Value::ThunkCell(ThunkState::Forced(res))) => {
@@ -943,7 +917,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                 runtime::demand_mask(def)
             }
             PendingSpec::Builtin(symbol) => {
-                if symbol == ":" {
+                if runtime::is_lazy_builtin(symbol) {
                     vec![false; vals.len()]
                 } else {
                     vec![true; vals.len()]
@@ -1088,13 +1062,6 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                             Err(f) => return Err(f),
                         };
                         self.deliver(inner, Some(closure))
-                    }
-                    FuncKind::Ctor(_) => {
-                        let out = runtime::run_func_call(self.prog, self.vm, func, &vals);
-                        for v in vals {
-                            self.vm.heap.arena.drop_ref(v);
-                        }
-                        self.finish_func_output(out, inner)
                     }
                     FuncKind::Prim(p) => {
                         let out = prim::run(self.prog, self.vm, &p, &vals);
@@ -1294,6 +1261,13 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                 // real head is reached.
                 self.begin_demand(spec, vals, i, *inner)
             }
+            Cont::Exit => {
+                let v = match result {
+                    Some(v) => v,
+                    None => alloc_bottom(self.vm)?,
+                };
+                Ok(self.return_value(v))
+            }
             Cont::Root => match result {
                 Some(v) => Ok(Step::Done(v)),
                 None => {
@@ -1377,6 +1351,94 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
             let Some(frag) = fragment_ref_of(self.prog, self.frag) else {
                 return Step::Fault(Fault::NoValue);
             };
+            // A BUILTIN BODY: the only difference from a block graph is the
+            // body source. The closure's accumulated arguments are its capture
+            // cells (plus the incoming argument register), and the fragment's
+            // TYPE states how many arrows remain. An application that leaves
+            // arrows outstanding returns an ordinary closure over the same
+            // fragment with the grown env; a saturated one runs the symbol's
+            // registry entry.
+            if let Some(symbol) = frag.builtin_symbol() {
+                let symbol = symbol.to_string();
+                let mut vals: Vec<ArenaRef> = Vec::new();
+                let cell_lo = self.vm.machine.frag_cells_base;
+                let cells: Vec<ArenaRef> = self
+                    .vm
+                    .machine
+                    .frag_cells
+                    .get(cell_lo..)
+                    .unwrap_or(&[])
+                    .to_vec();
+                for c in cells {
+                    match prim::copy_owned(self.vm, c) {
+                        Ok(x) => vals.push(x),
+                        Err(f) => {
+                            for x in vals {
+                                self.vm.heap.arena.drop_ref(x);
+                            }
+                            return Step::Fault(f);
+                        }
+                    }
+                }
+                if let Some(a) = get_reg(self.vm, self.base) {
+                    match prim::copy_owned(self.vm, a) {
+                        Ok(x) => vals.push(x),
+                        Err(f) => {
+                            for x in vals {
+                                self.vm.heap.arena.drop_ref(x);
+                            }
+                            return Step::Fault(f);
+                        }
+                    }
+                }
+                let remaining = crate::types::ty::flatten_thunk(&frag.ty).0.len();
+                if vals.len() < remaining {
+                    let env = match prim::make_env(self.vm, &vals) {
+                        Ok(e) => e,
+                        Err(f) => {
+                            for x in vals {
+                                self.vm.heap.arena.drop_ref(x);
+                            }
+                            return Step::Fault(f);
+                        }
+                    };
+                    for x in vals {
+                        self.vm.heap.arena.drop_ref(x);
+                    }
+                    let fragment = match self.frag {
+                        FragmentRef::Fragment(i) => i as u32,
+                        FragmentRef::Decl(_) => {
+                            self.vm.heap.arena.drop_ref(env);
+                            return Step::Fault(Fault::User {
+                                message: "a builtin body cannot be a declaration".into(),
+                            });
+                        }
+                    };
+                    let closure = match alloc_value(
+                        self.vm,
+                        Value::Callable {
+                            fragment,
+                            env,
+                            arg: None,
+                            cell: None,
+                        },
+                    ) {
+                        Ok(c) => c,
+                        Err(f) => return Step::Fault(f),
+                    };
+                    match self.return_value(closure) {
+                        Step::Continue => continue,
+                        other => return other,
+                    }
+                }
+                // Force the operands to WHNF (except for the lazy list
+                // constructors) and run the symbol through the registry.
+                return match self.begin_demand(PendingSpec::Builtin(symbol), vals, 0, Cont::Exit) {
+                    Ok(Step::Continue) => continue,
+                    Ok(other) => other,
+                    Err(f) => Step::Fault(f),
+                };
+            }
             let Some(block) = frag.blocks_ref().get(self.block) else {
                 return Step::Fault(Fault::Exhausted {
                     what: "block index out of range",

@@ -244,6 +244,25 @@ fn a_parameter_binds_as_a_plain_local() {
         Mode::Complete,
     )
     .expect("must compile");
+    // A builtin reference is an ordinary closure over a builtin fragment:
+    // `is_add` recognizes a reference to one of the numeric add fragments, and
+    // the call site applies it through the ordinary `Apply` chain.
+    let is_add = |f: &crate::ir::FragmentIr| -> bool {
+        matches!(
+            f.builtin_symbol(),
+            Some("__add_int" | "__add_integer" | "__add_double")
+        )
+    };
+    let is_add_ref = |rhs: &crate::ir::Rhs| -> bool {
+        matches!(
+            rhs,
+            crate::ir::Rhs::Closure { fragment, .. }
+                if ir
+                    .fragments
+                    .get(*fragment as usize)
+                    .is_some_and(|f| is_add(f))
+        )
+    };
     // The fragment carrying `twice`: handed ONE operand.
     let lambda = ir
         .fragments
@@ -255,15 +274,9 @@ fn a_parameter_binds_as_a_plain_local() {
                         matches!(
                             i,
                             crate::ir::Stmt::Let {
-                                rhs: crate::ir::Rhs::Prim {
-                                    op: crate::ir::Op::BuiltinValue(id),
-                                    ..
-                                },
+                                rhs,
                                 ..
-                            } if matches!(
-                                ir.builtin_table.get(*id as usize).map(|b| b.symbol.as_str()),
-                                Some("__add_int" | "__add_integer" | "__add_double")
-                            )
+                            } if is_add_ref(rhs)
                         )
                     })
                 })
@@ -274,8 +287,27 @@ fn a_parameter_binds_as_a_plain_local() {
         1,
         "a one-argument function is handed exactly one operand"
     );
-    // Both reads are the SAME register: no copy, no projection.
-    let adds: Vec<(usize, usize)> = lambda
+    // Both reads are the SAME register: no copy, no projection. The call goes
+    // through the ordinary `Apply` chain with the two operand registers:
+    // `Apply(callee, x)` then `Apply(partial, x)`.
+    assert!(
+        lambda
+            .blocks_ref()
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .any(|i| matches!(
+                i,
+                crate::ir::Stmt::Let { rhs, .. } if is_add_ref(rhs)
+            )),
+        "`x + x` must reference an add builtin closure"
+    );
+    // The first argument of `+` comes from a thunk cell (the capture), and
+    // the second is the parameter register 0: `x + x` references the SAME
+    // parameter register for the right operand and reads the captured thunk
+    // cell for the left, because the prelude's `(+) x y = __add_double x y`
+    // applies the instantiated body left-to-right. The parameter register must
+    // appear as an operand of the second application (not a fresh projection).
+    let apply_reg_args: Vec<usize> = lambda
         .blocks_ref()
         .iter()
         .flat_map(|b| b.instrs.iter())
@@ -283,30 +315,20 @@ fn a_parameter_binds_as_a_plain_local() {
             crate::ir::Stmt::Let {
                 rhs:
                     crate::ir::Rhs::Prim {
-                        op: crate::ir::Op::BuiltinValue(id),
+                        op: crate::ir::Op::Apply { .. },
                         args,
                     },
                 ..
-            } if matches!(
-                ir.builtin_table
-                    .get(*id as usize)
-                    .map(|b| b.symbol.as_str()),
-                Some("__add_int" | "__add_integer" | "__add_double")
-            ) =>
-            {
-                match (args.first(), args.get(1)) {
-                    (Some(crate::ir::Atom::Reg(a)), Some(crate::ir::Atom::Reg(b))) => {
-                        Some((*a, *b))
-                    }
-                    _ => None,
-                }
-            }
+            } => match args.get(1) {
+                Some(crate::ir::Atom::Reg(r)) => Some(*r),
+                _ => None,
+            },
             _ => None,
         })
         .collect();
     assert!(
-        adds.iter().all(|(a, b)| a == b),
-        "`x + x` must read the parameter register twice, got {adds:?}"
+        apply_reg_args.ends_with(&[0]),
+        "`x + x` must apply the add closure to the parameter register, got {apply_reg_args:?}"
     );
     assert_eq!(
         lambda

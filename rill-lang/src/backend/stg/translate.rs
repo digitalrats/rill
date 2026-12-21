@@ -6,8 +6,8 @@
 //! one entry. `CoreProgram::from_ir` is pure and deterministic.
 
 use crate::backend::stg::ir::{
-    CoreBlock, CoreBody, CoreDecl, CoreFragment, CoreProgram, CtorKind, FuncDef, FuncId, FuncKind,
-    FuncTable, Prim, StgOp, StgStmt,
+    CoreBlock, CoreBody, CoreDecl, CoreFragment, CoreProgram, FuncDef, FuncId, FuncKind, FuncTable,
+    Prim, StgOp, StgStmt,
 };
 use crate::ir::{Atom, FragmentBody, FragmentIr, Ir, Op, Rhs, Stmt, ValueBlock};
 
@@ -74,13 +74,13 @@ fn translate_fragment(frag: &FragmentIr, ir: &Ir, interner: &mut FuncInterner) -
                 .collect(),
             entry: *entry,
         },
-        FragmentBody::Builtin { op, arity } => CoreBody::Builtin {
-            symbol: Prim::from_builtin(*op).symbol(),
-            arity: *arity,
+        FragmentBody::Builtin { symbol } => CoreBody::Builtin {
+            symbol: symbol.clone(),
         },
     };
     CoreFragment {
         body,
+        ty: frag.ty.clone(),
         num_value_regs: frag.num_value_regs,
         num_capture_cells: frag.num_capture_cells,
     }
@@ -107,11 +107,11 @@ fn translate_stmt(stmt: &Stmt, ir: &Ir, interner: &mut FuncInterner) -> StgStmt 
             args: vec![atom.clone()],
         },
         Rhs::Con { tag, fields } => {
-            let func = interner.intern(
-                format!("__ctor#{tag}"),
-                FuncKind::Ctor(CtorKind::Sum(*tag)),
-                fields.len(),
-            );
+            // A constructor is a function whose body builds the representation:
+            // the function table entry is the ordinary builtin `__ctor#<tag>`,
+            // resolved by the registry exactly like every other builtin.
+            let symbol = format!("__ctor#{tag}");
+            let func = interner.intern(symbol.clone(), FuncKind::Builtin { symbol }, fields.len());
             StgStmt {
                 dst: *dst,
                 op: StgOp::Call(func),
@@ -164,10 +164,6 @@ fn translate_prim_stmt(
             (StgOp::WriteCell, a)
         }
         Op::Demand => (StgOp::Force, args.to_vec()),
-        Op::Nil => {
-            let func = interner.intern("[]".to_string(), FuncKind::Ctor(CtorKind::Nil), 0);
-            (StgOp::Call(func), args.to_vec())
-        }
         Op::Builtin(bop) => {
             let func = interner.prim(Prim::from_builtin(*bop));
             (StgOp::Call(func), args.to_vec())
@@ -234,24 +230,6 @@ fn translate_prim_stmt(
         }
         Op::CreateBuiltinCallable(PrimOp::Effect(eop)) => {
             let func = interner.prim(Prim::from_effect(*eop));
-            (StgOp::Call(func), args.to_vec())
-        }
-        Op::BuiltinValue(id) => {
-            let symbol = ir
-                .builtin_table
-                .get(*id as usize)
-                .map(|b| b.symbol.clone())
-                .unwrap_or_default();
-            let func = interner.builtin(symbol);
-            (StgOp::Call(func), args.to_vec())
-        }
-        Op::CreateBuiltinCallable(PrimOp::Builtin { id, .. }) => {
-            let symbol = ir
-                .builtin_table
-                .get(*id as usize)
-                .map(|b| b.symbol.clone())
-                .unwrap_or_default();
-            let func = interner.builtin(symbol);
             (StgOp::Call(func), args.to_vec())
         }
     };
@@ -324,10 +302,10 @@ mod translate_tests {
                 StgOp::Call(f)
                     if matches!(
                         prog.func(*f).map(|d| &d.kind),
-                        Some(FuncKind::Ctor(CtorKind::Sum(_)))
+                        Some(FuncKind::Builtin { symbol }) if symbol.starts_with("__ctor#")
                     )
             )),
-            "con lowering must produce Call(Ctor(Sum)), got {ops:?}"
+            "con lowering must produce Call(__ctor#tag), got {ops:?}"
         );
         assert!(
             ops.iter().any(|o| matches!(o, StgOp::Apply { .. })),

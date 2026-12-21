@@ -17,7 +17,7 @@
 use rill_core::math::Transcendental;
 
 use crate::arena::{ArenaRef, Value};
-use crate::backend::stg::ir::{CoreProgram, CtorKind, Prim};
+use crate::backend::stg::ir::{CoreProgram, Prim};
 use crate::backend::stg::prim;
 use crate::backend::stg::runtime::PrimResult;
 use crate::ir::Fault;
@@ -75,6 +75,11 @@ const BUILTINS: &[BuiltinMeta] = &[
     BuiltinMeta {
         symbol: ":",
         arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "[]",
+        arity: 0,
         capabilities: Capabilities::Pure,
     },
     BuiltinMeta {
@@ -661,16 +666,39 @@ pub(crate) fn invoke<T: Transcendental, const BUF: usize>(
     vm: &mut Vm<T, BUF>,
     args: &[ArenaRef],
 ) -> PrimResult {
-    let known = meta(symbol).is_some() || legacy_prim(symbol).is_some();
+    let known =
+        meta(symbol).is_some() || legacy_prim(symbol).is_some() || symbol.starts_with("__ctor#");
     if !known {
         return PrimResult::Fault(Fault::User {
             message: format!("unknown builtin symbol `{symbol}`"),
         });
     }
-    // `:` is the lazy list constructor — a representation constructor, not an
-    // arithmetic entry.
-    if symbol == ":" {
-        return prim::run_ctor(&prog.core(), vm, CtorKind::LazyCons, args);
+    if symbol == "[]" {
+        return prim::alloc_nil_ctor(vm);
+    }
+    // The fault kernels take a `[Char]` message that may be a lazy chain; read
+    // its host text by forcing every node with the backend that owns the heap.
+    if symbol == "__fault" || symbol == "__error_fault" {
+        let Some(&r) = args.first() else {
+            return PrimResult::Fault(Fault::User {
+                message: "error".to_string(),
+            });
+        };
+        let msg = match prog {
+            ProgramView::Core(core) => prim::text_of_forcing(core, vm, r),
+            ProgramView::Legacy(ir) => {
+                let mut drops = std::mem::take(&mut vm.machine.drops_scratch);
+                let out = crate::backend::interp::chain_to_text(ir, vm, r, &mut drops);
+                for d in drops.drain(..) {
+                    vm.heap.arena.drop_ref(d);
+                }
+                vm.machine.drops_scratch = drops;
+                out
+            }
+        };
+        return PrimResult::Fault(Fault::User {
+            message: msg.unwrap_or_else(|| "error".to_string()),
+        });
     }
     // The numeric, comparison, conversion, show, integer and fault entries
     // have moved into the symbol-dispatched implementation; every other family
@@ -699,8 +727,8 @@ pub(crate) fn legacy_prim(symbol: &str) -> Option<Prim> {
     if let Some(op) = crate::ir::effect_op_of(symbol) {
         return Some(Prim::from_effect(op));
     }
-    if symbol == ":" {
-        return Some(Prim::LazyCons);
+    if symbol == ":" || symbol == "[]" {
+        return None;
     }
     None
 }

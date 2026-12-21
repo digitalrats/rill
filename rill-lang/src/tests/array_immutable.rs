@@ -112,24 +112,18 @@ fn fault(src: &str) -> String {
     })
 }
 
-/// The two field VALUES of a `Tuple2` record, resolved through the arena.
-fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
-    let fields = match v {
-        Value::Sum(_, fields) if fields.len() == 2 => fields,
-        other => panic!("expected a Tuple2 record, got {other:?}"),
-    };
-    (
-        prog.arena().get(fields[0]).expect("first resolves").clone(),
-        prog.arena()
-            .get(fields[1])
-            .expect("second resolves")
-            .clone(),
-    )
+/// The two field VALUES of a `Tuple2` record, FORCING each lazy field.
+///
+/// In Complete mode a pair produced by an array surface carries suspended
+/// applications in its fields; a test that wants the field's VALUE must demand
+/// it, exactly as the program would.
+fn pair_values(prog: &mut WorldState<f32, 256>, v: &Value) -> (Value, Value) {
+    pair_values_forced(prog, v)
 }
 
-fn int_pair(prog: &WorldState<f32, 256>, v: &Value) -> (i64, i64) {
-    let (lo, hi) = pair_values(&prog, v);
-    (integral(&prog, &lo), integral(&prog, &hi))
+fn int_pair(prog: &mut WorldState<f32, 256>, v: &Value) -> (i64, i64) {
+    let (lo, hi) = pair_values(prog, v);
+    (integral(prog, &lo), integral(prog, &hi))
 }
 
 /// The element refs of an `Array` value.
@@ -161,8 +155,8 @@ fn matrix(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64),
         Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
         _ => unreachable!(),
     };
-    let (low, high) = pair_values(&prog, &bounds);
-    (values, (int_pair(&prog, &low), int_pair(&prog, &high)))
+    let (low, high) = pair_values(prog, &bounds);
+    (values, (int_pair(prog, &low), int_pair(prog, &high)))
 }
 
 /// `(flat elements, (lo, hi))` of a 1-D `Array`.
@@ -184,7 +178,7 @@ fn vector(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) 
         Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
         _ => unreachable!(),
     };
-    (values, int_pair(&prog, &bounds))
+    (values, int_pair(prog, &bounds))
 }
 
 /// A 2-D bounds expression `((r1, c1), (r2, c2))`, parenthesized so it stays
@@ -310,9 +304,9 @@ fn an_empty_matrix_dimension_reads_as_empty_and_access_faults() {
     let refs = list_elems(&mut prog, r0);
     assert!(refs.is_empty(), "an empty span has no elements");
     let (mut prog, bounds) = run(&format!("main = bounds {empty};"));
-    let (low, high) = pair_values(&prog, &bounds);
-    assert_eq!(int_pair(&prog, &low), (0, 0));
-    assert_eq!(int_pair(&prog, &high), (1, -1));
+    let (low, high) = pair_values(&mut prog, &bounds);
+    assert_eq!(int_pair(&mut prog, &low), (0, 0));
+    assert_eq!(int_pair(&mut prog, &high), (1, -1));
 
     let msg = fault(&format!("main = {empty} ! {};", cell(0, 0)));
     assert!(
@@ -335,9 +329,9 @@ fn two_dimensional_list_array_pads_or_truncates_to_the_range_size() {
         Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
         _ => unreachable!(),
     };
-    let (low, high) = pair_values(&prog, &bounds);
+    let (low, high) = pair_values(&mut prog, &bounds);
     assert_eq!(
-        (int_pair(&prog, &low), int_pair(&prog, &high)),
+        (int_pair(&mut prog, &low), int_pair(&mut prog, &high)),
         ((0, 0), (1, 1))
     );
     // The padded tail is a hole: a fold over `arrayElems` forces every element.
@@ -483,7 +477,7 @@ fn update_leaves_the_source_matrix_unchanged() {
         m3()
     );
     let (mut prog, v) = run(&src);
-    let (updated, original) = pair_values(&prog, &v);
+    let (updated, original) = pair_values(&mut prog, &v);
     assert_double(&prog, &updated, 99.0);
     assert_double(&prog, &original, 5.0);
     let _ = "the source keeps its element";
@@ -546,11 +540,11 @@ fn array_builds_a_matrix_with_undefined_holes_for_unlisted_cells() {
         cell(1, 2)
     );
     let (mut prog, v) = run(&src);
-    let (bounds, cells) = pair_values(&prog, &v);
-    let (low, high) = pair_values(&prog, &bounds);
-    assert_eq!(int_pair(&prog, &low), (0, 0));
-    assert_eq!(int_pair(&prog, &high), (1, 2));
-    let (c1, c2) = pair_values(&prog, &cells);
+    let (bounds, cells) = pair_values(&mut prog, &v);
+    let (low, high) = pair_values(&mut prog, &bounds);
+    assert_eq!(int_pair(&mut prog, &low), (0, 0));
+    assert_eq!(int_pair(&mut prog, &high), (1, 2));
+    let (c1, c2) = pair_values(&mut prog, &cells);
     assert_double(&prog, &c1, 1.5);
     assert_double(&prog, &c2, 3.5);
 

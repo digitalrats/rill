@@ -864,8 +864,6 @@ struct Lowerer<'a> {
     /// decides.
     fragment_intern: HashMap<u64, Vec<u32>>,
     builtins: Vec<BuiltinSpec>,
-    /// Per-program builtin table, indexed by [`Op::BuiltinValue`].
-    builtin_table: Vec<crate::ir::BuiltinDesc>,
     params: Vec<ParamDef>,
     param_names: HashMap<String, usize>,
     /// Value-track blocks, executed once per run by
@@ -1258,8 +1256,11 @@ impl<'a> Lowerer<'a> {
             crate::ir::ValueTyTag::Double => "__from_integer_double",
             crate::ir::ValueTyTag::Buffer => "__from_integer_buffer",
         };
-        let id = self.intern_builtin(symbol, 1);
-        self.emit_prim(dst, Op::BuiltinValue(id), vec![Atom::Reg(exact)]);
+        let call = self.emit_builtin_apply(symbol, &[exact], 1);
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Atom(Atom::Reg(call)),
+        });
         Ok((dst, target))
     }
 
@@ -1267,14 +1268,7 @@ impl<'a> Lowerer<'a> {
     /// Host text only exists at the FFI/diagnostic boundary; the value IS an
     /// ordinary list of `Char` constructor applications.
     fn emit_string_chain(&mut self, text: &str) -> usize {
-        let nil = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(nil),
-            rhs: Rhs::Prim {
-                op: Op::Nil,
-                args: vec![],
-            },
-        });
+        let nil = self.emit_nil_constructor();
         let mut acc = nil;
         for c in text.chars().rev() {
             let pay = self.fresh_value_reg();
@@ -1290,16 +1284,7 @@ impl<'a> Lowerer<'a> {
                     fields: vec![Atom::Reg(pay)],
                 },
             });
-            let id = self.intern_builtin(":", 2);
-            let cons = self.fresh_value_reg();
-            self.emit_value(Stmt::Let {
-                dst: Some(cons),
-                rhs: Rhs::Prim {
-                    op: Op::BuiltinValue(id),
-                    args: vec![Atom::Reg(ch), Atom::Reg(acc)],
-                },
-            });
-            acc = cons;
+            acc = self.emit_builtin_apply(":", &[ch, acc], 2);
         }
         acc
     }
@@ -1598,8 +1583,11 @@ impl<'a> Lowerer<'a> {
             crate::ir::ValueTyTag::Buffer => "__from_rational_buffer",
             _ => "__from_rational_double",
         };
-        let id = self.intern_builtin(symbol, 1);
-        self.emit_prim(dst, Op::BuiltinValue(id), vec![Atom::Reg(payload)]);
+        let call = self.emit_builtin_apply(symbol, &[payload], 1);
+        self.emit_value(Stmt::Let {
+            dst: Some(dst),
+            rhs: Rhs::Atom(Atom::Reg(call)),
+        });
         Ok((dst, target))
     }
 
@@ -2018,25 +2006,65 @@ impl<'a> Lowerer<'a> {
         });
     }
 
-    /// Intern one builtin symbol in the per-program builtin table, returning its
-    /// id for [`Op::BuiltinValue`]. Arity and capability class come from the
-    /// registry metadata (falling back to the caller's arity for an unregistered
-    /// migration symbol).
-    fn intern_builtin(&mut self, symbol: &str, fallback_arity: usize) -> u32 {
-        if let Some(i) = self.builtin_table.iter().position(|b| b.symbol == symbol) {
-            return i as u32;
+    /// Intern the builtin FRAGMENT for `symbol` with `arity` arrows, returning
+    /// its fragment id.
+    ///
+    /// A builtin is an ordinary function fragment whose body is
+    /// `FragmentBody::Builtin { symbol }`; its TYPE states how many arguments
+    /// it consumes. The same (symbol, arity) interns to one fragment.
+    fn intern_builtin_fragment(&mut self, symbol: &str, arity: usize) -> u32 {
+        let mut ty = ValueTy::Var(u32::MAX);
+        for _ in 0..arity {
+            ty = ValueTy::thunk(ValueTy::Var(u32::MAX - 1), ty);
         }
+        let frag = FragmentIr::builtin(symbol, ty);
+        self.intern_fragment(frag)
+    }
+
+    /// Emit a first-class reference to the builtin `symbol` as an ordinary
+    /// closure over its builtin fragment (the arity comes from `meta`/the
+    /// caller's declared signature).
+    fn emit_builtin_value(&mut self, symbol: &str, fallback_arity: usize) -> usize {
         let meta = crate::backend::registry::meta(symbol);
         let arity = meta.map_or(fallback_arity, |m| m.arity);
-        let capabilities = meta.map_or(crate::backend::registry::Capabilities::Pure, |m| {
-            m.capabilities
-        });
-        self.builtin_table.push(crate::ir::BuiltinDesc {
-            symbol: symbol.to_string(),
-            arity,
-            capabilities,
-        });
-        (self.builtin_table.len() - 1) as u32
+        let fragment = self.intern_builtin_fragment(symbol, arity);
+        let dst = self.fresh_value_reg();
+        self.emit_closure(dst, fragment, Vec::new(), false);
+        dst
+    }
+
+    /// Emit a builtin application: the closure reference applied to each
+    /// argument in turn (one `Apply` per argument; niladic completes with one
+    /// empty application).
+    fn emit_builtin_apply(
+        &mut self,
+        symbol: &str,
+        arg_regs: &[usize],
+        fallback_arity: usize,
+    ) -> usize {
+        let mut cur = self.emit_builtin_value(symbol, fallback_arity);
+        if arg_regs.is_empty() {
+            let out = self.fresh_value_reg();
+            self.emit_call_one(out, cur, None);
+            return out;
+        }
+        let n = arg_regs.len();
+        for (i, arg) in arg_regs.iter().enumerate() {
+            let out = self.fresh_value_reg();
+            self.emit_call_one(out, cur, Some(*arg));
+            cur = out;
+            if i + 1 == n {
+                return out;
+            }
+        }
+        cur
+    }
+
+    /// Emit the `[]` constructor as a value: the builtin function reference
+    /// followed by its niladic application (a constructor is a function, and
+    /// `[]` is the zero-argument one).
+    fn emit_nil_constructor(&mut self) -> usize {
+        self.emit_builtin_apply("[]", &[], 0)
     }
 
     /// Emit a constructor application.
@@ -4760,28 +4788,7 @@ impl<'a> Lowerer<'a> {
                     let ret = self
                         .value_ty_at((span.start, span.end))
                         .unwrap_or_else(|| ValueTy::double_ty(&self.env));
-                    let id = self.intern_builtin(&symbol, arg_regs.len());
-                    let callee = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(callee),
-                        rhs: Rhs::Prim {
-                            op: Op::BuiltinValue(id),
-                            args: vec![],
-                        },
-                    });
-                    let mut cur = callee;
-                    let n = arg_regs.len();
-                    for (i, arg) in arg_regs.into_iter().enumerate() {
-                        let out = self.fresh_value_reg();
-                        self.emit_call_one(out, cur, Some(arg));
-                        cur = out;
-                        if i + 1 == n {
-                            return Ok((out, ret));
-                        }
-                    }
-                    // A niladic primitive completes with one empty application.
-                    let out = self.fresh_value_reg();
-                    self.emit_call_one(out, cur, None);
+                    let out = self.emit_builtin_apply(&symbol, &arg_regs, arg_regs.len());
                     return Ok((out, ret));
                 }
                 // Collection operation (`length`, `cons`, `head`, `tail`, `map`,
@@ -4888,33 +4895,8 @@ impl<'a> Lowerer<'a> {
                     // intermediate a register before an operand is lowered let
                     // the two collide.
                     let symbol = crate::backend::stg::ir::Prim::from_builtin(op).symbol();
-                    let id = self.intern_builtin(&symbol, arg_regs.len());
-                    let callee = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(callee),
-                        rhs: Rhs::Prim {
-                            op: Op::BuiltinValue(id),
-                            args: vec![],
-                        },
-                    });
-                    if arg_regs.is_empty() {
-                        // A niladic operation: one application with no
-                        // argument, which is what completes it.
-                        let out = self.fresh_value_reg();
-                        self.emit_call_one(out, callee, None);
-                        return Ok((out, ret));
-                    }
-                    let n = arg_regs.len();
-                    let mut cur = callee;
-                    for (i, arg) in arg_regs.into_iter().enumerate() {
-                        let out = self.fresh_value_reg();
-                        self.emit_call_one(out, cur, Some(arg));
-                        cur = out;
-                        if i + 1 == n {
-                            return Ok((out, ret));
-                        }
-                    }
-                    unreachable!("the loop returns on its last iteration")
+                    let out = self.emit_builtin_apply(&symbol, &arg_regs, arg_regs.len());
+                    return Ok((out, ret));
                 }
 
                 // Record constructor: `Point { x: 1.0 }`. The lookup is by
@@ -5117,13 +5099,10 @@ impl<'a> Lowerer<'a> {
                     // because every list consumer reads the dedicated variants.
                     if sum_name == crate::types::ty::LIST_TY {
                         debug_assert_eq!(payload_regs.len(), 2, "`(:)` takes a head and a tail");
-                        let id = self.intern_builtin(":", 2);
+                        let cons = self.emit_builtin_apply(":", &payload_regs, 2);
                         self.emit_value(Stmt::Let {
                             dst: Some(dst),
-                            rhs: Rhs::Prim {
-                                op: Op::BuiltinValue(id),
-                                args: vec![Atom::Reg(payload_regs[0]), Atom::Reg(payload_regs[1])],
-                            },
+                            rhs: Rhs::Atom(Atom::Reg(cons)),
                         });
                     } else {
                         self.emit_value(Stmt::Let {
@@ -7028,8 +7007,11 @@ impl<'a> Lowerer<'a> {
                         crate::ir::ValueTyTag::Double => "__from_integer_double",
                         crate::ir::ValueTyTag::Buffer => "__from_integer_buffer",
                     };
-                    let id = self.intern_builtin(symbol, 1);
-                    self.emit_prim(dst, Op::BuiltinValue(id), vec![Atom::Reg(exact)]);
+                    let call = self.emit_builtin_apply(symbol, &[exact], 1);
+                    self.emit_value(Stmt::Let {
+                        dst: Some(dst),
+                        rhs: Rhs::Atom(Atom::Reg(call)),
+                    });
                     return Ok((dst, target));
                 }
                 // A negated FRACTIONAL literal is `fromRational` of the exact
@@ -7081,12 +7063,11 @@ impl<'a> Lowerer<'a> {
                             t if self.env.is_integer_ty(t) => "__sub_integer",
                             _ => "__sub_double",
                         };
-                        let id = self.intern_builtin(symbol, 2);
-                        self.emit_prim(
-                            dst,
-                            Op::BuiltinValue(id),
-                            vec![Atom::Reg(zero), Atom::Reg(ir)],
-                        );
+                        let call = self.emit_builtin_apply(symbol, &[zero, ir], 2);
+                        self.emit_value(Stmt::Let {
+                            dst: Some(dst),
+                            rhs: Rhs::Atom(Atom::Reg(call)),
+                        });
                         Ok((dst, inner_ty))
                     }
                 }
@@ -12732,12 +12713,10 @@ impl<'a> Lowerer<'a> {
             if payload.is_empty() {
                 let dst = self.fresh_value_reg();
                 if sum_name == crate::types::ty::LIST_TY {
+                    let nil = self.emit_nil_constructor();
                     self.emit_value(Stmt::Let {
                         dst: Some(dst),
-                        rhs: Rhs::Prim {
-                            op: Op::Nil,
-                            args: vec![],
-                        },
+                        rhs: Rhs::Atom(Atom::Reg(nil)),
                     });
                     // `[] :: [a]` (Haskell 2010 §4.1.3: `data [] a = [] | a :
                     // [a]`). The VALUE is Nil and carries no element — but the
@@ -12970,15 +12949,7 @@ impl<'a> Lowerer<'a> {
             {
                 let symbol = body.symbol().to_string();
                 let arity = crate::backend::registry::meta(&symbol).map_or(1, |m| m.arity);
-                let id = self.intern_builtin(&symbol, arity);
-                let dst = self.fresh_value_reg();
-                self.emit_value(Stmt::Let {
-                    dst: Some(dst),
-                    rhs: Rhs::Prim {
-                        op: Op::BuiltinValue(id),
-                        args: vec![],
-                    },
-                });
+                let dst = self.emit_builtin_value(&symbol, arity);
                 let vty = self
                     .env
                     .vty_of_expr(&sig, self.module)
@@ -18239,7 +18210,6 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         decls,
         fragment_intern: HashMap::new(),
         builtins: Vec::new(),
-        builtin_table: Vec::new(),
         params: Vec::new(),
         param_names: HashMap::new(),
         value_blocks: vec![ValueBlock::default()],
@@ -18859,7 +18829,6 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         exports: export_names,
         state: StateLayout { _reserved: () },
         builtins: lw.builtins,
-        builtin_table: lw.builtin_table,
         params: lw.params,
         num_value_regs: widest_track,
         fragments: lw.fragments,
@@ -18992,7 +18961,6 @@ mod tests {
             decl_schemes: &no_schemes,
             fragment_intern: HashMap::new(),
             builtins: Vec::new(),
-            builtin_table: Vec::new(),
             params: Vec::new(),
             param_names: HashMap::new(),
             value_blocks: vec![ValueBlock::default()],

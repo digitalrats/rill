@@ -114,12 +114,18 @@ fn pair_refs(v: &Value) -> (ArenaRef, ArenaRef) {
     }
 }
 
-/// The two field VALUES of a `Tuple2` record output, resolved through the arena.
-fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
+/// The two field VALUES of a `Tuple2` record output, FORCING lazy fields.
+///
+/// In Complete mode a pair produced by the array surface carries suspended
+/// applications in its fields; a test that wants the field's VALUE must demand
+/// it, exactly as the program would.
+fn pair_values(prog: &mut WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let (a, b) = pair_refs(v);
+    let fa = prog.test_force(a);
+    let fb = prog.test_force(b);
     (
-        prog.arena().get(a).expect("first resolves").clone(),
-        prog.arena().get(b).expect("second resolves").clone(),
+        prog.arena().get(fa).expect("first resolves").clone(),
+        prog.arena().get(fb).expect("second resolves").clone(),
     )
 }
 
@@ -194,15 +200,15 @@ fn array_from_list_bounds_and_elems_read_back() {
 
     let out = output(&prog);
     let (bounds_ref, elems_ref) = pair_refs(&out);
-    let bounds = prog
-        .arena()
-        .get(bounds_ref)
-        .expect("bounds resolve")
-        .clone();
-    let (lo, hi) = pair_values(&prog, &bounds);
+    // Both halves of the pair are lazy fields in Complete mode: force them as
+    // the program would when it uses them.
+    let fb = prog.test_force(bounds_ref);
+    let bounds = prog.arena().get(fb).expect("bounds resolve").clone();
+    let (lo, hi) = pair_values(&mut prog, &bounds);
     assert_eq!(integral(&prog, &lo), 0, "lower bound reads back");
     assert_eq!(integral(&prog, &hi), 2, "upper bound reads back");
-    assert_eq!(list_floats_at(&mut prog, elems_ref), vec![10.0, 20.0, 30.0]);
+    let fe = prog.test_force(elems_ref);
+    assert_eq!(list_floats_at(&mut prog, fe), vec![10.0, 20.0, 30.0]);
 }
 
 #[test]
@@ -258,7 +264,7 @@ fn array_seed_on_inverted_bounds_is_a_valid_empty_array() {
     let src = "main = arrayBounds (arraySeed ((0, -1)) 0 1.0);";
     let mut prog = run(src);
     let out = output(&prog);
-    let (lo, hi) = pair_values(&prog, &out);
+    let (lo, hi) = pair_values(&mut prog, &out);
     assert_eq!(integral(&prog, &lo), 0);
     assert_eq!(integral(&prog, &hi), -1);
 }
@@ -516,7 +522,7 @@ fn empty_array_has_the_empty_range_bounds_and_no_elements() {
     let (bounds_ref, len_ref) = pair_refs(&output(&prog));
     let bounds = common::field_value(&mut prog, &ir, bounds_ref);
     let len = common::field_value(&mut prog, &ir, len_ref);
-    let (lo, hi) = pair_values(&prog, &bounds);
+    let (lo, hi) = pair_values(&mut prog, &bounds);
     // `arrayFromList` stores the bounds value VERBATIM, so the empty range
     // reads back exactly as written. Both bounds stay on the `Int` track:
     // value arithmetic preserves `Int` operands (and `neg` keeps the operand's

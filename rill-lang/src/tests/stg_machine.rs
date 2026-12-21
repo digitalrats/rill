@@ -2,8 +2,8 @@
 //! unwinding, and materialization.
 
 use crate::backend::stg::ir::{
-    CoreBlock, CoreBody, CoreDecl, CoreFragment, CoreProgram, CtorKind, FuncDef, FuncId, FuncKind,
-    FuncTable, Prim, StgOp, StgStmt,
+    CoreBlock, CoreBody, CoreDecl, CoreFragment, CoreProgram, FuncDef, FuncId, FuncKind, FuncTable,
+    Prim, StgOp, StgStmt,
 };
 use crate::ir::{Alt, Atom, Fault, Lit, Term};
 use crate::program::WorldConfig;
@@ -34,12 +34,15 @@ fn stg_machine_constructs_case_and_halts() {
             funcs: vec![FuncDef {
                 name: "__ctor#0".into(),
                 arity: 2,
-                kind: FuncKind::Ctor(CtorKind::Sum(0)),
+                kind: FuncKind::Builtin {
+                    symbol: "__ctor#0".into(),
+                },
             }],
         },
         decls: vec![CoreDecl {
             name: "main".into(),
             fragment: Some(CoreFragment {
+                ty: crate::ir::FragmentIr::test_ty(),
                 body: CoreBody::Blocks {
                     blocks: vec![
                         CoreBlock {

@@ -227,11 +227,38 @@ fn program_ops(ir: &crate::ir::Ir) -> Vec<&crate::ir::Op> {
 fn ir_call_uses_builtin_table() {
     let ir = legacy_ir("f x = x + 1.0", "f 2.0");
     let ops = program_ops(&ir);
+    // The arithmetic call references its builtin through an ordinary closure
+    // over a builtin fragment (`FragmentBody::Builtin { symbol }`); the
+    // fragment's TYPE states how many arguments it takes.
+    let add_frag = ir
+        .fragments
+        .iter()
+        .position(|f| f.builtin_symbol() == Some("__add_double"));
     assert!(
-        ops.iter()
-            .any(|op| matches!(op, crate::ir::Op::BuiltinValue(id)
-            if ir.builtin_table[*id as usize].symbol == "__add_double")),
-        "the arithmetic call must go through `Op::BuiltinValue` indexed into `Ir::builtin_table`"
+        add_frag.is_some(),
+        "the compiled arithmetic must intern a builtin fragment for `__add_double`"
+    );
+    let mut closures = Vec::new();
+    for f in ir.fragments.iter() {
+        for b in f.blocks_ref() {
+            for s in &b.instrs {
+                if let crate::ir::Stmt::Let {
+                    rhs:
+                        crate::ir::Rhs::Closure {
+                            fragment, captures, ..
+                        },
+                    ..
+                } = s
+                {
+                    closures.push((*fragment, captures.is_empty()));
+                }
+            }
+        }
+    }
+    assert!(
+        closures.iter().any(|(frag, empty)| *empty
+            && ir.fragments.get(*frag as usize).is_some_and(|f| f.builtin_symbol() == Some("__add_double"))),
+        "the arithmetic call must reference the builtin through an ordinary closure over its fragment: {closures:?}"
     );
     assert!(
         !ops.iter().any(|op| matches!(
@@ -244,11 +271,14 @@ fn ir_call_uses_builtin_table() {
     );
     let prog = crate::backend::stg::ir::CoreProgram::from_ir(&ir);
     assert!(
-        prog.funcs.funcs.iter().any(|f| matches!(
-            &f.kind,
-            crate::backend::stg::ir::FuncKind::Builtin { symbol } if symbol == "__add_double"
-        )),
-        "STG function table must carry a `FuncKind::Builtin` for `__add_double`"
+        prog.funcs.funcs.iter().any(|f| {
+            matches!(&f.kind, crate::backend::stg::ir::FuncKind::Closure { .. })
+                && prog
+                    .fragments
+                    .iter()
+                    .any(|cf| cf.builtin_symbol() == Some("__add_double"))
+        }),
+        "STG function table must carry a closure over the `__add_double` builtin fragment"
     );
 }
 
@@ -293,6 +323,7 @@ fn partial_builtin_curries_by_symbol() {
         decls: vec![CoreDecl {
             name: "main".into(),
             fragment: Some(CoreFragment {
+                ty: crate::ir::FragmentIr::test_ty(),
                 body: CoreBody::Blocks {
                     blocks: vec![CoreBlock {
                         stmts: vec![
@@ -363,6 +394,7 @@ fn unknown_builtin_symbol_faults_cleanly() {
         decls: vec![CoreDecl {
             name: "main".into(),
             fragment: Some(CoreFragment {
+                ty: crate::ir::FragmentIr::test_ty(),
                 body: CoreBody::Blocks {
                     blocks: vec![CoreBlock {
                         stmts: vec![StgStmt {

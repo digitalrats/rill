@@ -104,13 +104,6 @@ pub enum PrimOp {
     Value(crate::ir::ValueBuiltinOp),
     /// An effect operation (`ValueEffectOp`): `runST`, `newSTRef`, …
     Effect(crate::ir::ValueEffectOp),
-    /// A symbol-keyed builtin from `Ir::builtin_table[id]` with its arity.
-    Builtin {
-        /// Index into `Ir::builtin_table`.
-        id: u32,
-        /// How many arguments it consumes before it runs.
-        arity: usize,
-    },
 }
 
 impl PrimOp {
@@ -126,7 +119,6 @@ impl PrimOp {
             // so the count is the OPERAND count.
             PrimOp::Effect(op) => op.operand_arity(),
             PrimOp::Value(op) => op.arity(),
-            PrimOp::Builtin { arity, .. } => arity,
         }
     }
 }

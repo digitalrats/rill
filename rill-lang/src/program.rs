@@ -792,7 +792,6 @@ mod program_value_tests {
             exports: Vec::new(),
             state: StateLayout::default(),
             builtins: Vec::new(),
-            builtin_table: Vec::new(),
             params: Vec::new(),
             num_value_regs: 0,
             fragments: Vec::new(),
@@ -826,7 +825,6 @@ mod program_value_tests {
             exports: Vec::new(),
             state: StateLayout::default(),
             builtins: Vec::new(),
-            builtin_table: Vec::new(),
             params: vec![ParamDef {
                 name: "level".to_string(),
                 default: 0.0,
@@ -882,7 +880,6 @@ mod program_value_tests {
             exports: Vec::new(),
             state: StateLayout::default(),
             builtins: Vec::new(),
-            builtin_table: Vec::new(),
             params: vec![ParamDef {
                 name: "cutoff".to_string(),
                 default: 1.0,
@@ -934,7 +931,6 @@ mod program_value_tests {
             exports: Vec::new(),
             state: StateLayout::default(),
             builtins: Vec::new(),
-            builtin_table: Vec::new(),
             params: vec![ParamDef {
                 name: "level".to_string(),
                 default: 1.0,
@@ -985,7 +981,6 @@ mod program_value_tests {
             exports: Vec::new(),
             state: StateLayout::default(),
             builtins: Vec::new(),
-            builtin_table: Vec::new(),
             params: Vec::new(),
             num_value_regs: 0,
             fragments: Vec::new(),

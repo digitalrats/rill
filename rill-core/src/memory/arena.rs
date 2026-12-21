@@ -205,6 +205,14 @@ impl<V: ArenaValue> Arena<V> {
         self.current_region = region;
     }
 
+    /// The region tag of the slot `r`, when the slot is occupied.
+    pub fn region_of(&self, r: ArenaRef) -> Option<u32> {
+        match Self::slot_ref_in(&self.slots, r) {
+            Some(Slot::Occupied { region, .. }) => Some(*region),
+            _ => None,
+        }
+    }
+
     /// Retag `r` and its whole owned subtree as belonging to `region`.
     ///
     /// A region RETURNS a value, and that value leaves the boundary: `runST

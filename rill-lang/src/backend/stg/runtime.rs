@@ -8,7 +8,7 @@
 use rill_core::math::Transcendental;
 
 use crate::arena::ArenaRef;
-use crate::backend::stg::ir::{CoreProgram, CtorKind, FuncDef, FuncId, FuncKind};
+use crate::backend::stg::ir::{CoreProgram, FuncDef, FuncId, FuncKind};
 use crate::backend::stg::prim;
 use crate::ir::Fault;
 use crate::vm::Vm;
@@ -41,21 +41,22 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
 /// Which arguments a function entry forces to WHNF before the runtime sees
 /// them. This is the ONE demand table for calls.
 ///
-/// * constructors (`Sum`, `Nil`) and closure creation do not force their
-///   arguments; `LazyCons` forces neither head nor tail;
+/// * constructors (the `Sum` representation op) and closure creation do not
+///   force their arguments;
 /// * every primitive forces all its operands (the old `exec_value_call_builtin`
-///   blanket demand), except that `LazyCons` is a constructor and `FaultPrim`
-///   needs its message text which is read through the cons chain (still WHNF);
+///   blanket demand), except that `FaultPrim` needs its message text which is
+///   read through the cons chain (still WHNF);
+/// * the `:` and `[]` list constructors are registry builtins and force
+///   neither head nor tail;
 /// * host functions force all their operands.
+pub(crate) fn is_lazy_builtin(symbol: &str) -> bool {
+    symbol == ":" || symbol == "[]" || symbol.starts_with("__ctor#")
+}
+
 pub(crate) fn demand_mask(func: &FuncDef) -> Vec<bool> {
     match &func.kind {
-        FuncKind::Ctor(CtorKind::LazyCons) | FuncKind::Ctor(CtorKind::Nil) => {
-            vec![false; func.arity]
-        }
-        FuncKind::Ctor(CtorKind::Sum(_)) => vec![false; func.arity],
         FuncKind::Closure { .. } => vec![false; func.arity],
-        // `:` is a constructor: it must not force its tail (or its head).
-        FuncKind::Builtin { symbol } if symbol == ":" => vec![false; func.arity],
+        FuncKind::Builtin { symbol } if is_lazy_builtin(symbol) => vec![false; func.arity],
         FuncKind::Builtin { .. } | FuncKind::Prim(_) => vec![true; func.arity],
     }
 }
@@ -73,7 +74,6 @@ pub(crate) fn run_func_call<T: Transcendental, const BUF: usize>(
         });
     };
     match &def.kind {
-        FuncKind::Ctor(kind) => prim::run_ctor(prog, vm, *kind, args),
         FuncKind::Closure { fragment, lazy } => {
             prim::make_closure(prog, vm, *fragment, *lazy, args)
         }

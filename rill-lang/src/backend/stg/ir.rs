@@ -112,12 +112,10 @@ pub(crate) enum CoreBody {
         /// Entry block of the body.
         entry: usize,
     },
-    /// A body that is one builtin function with a known arity.
+    /// A body that is one builtin function (a reference to a registry symbol).
     Builtin {
         /// The builtin symbol (resolved in the unified registry).
         symbol: String,
-        /// How many arguments the body consumes before it runs.
-        arity: usize,
     },
 }
 
@@ -127,6 +125,10 @@ pub(crate) enum CoreBody {
 pub(crate) struct CoreFragment {
     /// What the body IS.
     pub(crate) body: CoreBody,
+    /// The fragment's TYPE. A builtin fragment's arity is the number of leading
+    /// arrows in this type (`ValueTy::Thunk`), the same fact a block-graph
+    /// fragment states by its parameters.
+    pub(crate) ty: crate::types::ty::ValueTy,
     /// Number of value registers (arguments + temporaries).
     pub(crate) num_value_regs: usize,
     /// Number of captured environment fields.
@@ -158,14 +160,6 @@ impl CoreFragment {
             CoreBody::Blocks { .. } => None,
         }
     }
-
-    /// The arity of a builtin body, if any.
-    pub(crate) fn builtin_arity(&self) -> Option<usize> {
-        match &self.body {
-            CoreBody::Builtin { arity, .. } => Some(*arity),
-            CoreBody::Blocks { .. } => None,
-        }
-    }
 }
 
 /// One top-level declaration in core form.
@@ -175,18 +169,6 @@ pub(crate) struct CoreDecl {
     pub(crate) name: String,
     /// Its compiled body, when it has a standalone one.
     pub(crate) fragment: Option<CoreFragment>,
-}
-
-/// What a constructor function builds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum CtorKind {
-    /// A `Sum(tag, fields)` constructor with the given declaration tag.
-    Sum(u32),
-    /// The empty lazy list `Nil`.
-    Nil,
-    /// The lazy cons constructor (`:`): a `Value::Cons(head, tail)` that does
-    /// NOT force its tail.
-    LazyCons,
 }
 
 /// The kind of a function-table entry.
@@ -205,8 +187,6 @@ pub(crate) enum FuncKind {
     /// parameter index): the migration bridge until these become machine
     /// intrinsics or payload-free registry entries.
     Prim(Prim),
-    /// A data constructor.
-    Ctor(CtorKind),
     /// A closure over a fragment (eager `lazy: false` or suspended `lazy: true`).
     Closure {
         /// Fragment index into [`CoreProgram::fragments`].
@@ -248,10 +228,8 @@ impl FuncTable {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Prim {
     // ---- former ValueBuiltinOp variants ----
-    /// Prepend an element to a list.
+    /// The list cons constructor `:` (builds a `Value::Cons`, lazily).
     Cons,
-    /// Lazy cons constructor.
-    LazyCons,
     /// Read the first element of a list (a `Maybe`).
     Head,
     /// Drop the first element of a list.
@@ -516,7 +494,6 @@ impl Prim {
         use ValueBuiltinOp as B;
         match op {
             B::Cons => Prim::Cons,
-            B::LazyCons => Prim::LazyCons,
             B::Head => Prim::Head,
             B::Tail => Prim::Tail,
             B::Length => Prim::Length,
@@ -645,8 +622,7 @@ impl Prim {
     /// primitive spelling where one exists (`map`, `runST`, `__add_int`, ...).
     pub(crate) fn symbol(&self) -> String {
         match self {
-            Prim::Cons => "cons".into(),
-            Prim::LazyCons => ":".into(),
+            Prim::Cons => ":".into(),
             Prim::Head => "head".into(),
             Prim::Tail => "tail".into(),
             Prim::Length => "length".into(),
@@ -830,7 +806,6 @@ impl Prim {
             | Prim::BufferFill
             | Prim::CallForeign => 1,
             Prim::Cons
-            | Prim::LazyCons
             | Prim::Map
             | Prim::Filter
             | Prim::ConcatMap

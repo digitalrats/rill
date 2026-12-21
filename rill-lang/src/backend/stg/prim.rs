@@ -8,7 +8,7 @@ use num_traits::{ToPrimitive, Zero};
 use rill_core::math::Transcendental;
 
 use crate::arena::{ArenaRef, ThunkState, Value};
-use crate::backend::stg::ir::{CoreProgram, CtorKind, FuncId, Prim};
+use crate::backend::stg::ir::{CoreProgram, FuncId, Prim};
 use crate::backend::stg::runtime::PrimResult;
 use crate::ir::Fault;
 use crate::vm::Vm;
@@ -214,52 +214,62 @@ pub(crate) fn make_closure<T: Transcendental, const BUF: usize>(
     }
 }
 
-/// Build a constructor value.
-pub(crate) fn run_ctor<T: Transcendental, const BUF: usize>(
-    _prog: &CoreProgram,
+/// Build a `Sum(tag, fields)` constructor value.
+pub(crate) fn run_sum_ctor<T: Transcendental, const BUF: usize>(
     vm: &mut Vm<T, BUF>,
-    kind: CtorKind,
+    tag: u32,
     args: &[ArenaRef],
 ) -> PrimResult {
-    match kind {
-        CtorKind::Sum(tag) => match alloc_sum(vm, tag, args.to_vec()) {
-            Some(r) => PrimResult::Value(r),
-            None => PrimResult::Fault(Fault::Exhausted {
+    match alloc_sum(vm, tag, args.to_vec()) {
+        Some(r) => PrimResult::Value(r),
+        None => PrimResult::Fault(Fault::Exhausted {
+            what: "value arena capacity",
+        }),
+    }
+}
+
+/// Build the empty list `[]` (the `[]` constructor function).
+pub(crate) fn alloc_nil_ctor<T: Transcendental, const BUF: usize>(
+    vm: &mut Vm<T, BUF>,
+) -> PrimResult {
+    match vm.heap.arena.alloc(Value::Nil) {
+        Ok(r) => PrimResult::Value(r),
+        Err(_) => PrimResult::Fault(Fault::Exhausted {
+            what: "value arena capacity",
+        }),
+    }
+}
+
+/// Build the list cons `(:)`: `Value::Cons(head, tail)` WITHOUT forcing head
+/// or tail — the tail field holds a thunk, which is what makes infinite
+/// sequences representable.
+pub(crate) fn alloc_cons_ctor<T: Transcendental, const BUF: usize>(
+    vm: &mut Vm<T, BUF>,
+    args: &[ArenaRef],
+) -> PrimResult {
+    let (Some(&h), Some(&t)) = (args.first(), args.get(1)) else {
+        return PrimResult::Fault(Fault::User {
+            message: "`:` needs two arguments".into(),
+        });
+    };
+    let hc = match copy_owned(vm, h) {
+        Ok(c) => c,
+        Err(f) => return PrimResult::Fault(f),
+    };
+    let tc = match copy_owned(vm, t) {
+        Ok(c) => c,
+        Err(f) => {
+            vm.heap.arena.drop_ref(hc);
+            return PrimResult::Fault(f);
+        }
+    };
+    match vm.heap.arena.alloc(Value::Cons(hc, tc)) {
+        Ok(r) => PrimResult::Value(r),
+        Err((_, v)) => {
+            drop_children(vm, &v);
+            PrimResult::Fault(Fault::Exhausted {
                 what: "value arena capacity",
-            }),
-        },
-        CtorKind::Nil => match vm.heap.arena.alloc(Value::Nil) {
-            Ok(r) => PrimResult::Value(r),
-            Err(_) => PrimResult::Fault(Fault::Exhausted {
-                what: "value arena capacity",
-            }),
-        },
-        CtorKind::LazyCons => {
-            let (Some(&h), Some(&t)) = (args.first(), args.get(1)) else {
-                return PrimResult::Fault(Fault::User {
-                    message: "`:` needs two arguments".into(),
-                });
-            };
-            let hc = match copy_owned(vm, h) {
-                Ok(c) => c,
-                Err(f) => return PrimResult::Fault(f),
-            };
-            let tc = match copy_owned(vm, t) {
-                Ok(c) => c,
-                Err(f) => {
-                    vm.heap.arena.drop_ref(hc);
-                    return PrimResult::Fault(f);
-                }
-            };
-            match vm.heap.arena.alloc(Value::Cons(hc, tc)) {
-                Ok(r) => PrimResult::Value(r),
-                Err((_, v)) => {
-                    drop_children(vm, &v);
-                    PrimResult::Fault(Fault::Exhausted {
-                        what: "value arena capacity",
-                    })
-                }
-            }
+            })
         }
     }
 }
@@ -481,6 +491,42 @@ pub(crate) fn alloc_text_chain<T: Transcendental, const BUF: usize>(
         }
     }
     Ok(tail)
+}
+
+/// Read the host text of a `[Char]` chain, forcing every spine node and
+/// character element through the STG machine (a lazy constructor application is
+/// a thunk until demanded). Returns `None` when the chain is malformed.
+pub(crate) fn text_of_forcing<T: Transcendental, const BUF: usize>(
+    prog: &CoreProgram,
+    vm: &mut Vm<T, BUF>,
+    r: ArenaRef,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut cur = r;
+    let cap = vm.heap.arena.capacity().max(1);
+    for _ in 0..cap {
+        let node = crate::backend::stg::machine::force_for_materialize(prog, vm, cur).ok()?;
+        match vm.heap.arena.get(node).cloned() {
+            Some(Value::Nil) => return Some(out),
+            Some(Value::Cons(h, t)) => {
+                let ch = crate::backend::stg::machine::force_for_materialize(prog, vm, h).ok()?;
+                match vm.heap.arena.get(ch).cloned() {
+                    Some(Value::Sum(0, fields)) if !fields.is_empty() => {
+                        match vm.heap.arena.get(fields[0]).cloned() {
+                            Some(Value::IntHash(cp)) => out.push(
+                                char::from_u32(cp as u32).unwrap_or(char::REPLACEMENT_CHARACTER),
+                            ),
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                }
+                cur = t;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Structural total order over acyclic arena values (derived Eq/Ord).
@@ -812,7 +858,17 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
 ) -> Option<PrimResult> {
     use num_bigint::BigInt;
     use num_traits::ToPrimitive;
+    if let Some(tag) = symbol.strip_prefix("__ctor#") {
+        let Ok(tag) = tag.parse::<u32>() else {
+            return Some(PrimResult::Fault(Fault::User {
+                message: format!("malformed constructor symbol `{symbol}`"),
+            }));
+        };
+        return Some(run_sum_ctor(vm, tag, args));
+    }
     Some(match symbol {
+        ":" => alloc_cons_ctor(vm, args),
+        "[]" => alloc_nil_ctor(vm),
         "__add_int" | "__sub_int" | "__mul_int" => {
             let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
                 return Some(PrimResult::Fault(Fault::User {
@@ -915,13 +971,6 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
                     message: "`Double` comparison needs `Double` operands".into(),
                 }),
             }
-        }
-        "__error_fault" | "__fault" => {
-            let msg = args
-                .first()
-                .and_then(|r| Value::<T>::text_of(&vm.heap.arena, *r))
-                .unwrap_or_else(|| "error".to_string());
-            PrimResult::Fault(Fault::User { message: msg })
         }
         "__show_double" | "__show_int" | "__show_integer" => {
             let Some(&a) = args.first() else {
@@ -1417,7 +1466,7 @@ pub(crate) fn run<T: Transcendental, const BUF: usize>(
 ) -> PrimResult {
     let _ = prog;
     match prim {
-        Prim::LazyCons => run_ctor(prog, vm, CtorKind::LazyCons, args),
+        Prim::Cons => alloc_cons_ctor(vm, args),
         Prim::AddInt | Prim::SubInt | Prim::MulInt => {
             let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
                 return PrimResult::Fault(Fault::User {
@@ -1524,7 +1573,7 @@ pub(crate) fn run<T: Transcendental, const BUF: usize>(
         Prim::Fault | Prim::FaultPrim => {
             let msg = args
                 .first()
-                .and_then(|r| Value::<T>::text_of(&vm.heap.arena, *r))
+                .and_then(|r| text_of_forcing(prog, vm, *r))
                 .unwrap_or_else(|| "error".to_string());
             PrimResult::Fault(Fault::User { message: msg })
         }

@@ -109,18 +109,21 @@ fn fault(src: &str) -> String {
     }
 }
 
-/// The two field VALUES of a `Tuple2` record output, resolved through the arena.
-fn pair_values(prog: &WorldState<f32, 256>, v: &Value) -> (Value, Value) {
+/// The two field VALUES of a `Tuple2` record output, FORCING lazy fields.
+///
+/// In Complete mode a pair produced by the array surface carries suspended
+/// applications in its fields; a test that wants the field's VALUE must demand
+/// it, exactly as the program would.
+fn pair_values(prog: &mut WorldState<f32, 256>, v: &Value) -> (Value, Value) {
     let fields = match v {
-        Value::Sum(_, fields) if fields.len() == 2 => fields,
+        Value::Sum(_, fields) if fields.len() == 2 => (fields[0], fields[1]),
         other => panic!("expected a Tuple2 record, got {other:?}"),
     };
+    let a = prog.test_force(fields.0);
+    let b = prog.test_force(fields.1);
     (
-        prog.arena().get(fields[0]).expect("first resolves").clone(),
-        prog.arena()
-            .get(fields[1])
-            .expect("second resolves")
-            .clone(),
+        prog.arena().get(a).expect("first resolves").clone(),
+        prog.arena().get(b).expect("second resolves").clone(),
     )
 }
 
@@ -161,7 +164,7 @@ fn starray_read_write_modify_inside_a_region() {
          );"
     );
     let (mut prog, v) = run(&src);
-    let (written, modified) = pair_values(&prog, &v);
+    let (written, modified) = pair_values(&mut prog, &v);
     assert_double_at(&prog, &written, 42.0);
     assert_double_at(&prog, &modified, 1.0);
 }
@@ -232,7 +235,7 @@ fn runst_array_freezes_to_an_immutable_array() {
     );
 
     let bounds = prog.arena().get(bounds).expect("bounds resolve").clone();
-    let (lo, hi) = pair_values(&prog, &bounds);
+    let (lo, hi) = pair_values(&mut prog, &bounds);
     assert_eq!(integral(&prog, &lo), 0, "the frozen array keeps its bounds");
     assert_eq!(integral(&prog, &hi), 2, "the frozen array keeps its bounds");
 }

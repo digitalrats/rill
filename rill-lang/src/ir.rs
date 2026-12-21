@@ -72,12 +72,10 @@ pub enum BinArith {
 /// A value-track collection operation dispatched by the interpreter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueBuiltinOp {
-    /// Prepend an element to a list.
+    /// The list cons constructor `:`: build a cons cell (`Value::Cons`)
+    /// without forcing head or tail — the tail is a thunk, which is what makes
+    /// infinite sequences representable.
     Cons,
-    /// Build a lazy cons cell (`Value::Cons`): the tail is NOT forced — this
-    /// is the constructor behind `:` in complete mode and enables infinite
-    /// sequences.
-    LazyCons,
     // `Nil` was here: the `list` primitive, an rill extension Haskell 2010 does
     // not declare (GHC: `Variable not in scope: list`). The empty list is `[]`,
     // built by the `ValueConstructNil` INSTRUCTION, which stays.
@@ -397,7 +395,6 @@ impl ValueBuiltinOp {
         use ValueBuiltinOp::*;
         &[
             Cons,
-            LazyCons,
             Head,
             Tail,
             Length,
@@ -689,13 +686,12 @@ impl ValueBuiltinOp {
             | ToIntegerInt
             | ToIntegerInteger => 1,
             // Binary.
-            Cons | LazyCons | Map | Filter | ConcatMap | AppendList | ConcatString
-            | ArrayFromList | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate | AddInt
-            | AddInteger | AddDouble | SubInt | SubInteger | SubDouble | MulInt | MulInteger
-            | MulDouble | DivDouble | AddBuffer | SubBuffer | MulBuffer | DivBuffer | LtInt
-            | LtInteger | LtDouble | LtChar | EqInt | EqInteger | EqDouble | EqChar | QuotInt
-            | QuotInteger | RemInt | RemInteger | DivInt | DivInteger | ModInt | ModInteger
-            | BufferCompare => 2,
+            Cons | Map | Filter | ConcatMap | AppendList | ConcatString | ArrayFromList
+            | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate | AddInt | AddInteger
+            | AddDouble | SubInt | SubInteger | SubDouble | MulInt | MulInteger | MulDouble
+            | DivDouble | AddBuffer | SubBuffer | MulBuffer | DivBuffer | LtInt | LtInteger
+            | LtDouble | LtChar | EqInt | EqInteger | EqDouble | EqChar | QuotInt | QuotInteger
+            | RemInt | RemInteger | DivInt | DivInteger | ModInt | ModInteger | BufferCompare => 2,
             FromIntegerInt | FromIntegerInteger | FromIntegerDouble | FromRationalDouble
             | FromIntegerBuffer | FromRationalBuffer => 1,
             // Ternary. `arraySeed`/`arrayFromAssocs` take the bounds, the SIZE
@@ -783,7 +779,7 @@ pub(crate) fn legacy_symbol_op(symbol: &str) -> Option<ValueBuiltinOp> {
     match symbol {
         "__recip_double" => return Some(ValueBuiltinOp::RecipDouble),
         "__recip_buffer" => return Some(ValueBuiltinOp::RecipBuffer),
-        ":" => return Some(ValueBuiltinOp::LazyCons),
+        ":" => return Some(ValueBuiltinOp::Cons),
         _ => {}
     }
     if matches!(symbol, "cons" | "length" | "listEmpty" | "__error_fault") {
@@ -964,27 +960,18 @@ pub enum FragmentBody {
         /// Entry block of the fragment's value track.
         entry: usize,
     },
-    /// A body implemented by the compiler: one Rust primitive, applied the same
-    /// way a `Blocks` body is.
+    /// A body implemented by the compiler: a reference to one Rust builtin by
+    /// its registry SYMBOL, applied the same way a `Blocks` body is.
     ///
-    /// The distinction belongs HERE and not beside the dictionary slot: what a
-    /// body IS changes how it RUNS, which is the fragment's business, while the
-    /// plan only needs to know that a slot has a fragment. Measured: the
-    /// one-variant `SlotKind` that used to carry this was compared against
-    /// itself and then discarded at its only reader.
-    ///
-    /// The map to Rust is `PrimOp::Value(op)` — the same operand a curried
-    /// builtin callable runs — so a `Builtin` body needs no second call
-    /// mechanism: `exec_value_call_builtin` is the one executor.
+    /// The only difference from a user function is the body source: a builtin
+    /// fragment has no blocks to walk, so its application runs the symbol's
+    /// registry entry instead. Everything else — the closure value, argument
+    /// accumulation, saturation — is the ordinary call path. The number of
+    /// arguments is the fragment's TYPE (`Thunk(a, r)` is one arrow), not a
+    /// field here.
     Builtin {
-        /// The primitive this body runs.
-        op: crate::ir::ValueBuiltinOp,
-        /// The body's ARITY: how many arguments it consumes before it runs.
-        ///
-        /// A fragment's shape is its TYPE (`Thunk(a, r)` is an arrow), and a
-        /// builtin body states the same fact here because its blocks do not
-        /// exist to carry it.
-        arity: usize,
+        /// The canonical registry symbol (`__add_int`, `map`, …).
+        symbol: String,
     },
 }
 
@@ -1324,9 +1311,6 @@ pub enum Op {
     CreateBuiltin(usize),
     /// Create a curried built-in VALUE for this primitive.
     CreateBuiltinCallable(crate::arena::PrimOp),
-    /// Create a first-class builtin VALUE from `Ir::builtin_table[id]`: a
-    /// callable that resolves its symbol in the unified builtin registry.
-    BuiltinValue(u32),
     /// Read a named parameter by its IR declaration index.
     ReadParam(usize),
     /// Read a variable cell (capture index inside a fragment, register otherwise).
@@ -1362,8 +1346,6 @@ pub enum Op {
     ArrayHoleFault,
     /// An opaque runtime handle constant.
     Opaque(u32),
-    /// Allocate the empty lazy list (`Value::Nil`).
-    Nil,
     /// Fill a whole buffer with a constant.
     BufferConst(f64),
     /// Unary element-wise buffer operation.
@@ -1631,22 +1613,6 @@ pub struct DeclIr {
 /// (a fresh table is empty until a name is asked for). Nothing compared `Ir`
 /// before, and a "same program" question belongs to the IR it lowered, not to
 /// the table that spells it.
-/// One entry of the per-program BUILTIN TABLE: the symbol and metadata of a
-/// builtin a fragment refers to by ID ([`Op::BuiltinValue`]).
-///
-/// The table is the IR's half of the unified builtin registry
-/// ([`crate::backend::registry`]): the IR carries an index, the symbol is looked
-/// up here, and the registry holds the implementation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuiltinDesc {
-    /// The canonical builtin symbol (`__add_int`, `map`, `runST`, …).
-    pub symbol: String,
-    /// How many arguments the entry consumes before it runs.
-    pub arity: usize,
-    /// Which capability class the entry belongs to.
-    pub capabilities: crate::backend::registry::Capabilities,
-}
-
 #[derive(Debug, Clone)]
 pub struct Ir {
     /// Which module this artifact IS.
@@ -1677,8 +1643,6 @@ pub struct Ir {
     pub state: StateLayout,
     /// Built-in construction RECIPES, indexed by [`Op::CreateBuiltin`].
     pub builtins: Vec<BuiltinSpec>,
-    /// The per-program BUILTIN TABLE, indexed by [`Op::BuiltinValue`].
-    pub builtin_table: Vec<BuiltinDesc>,
     /// Named parameter definitions, indexed by [`Instr::ReadParam::idx`].
     pub params: Vec<ParamDef>,
     /// Every top-level declaration of `module Main`.
@@ -1788,6 +1752,23 @@ impl FragmentIr {
         }
     }
 
+    /// A builtin body: a function implemented by the registry symbol `symbol`,
+    /// whose type states how many arrows it takes (`flatten_thunk`).
+    ///
+    /// A builtin is an ordinary fragment whose body is `Builtin { symbol }`
+    /// instead of blocks: its closure value, argument accumulation and
+    /// saturation are the same call path as any user function.
+    pub fn builtin(symbol: impl Into<String>, ty: crate::types::ty::ValueTy) -> Self {
+        Self {
+            body: FragmentBody::Builtin {
+                symbol: symbol.into(),
+            },
+            ty,
+            num_value_regs: 0,
+            num_capture_cells: 0,
+        }
+    }
+
     /// A body written in the language, entering at a block other than 0.
     pub fn blocks_from(
         value_blocks: Vec<ValueBlock>,
@@ -1828,13 +1809,13 @@ impl FragmentIr {
         }
     }
 
-    /// The Rust primitive this body runs, when it is a `Builtin`.
+    /// The registry symbol this body runs, when it is a `Builtin`.
     ///
     /// The ONE query that tells the two kinds apart at run time, so the
     /// executor asks this instead of matching on the enum in several places.
-    pub fn builtin_op(&self) -> Option<crate::ir::ValueBuiltinOp> {
+    pub fn builtin_symbol(&self) -> Option<&str> {
         match &self.body {
-            FragmentBody::Builtin { op, .. } => Some(*op),
+            FragmentBody::Builtin { symbol } => Some(symbol.as_str()),
             FragmentBody::Blocks { .. } => None,
         }
     }
@@ -2054,7 +2035,6 @@ mod value_builtin_tests {
     fn value_builtin_ops_exist() {
         let ops = [
             ValueBuiltinOp::Cons,
-            ValueBuiltinOp::LazyCons,
             ValueBuiltinOp::Head,
             ValueBuiltinOp::Tail,
             ValueBuiltinOp::Length,
@@ -2182,8 +2162,8 @@ mod value_builtin_tests {
         // (§4.3.1), so its body is the instance's, not a Rust kernel. A
         // built-in fold made `foldl` over `Maybe`/`Tuple2` unreachable — the
         // kernel's signature names a LIST — and shadowed the method at every
-        // call site. The remaining 66 are the operations that have no
-        // language-level body.
-        assert_eq!(ops.len(), 66);
+        // call site. The remaining 65 are the operations that have no
+        // language-level body (66 before `LazyCons` merged into `Cons`).
+        assert_eq!(ops.len(), 65);
     }
 }
