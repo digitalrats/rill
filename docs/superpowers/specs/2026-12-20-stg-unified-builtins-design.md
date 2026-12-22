@@ -117,6 +117,17 @@ is freed by Rust `Drop` when the handle dies.
   dictionary descriptors/gaps) is the compilation context. `compile()` returns
   both; no compiler-only table is part of the runtime image. Dictionary
   planning is a compiler decision and never a runtime value.
+- **Final state: the legacy interpreter is completely removed.** The end goal
+  is `backend/interp.rs` (the recursive native-stack interpreter),
+  `backend/stg/translate.rs::from_ir` and the mixed `Ir` deleted, with the STG
+  explicit-frame machine as the only executor. Removal is allowed only at
+  **full functional parity**: every current operation — `ProgramRunner`
+  (`main :: IO t`, console capture, repeated runs), value evaluation
+  (`compile_eval`/`test_eval`, test support), `TestRunner`, callbacks and
+  continuations, deep folds and wide arrays on O(1) native stack, `forkIO`
+  world-copy with shared STM, ST region isolation/escape, arrays/buffers, host
+  FFI and dictionaries/typeclasses — must behave identically on the STG machine.
+  No suite, test or capability may be dropped or left on a legacy-only path.
 
 ## Non-goals
 
@@ -479,6 +490,13 @@ remain unboxed payloads only.
 - After parity (Tasks 1–6), Task 7 separates the executable `CoreProgram` from
   `CompileMeta`, switches `ProgramRunner`/`seat`/`test_eval` to the STG
   machine, and deletes legacy `Ir`/`backend/interp.rs`/`translate.rs`.
+- **Removal criterion (blocking):** the legacy interpreter is deleted only
+  after the complete release gate, `rill-core`, and a fixture-by-fixture
+  behavior comparison (IO/streams/console, ST, STM/forkIO, arrays/buffers,
+  host FFI, dictionaries, deep folds, wide arrays) pass on the STG machine
+  alone. The end state has no `backend::interp`, no `from_ir`, no `Ir`, and
+  every existing test runs through `TestRunner`/`ProgramRunner` on the STG
+  explicit-frame machine.
 - The old value surface has no product API: `compile_eval`/`test_eval` are
   test support only; dictionary descriptors/gaps remain available on
   `CompileMeta` for diagnostics and tests.
@@ -545,3 +563,9 @@ remain unboxed payloads only.
    `DictSlot`/`DictDesc`/`DictGap` are not runtime/prelude vocabulary;
    lowering emits `CoreProgram` directly and the legacy `Ir`/interpreter are
    retired. `compile_eval`/`test_eval` stay test-only.
+9. **Legacy interpreter removal is the defining finish line, at full parity.**
+   The old recursive interpreter (`backend/interp.rs`), the `from_ir`
+   translation and `Ir` are removed completely; the STG explicit-frame machine
+   becomes the sole executor, and this is accepted only once all existing
+   functionality and tests run identically through it (no dropped tests, no
+   legacy-only paths, no functionality regression).

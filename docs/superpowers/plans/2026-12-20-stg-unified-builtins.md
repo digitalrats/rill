@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Collapse the parallel operation tables (`ValueBuiltinOp`, `ValueEffectOp`, `PrimOp`, `Prim`, `Op::{Builtin, Effect, CreateBuiltinCallable, CallForeign, CreateBuiltin}`) into one symbol-keyed builtin/foreign registry, with state (`State#`) passed as an ordinary value and env exposed through the builtin/foreign API, so AST/IR/machine keep only control and representation intrinsics.
+**Goal:** Collapse the parallel operation tables (`ValueBuiltinOp`, `ValueEffectOp`, `PrimOp`, `Prim`, `Op::{Builtin, Effect, CreateBuiltinCallable, CallForeign, CreateBuiltin}`) into one symbol-keyed builtin/foreign registry, with state (`State#`) passed as an ordinary value and env exposed through the builtin/foreign API, so AST/IR/machine keep only control and representation intrinsics. **The final state is full removal of the legacy recursive interpreter (`backend/interp.rs`), the translation bridge `stg::translate::from_ir` and the mixed `Ir`, with the STG explicit-frame machine as the only executor and no loss of observable functionality** — every program, test and public entry point that runs today must run identically through the STG machine.
 
 **Architecture:** A static registry (`backend/registry.rs`) maps symbols to `BuiltinMeta { symbol, arity, capabilities }` and one invoke function with a uniform `OpOutcome` result. Compiler primitives become `Decl::Foreign { body: ForeignBody::Host { symbol } }` with declared signatures; host entries live in `ForeignRegistry<T>` under the same contract. `Ir::builtin_table` and `FuncKind::Builtin { symbol }` replace op enums; calls are `Op::Apply`. State-taking builtins take `State#` arguments and return it in unboxed tuples; ST/IO/STM are newtypes over state-passing functions; `runST`/`run_io` create and close states. Env (memory/pages, I/O, params, state) is an explicit capability context per entry class. The compiler output separates the **executable program** (`CoreProgram`: function table, declarations, fragments, machine-derived flags) from the **compilation context** (`CompileMeta`: module identity, name table, exports, params, layout/sizing, and compiler-only dictionary descriptors/gaps); `compile()` returns both, and nothing compiler-only is part of the runtime image.
 
@@ -18,7 +18,7 @@
 - `State# s` is captured hidden state, not a marker or ordering token; ordering comes from `(>>=)`. ST region, World and STM stay distinct entities; share only the calling convention. No ambient state (no `region_ids.last()`/`WORLD_TOKEN` fallback).
 - Unified state representation uses unboxed tuples: `ST s a = ST (State# s -> (# State# s, a #))`, `IO a = IO (State# World -> (# State# World, a #))`; hidden array primitives use `Int#` where GHC uses `Int#`, never `Int`.
 - Builtins are ordinary Rust; off-rill-heap memory is allowed and owned through handles/`Drop`; env access (memory/io/params/state) is explicit in the registry capability class.
-- Legacy interpreter and STG backend both remain runnable during migration; each family is migrated behind the registry with a temporary `legacy_prim`/`legacy_op` bridge deleted before the final task. The final task removes the legacy `Ir`/`backend/interp.rs` path so lowering targets `CoreProgram` directly.
+- Legacy interpreter and STG backend both remain runnable during migration; each family is migrated behind the registry with a temporary `legacy_prim`/`legacy_op` bridge deleted before the final task. **No feature may be lost on the way to the STG-only end state:** `ProgramRunner`, `test_eval`/`compile_eval` (test support), `TestRunner`, every current test suite, `forkIO`/STM/IO/ST/arrays/buffers/FFI/dictionary behavior must reach parity on the STG explicit-frame machine before the legacy interpreter is removed. The final task removes `backend/interp.rs`, `stg::translate::from_ir` and the mixed `Ir`, so lowering targets `CoreProgram` directly and the STG machine is the only executor.
 - Compiler-only data (`dicts`, `dict_gaps`, `DictDesc`, `DictSlot`, `names`, `exports`, `params`, `builtins`, layout/sizing) lives in the compilation context, never in the executable `CoreProgram` or runtime `Value`/arena types.
 - Every real divergence is a RED test; never `#[ignore]`; closed register rows deleted; regressions judged by failing-name SET (`comm -13`).
 - Gate: `RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --no-fail-fast --lib`; `cargo test -p rill-core --lib`; `cargo fmt`; probe files `rill-lang/src/tests/zz_*.rs` deleted before commit.
@@ -33,6 +33,7 @@
 - Host entries and compiler builtins share one lookup/thunk/arity/force path: unknown symbols fault cleanly, partial application curries, pure entries cannot touch I/O/state, host constructors returning `Builtin` apply to buffers as ordinary values.
 - Replacing the legacy flat array layer with the eight registry symbols keeps public `Data.Array` semantics (lenient list construction, out-of-range cell faults, `Eq`/`Ord` over `assocs`, `runSTArray` freeze, buffer bridge).
 - The executable program carries no compiler-only table: `CoreProgram` has no `dicts`/`dict_gaps`/`names`/`exports`/`params`/layout; `compile()` returns code plus metadata; `dicts`/`dict_gaps` are inspectable on the metadata for diagnostics/tests only, and `DictSlot`/`DictDesc` are not part of the runtime value vocabulary or `prelude` re-exports.
+- STG-only parity: after removing `backend/interp.rs`/`translate::from_ir`/`Ir`, the complete release gate plus `rill-core` pass through the STG machine alone, including the callbacks/continuations, deep-fold/wide-array (O(1) native stack), forkIO world-copy, ST/IO/STM, arrays/buffers, FFI and dictionary suites; any suite that only passed on the legacy interpreter is a blocker, not a waiver.
 
 ---
 
@@ -404,6 +405,7 @@ git commit -m 'feat(rill-lang): add capability-based host FFI, world copies for 
   - `runtime_has_no_dictionary_vocabulary`: `arena`/`prelude` expose no `DictSlot`/`DictDesc`/`Value::Dictionary`; a compiled program's runtime image (`CoreProgram`) contains only function/declaration/fragment tables.
   - `runner_and_seat_read_code_and_meta`: `ProgramRunner` runs `main :: IO ()` from `code` and reads `main :: IO t`/exports/params from `meta`; `compile_eval`/`test_eval` remain test-only and are not exported from the product surface.
   - `core_program_is_the_only_lowering_target`: lowering a program produces `CompiledModule` directly; `translate.rs::from_ir` and `backend/interp.rs` are gone (compile-time check), and the full gate runs through the STG machine.
+  - `stg_machine_is_feature_complete`: a fixture matrix covering IO/streams/console, ST/region/escape, STM/forkIO, arrays/buffers, host FFI, dictionary/typeclass, deep folds and wide arrays produces the same observable results through the STG machine as the pre-removal legacy runs (recorded values), with no `#[ignore]`, no deleted suite and no legacy-only path.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
@@ -421,7 +423,15 @@ Run: `cargo test -p rill-lang --features dsp --lib tests::artifact tests::dictio
 `cargo test -p rill-core --lib`
 Compare failing-name sets with `comm -13` against the last green gate artifact (expect empty difference). Verify `rg 'DictSlot|DictDesc|DictGap|\.dicts\b|\.dict_gaps\b' rill-lang/src/backend rill-lang/src/arena.rs rill-lang/src/prelude.rs` is empty for runtime modules, and `rg 'compile_eval|test_eval' rill-lang/src/lib.rs` shows only test-support declarations/uses.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Prove full parity and finish the removal**
+
+Before deleting `backend/interp.rs`, run every suite that currently exercises it through the STG machine (`eval`/`test_eval`/`ProgramRunner`/`TestRunner`) and fix any missing STG feature — no test may be dropped, ignored or left on the legacy path. Concretely, assert/verify:
+  - `ProgramRunner` (`main :: IO t`, captured stdout/stderr, repeated runs/seating, `run_on_stack`), `test_eval`/`compile_eval`, `TestRunner` and `WorldState`/`Vm` keep their observable behavior;
+  - callbacks/continuations (`map`/`filter`/`concatMap`/`modifySTRef`/`atomically`/`orElse`/`runST`/streams), deep folds and wide arrays run on constant native stack;
+  - `forkIO` child-world copy with shared STM, ST region isolation/escape, arrays/buffers, host FFI and dictionary/typeclass behavior match the old executor on the same fixtures (compare results, not just pass counts);
+  - then delete `rill-lang/src/backend/interp.rs`, `rill-lang/src/backend/stg/translate.rs` (`from_ir`) and the mixed `Ir` (and any legacy-only helpers), run `cargo fmt`, the full release gate + `rill-core`, and confirm `rg 'backend::interp|from_ir|struct Ir\b' rill-lang/src` is empty.
+
+- [ ] **Step 6: Commit**
 
 ```bash
 cargo fmt
