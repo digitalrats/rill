@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{Decl, Expr, MatchArm, Module, Param, Pattern};
 use crate::error::{CompileError, Span};
 use crate::ir::{
-    Alt, Atom, BinArith, BuiltinSpec, CmpOp, FragmentIr, Ir, Lit, Op, ParamDef, Rhs, StateLayout,
-    Stmt, Term, UnOp, ValueBlock, ValueBuiltinOp, ValueEffectOp, ValueLayout,
+    Alt, Atom, BinArith, BuiltinSpec, FragmentIr, Ir, Lit, Op, ParamDef, Rhs, StateLayout, Stmt,
+    Term, UnOp, ValueBlock, ValueBuiltinOp, ValueEffectOp, ValueLayout,
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedModule;
@@ -16051,14 +16051,10 @@ impl<'a> Lowerer<'a> {
     /// against `lit_reg`, branching to a fresh pass block on equality and
     /// `else_t` otherwise. Returns the pass block.
     fn emit_literal_test(&mut self, scrutinee_reg: usize, lit_reg: usize, else_t: usize) -> usize {
-        let dst = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(dst),
-            rhs: Rhs::Prim {
-                op: Op::Compare(CmpOp::Eq),
-                args: vec![Atom::Reg(scrutinee_reg), Atom::Reg(lit_reg)],
-            },
-        });
+        // The structural equality test is the `__cmp_eq` leaf registry builtin
+        // applied to the scrutinee and the literal; no dedicated comparison
+        // instruction exists.
+        let dst = self.emit_builtin_apply("__cmp_eq", &[scrutinee_reg, lit_reg], 2);
         let pass_b = self.new_value_block();
         let cur = self.cur_value_block;
         // The comparison produced an ordinary `Bool` SUM value, so the test is

@@ -869,6 +869,23 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
     Some(match symbol {
         ":" => alloc_cons_ctor(vm, args),
         "[]" => alloc_nil_ctor(vm),
+        "__cmp_eq" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "comparison needs two operands".into(),
+                }));
+            };
+            let eq = value_cmp(&vm.heap.arena, a, b) == 0;
+            match vm.heap.arena.alloc(Value::bool(eq)) {
+                Ok(r) => PrimResult::Value(r),
+                Err((_, v)) => {
+                    drop_children(vm, &v);
+                    PrimResult::Fault(Fault::Exhausted {
+                        what: "value arena capacity",
+                    })
+                }
+            }
+        }
         "stdout" => match vm
             .heap
             .arena

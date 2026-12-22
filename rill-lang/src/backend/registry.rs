@@ -462,6 +462,11 @@ const BUILTINS: &[BuiltinMeta] = &[
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {
+        symbol: "__cmp_eq",
+        arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
         symbol: "bufferAdd",
         arity: 2,
         capabilities: Capabilities::Pure,
