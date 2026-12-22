@@ -216,6 +216,8 @@ fn is_pattern_start(tok: &Tok) -> bool {
             | Tok::Wire
             | Tok::LParen
             | Tok::Bang
+            // `~pat` is an irrefutable pattern (Haskell 2010 §3.17).
+            | Tok::Tilde
             // `[]` is a nullary constructor pattern, so it STARTS one
             // (Haskell 2010 §3.7). Without it `f (x : xs) = …; f [] = …` split
             // into two single-equation declarations — each with one arm — and
@@ -566,13 +568,71 @@ impl<'a> Parser<'a> {
     /// ("expected RParen, found Colon"), which is exactly the shape a generated
     /// `Eq` arm for `data [a] = [] | a : [a]` produces.
     fn parse_pattern(&mut self) -> Result<Pattern, CompileError> {
-        let head = self.parse_pattern_atom()?;
-        if self.peek().tok == Tok::Colon {
-            self.bump();
-            let tail = self.parse_pattern()?;
-            return Ok(Pattern::Ctor(":".to_string(), 0, vec![head, tail]));
+        self.parse_pattern_infix(0)
+    }
+
+    /// Pattern-level infix operator parsing (Haskell 2010 §3.17/§4.4.2).
+    /// Handles `:` (the list constructor, `infixr 5`) and user-defined
+    /// constructor operators like `:*:` or `` `Pair` `` with their fixity.
+    fn parse_pattern_infix(&mut self, min_bp: u8) -> Result<Pattern, CompileError> {
+        let mut lhs = self.parse_pattern_atom()?;
+        loop {
+            let Some((op, l_bp, r_bp)) = self.peek_pattern_infix() else {
+                break;
+            };
+            if l_bp < min_bp {
+                break;
+            }
+            self.bump_pattern_op(&op)?;
+            let rhs = self.parse_pattern_infix(r_bp)?;
+            lhs = Pattern::Ctor(op, 0, vec![lhs, rhs]);
         }
-        Ok(head)
+        Ok(lhs)
+    }
+
+    /// The infix CONSTRUCTOR operator at the cursor, as `(spelling, l_bp, r_bp)`.
+    /// Only a constructor operator can appear in a pattern: `:` or a symbol
+    /// starting with `:` (Haskell 2010 §2.4 `consym`), or a backticked
+    /// constructor identifier.
+    fn peek_pattern_infix(&self) -> Option<(String, u8, u8)> {
+        if self.peek().tok == Tok::Backtick {
+            // The constructor name sits BETWEEN the backticks: read it from the
+            // raw stream at `cur()`.
+            let cur = self.cur();
+            let name = match self.toks.get(cur + 1).map(|t| &t.tok) {
+                Some(Tok::Ident(n)) => n.clone(),
+                _ => return None,
+            };
+            let (l, r) = crate::fixity::fixity_of("!").binding_powers();
+            return Some((name, l, r));
+        }
+        let spelling = match &self.peek().tok {
+            Tok::Symbol(s) => s.clone(),
+            Tok::Colon => ":".to_string(),
+            _ => return None,
+        };
+        // Only constructor operators (`consym`: starts with `:`) may appear
+        // in a pattern; `+`, `*` etc. are varsyms and invalid in patterns.
+        if !spelling.starts_with(':') {
+            return None;
+        }
+        let (l, r) = crate::fixity::fixity_of(&spelling).binding_powers();
+        Some((spelling, l, r))
+    }
+
+    fn bump_pattern_op(&mut self, op: &str) -> Result<(), CompileError> {
+        // A backticked operator is consumed as three tokens: backtick, name,
+        // backtick. A symbolic one is a single token.
+        if self.peek().tok == Tok::Backtick {
+            self.bump(); // opening backtick
+            let (name, _) = self.expect_ident()?;
+            debug_assert_eq!(name, op);
+            self.eat(&Tok::Backtick)?;
+            Ok(())
+        } else {
+            self.bump();
+            Ok(())
+        }
     }
 
     fn parse_pattern_atom(&mut self) -> Result<Pattern, CompileError> {
@@ -581,6 +641,49 @@ impl<'a> Parser<'a> {
             Tok::Wire => {
                 self.bump();
                 Ok(Pattern::Wild)
+            }
+            // `~pat` — irrefutable pattern (Haskell 2010 §3.17.2). Always
+            // written attached (like `!pat`).
+            Tok::Tilde => {
+                let next = self.toks.get(self.cur() + 1).map(|x| x.span.start);
+                if next != Some(t.span.end) {
+                    return Err(self.error(
+                        "an irrefutable pattern must be written `~pat` (no space after `~`)",
+                    ));
+                }
+                self.bump();
+                Ok(Pattern::Irrefutable(Box::new(self.parse_pattern_atom()?)))
+            }
+            // A negative literal pattern `-1` / `-1.5` (Haskell 2010 §3.17).
+            Tok::Symbol(s) if s == "-" => {
+                let next = self.toks.get(self.cur() + 1).cloned();
+                match next {
+                    Some(Token {
+                        tok: Tok::Int(v), ..
+                    }) => {
+                        self.bump();
+                        self.bump();
+                        Ok(Pattern::IntegerLit(match v {
+                            crate::ast::IntLit::Small(i) => crate::ast::IntLit::Small(-i),
+                            crate::ast::IntLit::Big(b) => crate::ast::IntLit::from_bigint(-(*b)),
+                        }))
+                    }
+                    Some(Token {
+                        tok: Tok::FractionalLit(v, text),
+                        ..
+                    }) => {
+                        self.bump();
+                        self.bump();
+                        Ok(Pattern::FractionalLit(
+                            Box::new(-v.clone()),
+                            format!("-{text}"),
+                        ))
+                    }
+                    _ => Err(CompileError::Parse {
+                        msg: "expected a numeric literal after `-` in a pattern".into(),
+                        span: t.span,
+                    }),
+                }
             }
             Tok::Int(v) => {
                 let v = v.clone();
@@ -613,12 +716,41 @@ impl<'a> Parser<'a> {
                 let is_ctor = name.chars().next().is_some_and(|c| c.is_uppercase());
                 self.bump();
                 if is_ctor {
+                    // A record pattern `R { f = p, … }` / `R {}` names fields
+                    // by label; the written order is the match order (§3.17.2).
+                    if self.peek().tok == Tok::LBrace {
+                        return self.parse_record_pattern(&name);
+                    }
                     let mut args = Vec::new();
                     while is_pattern_start(&self.peek().tok) {
                         args.push(self.parse_pattern()?);
                     }
                     Ok(Pattern::Ctor(name.to_string(), 0, args))
                 } else {
+                    // `xs@pat` — as-pattern (GHC spelling; adjacency required:
+                    // no whitespace around `@`).
+                    if self.peek().tok == Tok::At {
+                        let at = self.peek().span;
+                        let prev_end = t.span.end;
+                        if at.start != prev_end {
+                            return Err(CompileError::Parse {
+                                msg: "there must be no whitespace before `@` in an as-pattern"
+                                    .into(),
+                                span: at,
+                            });
+                        }
+                        self.bump(); // `@`
+                        let next_start = self.toks.get(self.cur()).map(|x| x.span.start);
+                        if next_start != Some(at.end) {
+                            return Err(CompileError::Parse {
+                                msg: "there must be no whitespace after `@` in an as-pattern"
+                                    .into(),
+                                span: at,
+                            });
+                        }
+                        let inner = self.parse_pattern_atom()?;
+                        return Ok(Pattern::As(name.to_string(), Box::new(inner)));
+                    }
                     Ok(Pattern::Var(name.to_string()))
                 }
             }
@@ -720,11 +852,29 @@ impl<'a> Parser<'a> {
                 self.eat(&Tok::RParen)?;
                 Ok(p)
             }
-            // `[]` — the nullary list constructor (Haskell 2010 §3.7).
+            // `[...]` — a LIST pattern: `[]` is the empty list, `[p1, p2]` is
+            // the right-nested `:` chain `p1 : p2 : []` (Haskell 2010 §3.17).
             Tok::LBracket => {
                 self.bump();
+                if self.peek().tok == Tok::RBracket {
+                    self.bump();
+                    return Ok(Pattern::Ctor("[]".to_string(), 0, Vec::new()));
+                }
+                let mut items = Vec::new();
+                loop {
+                    items.push(self.parse_pattern()?);
+                    if self.peek().tok == Tok::Comma {
+                        self.bump();
+                        continue;
+                    }
+                    break;
+                }
                 self.eat(&Tok::RBracket)?;
-                Ok(Pattern::Ctor("[]".to_string(), 0, Vec::new()))
+                let mut acc = Pattern::Ctor("[]".to_string(), 0, Vec::new());
+                for item in items.into_iter().rev() {
+                    acc = Pattern::Ctor(":".to_string(), 0, vec![item, acc]);
+                }
+                Ok(acc)
             }
             Tok::Bang => {
                 // A bang pattern is always written attached: `!x`, `!Just y`.
@@ -752,15 +902,27 @@ impl<'a> Parser<'a> {
     /// with the `$`-prefixed name the λ binds, which the caller turns into the
     /// `case` the pattern denotes.
     fn parse_lambda_param(&mut self) -> Result<(Param, Option<Pattern>), CompileError> {
-        let starts_pattern = matches!(
-            self.peek().tok,
+        let starts_pattern = match &self.peek().tok {
             Tok::LParen
-                | Tok::LBracket
-                | Tok::Int(_)
-                | Tok::FractionalLit(..)
-                | Tok::Str(_)
-                | Tok::Ch(_)
-        ) || matches!(&self.peek().tok, Tok::Ident(n) if n.chars().next().is_some_and(char::is_uppercase));
+            | Tok::LBracket
+            | Tok::Int(_)
+            | Tok::FractionalLit(..)
+            | Tok::Str(_)
+            | Tok::Ch(_)
+            | Tok::Tilde => true,
+            Tok::Symbol(s) if s == "-" => true,
+            Tok::Bang => is_attached_bang(self.toks, self.cur()),
+            Tok::Ident(n) if n.chars().next().is_some_and(char::is_uppercase) => true,
+            Tok::Ident(_) => {
+                // `xs@pat` is an as-pattern PARAMETER, not a plain variable
+                // followed by a stray `@`.
+                self.toks
+                    .get(self.cur() + 1)
+                    .map(|t| t.tok == Tok::At)
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
         if !starts_pattern {
             let param = self.parse_param()?;
             return Ok((param, None));
@@ -1559,85 +1721,130 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(Pattern::Bang(Box::new(self.parse_apat()?)))
             }
-            Tok::LParen => {
-                self.bump();
-                // `()` — the unit constructor as ONE `apat` (Haskell 2010 §4.4.3.1:
-                // `apat → ( )`). `parse_pattern` already has this arm; `parse_apat`
-                // is the equation/lambda argument path and lacked it, so `f () = e`
-                // and `\(), y) -> …` were rejected with "expected a pattern".
-                if self.peek().tok == Tok::RParen {
-                    self.bump();
-                    return Ok(Pattern::Ctor("()".to_string(), 0, Vec::new()));
-                }
-                let p = self.parse_pattern()?;
-                // `(x, y)` — a TUPLE pattern (Haskell 2010 §3.17.3), the
-                // constructor pattern on the pair type. `f (x, y) = x` and
-                // `\(x, y) -> x` are the equation and lambda spellings of the
-                // same match.
-                if self.peek().tok == Tok::Comma {
-                    let mut items = vec![p];
-                    while self.peek().tok == Tok::Comma {
-                        self.bump();
-                        items.push(self.parse_pattern()?);
-                    }
-                    self.eat(&Tok::RParen)?;
-                    // Each arity is its OWN constructor (Haskell 2010 §6.1.6),
-                    // so `(a, b, c)` is `Tuple3 a b c`, never a nested pair.
-                    let arity = items.len();
-                    if arity > crate::types::ty::TUPLE_MAX_ARITY {
-                        return Err(self.error(&format!(
-                            "a tuple pattern may have at most {} components (Haskell 2010 \
-                             §6.1.6 requires an arity of at least 15 and rill provides no \
-                             constructor above it); this one has {arity}",
-                            crate::types::ty::TUPLE_MAX_ARITY
-                        )));
-                    }
-                    return Ok(Pattern::Ctor(
-                        crate::types::ty::tuple_ctor_name(arity),
-                        0,
-                        items,
+            Tok::Tilde => {
+                let next = self.toks.get(self.cur() + 1).map(|x| x.span.start);
+                if next != Some(t.span.end) {
+                    return Err(self.error(
+                        "an irrefutable pattern must be written `~pat` (no space after `~`)",
                     ));
                 }
-                // `(x : xs)` — the INFIX constructor pattern. GHC treats it as an
-                // ordinary match (`case ds of { : _ xs -> … }`), not sugar.
-                if self.peek().tok == Tok::Colon {
-                    self.bump();
-                    let tail = self.parse_pattern()?;
-                    self.eat(&Tok::RParen)?;
-                    return Ok(Pattern::Ctor(":".to_string(), 0, vec![p, tail]));
-                }
-                self.eat(&Tok::RParen)?;
-                Ok(p)
+                self.bump();
+                Ok(Pattern::Irrefutable(Box::new(self.parse_apat()?)))
             }
-            // `[]` — the nullary list constructor (Haskell 2010 §3.7).
+            Tok::LParen => {
+                // A parenthesized pattern is ONE `apat`; `parse_pattern_atom`
+                // handles unit, tuples, parenthesized operator refs, and
+                // grouping (its inner `parse_pattern` handles infix forms).
+                self.parse_pattern_atom()
+            }
+            // `[]` / `[p1, p2]` — list patterns.
             Tok::LBracket => {
                 self.bump();
+                if self.peek().tok == Tok::RBracket {
+                    self.bump();
+                    return Ok(Pattern::Ctor("[]".to_string(), 0, Vec::new()));
+                }
+                let mut items = Vec::new();
+                loop {
+                    items.push(self.parse_pattern()?);
+                    if self.peek().tok == Tok::Comma {
+                        self.bump();
+                        continue;
+                    }
+                    break;
+                }
                 self.eat(&Tok::RBracket)?;
-                Ok(Pattern::Ctor("[]".to_string(), 0, Vec::new()))
+                let mut acc = Pattern::Ctor("[]".to_string(), 0, Vec::new());
+                for item in items.into_iter().rev() {
+                    acc = Pattern::Ctor(":".to_string(), 0, vec![item, acc]);
+                }
+                Ok(acc)
             }
             Tok::Int(_) | Tok::FractionalLit(..) | Tok::Str(_) | Tok::Ch(_) | Tok::Wire => {
-                self.parse_pattern()
+                self.parse_pattern_atom()
             }
+            Tok::Symbol(s) if s == "-" => self.parse_pattern_atom(),
             Tok::Ident(name) => {
                 // An uppercase name is a CONSTRUCTOR pattern here, and a
                 // constructor's arguments are not part of one atom: `f Just x`
                 // is `f` applied to two patterns. A lowercase name is a
                 // variable — unless it is the boolean alias, which names the
-                // `True`/`False` constructors.
+                // `True`/`False` constructors. `xs@pat` is an as-pattern.
                 let name = ctor_alias(name);
                 let is_ctor = name.chars().next().is_some_and(|c| c.is_uppercase());
-                self.bump();
                 if is_ctor {
-                    Ok(Pattern::Ctor(name.to_string(), 0, Vec::new()))
-                } else {
-                    Ok(Pattern::Var(name.to_string()))
+                    // In an `apat` position a constructor pattern is NULLARY
+                    // unless it is a record pattern (`qcon { fpat }`); a
+                    // constructor WITH arguments must be parenthesized, so
+                    // `f Just x = …` is two arguments (`Just`, `x`), not one.
+                    let name = name.to_string();
+                    self.bump();
+                    if self.peek().tok == Tok::LBrace {
+                        return self.parse_record_pattern(&name);
+                    }
+                    return Ok(Pattern::Ctor(name, 0, Vec::new()));
                 }
+                let name = name.to_string();
+                self.bump();
+                if self.peek().tok == Tok::At {
+                    let at = self.peek().span;
+                    if at.start != t.span.end {
+                        return Err(CompileError::Parse {
+                            msg: "there must be no whitespace before `@` in an as-pattern".into(),
+                            span: at,
+                        });
+                    }
+                    self.bump();
+                    let next_start = self.toks.get(self.cur()).map(|x| x.span.start);
+                    if next_start != Some(at.end) {
+                        return Err(CompileError::Parse {
+                            msg: "there must be no whitespace after `@` in an as-pattern".into(),
+                            span: at,
+                        });
+                    }
+                    let inner = self.parse_apat()?;
+                    return Ok(Pattern::As(name, Box::new(inner)));
+                }
+                Ok(Pattern::Var(name))
             }
             _ => Err(CompileError::Parse {
                 msg: format!("expected a pattern, found {:?}", t.tok),
                 span: t.span,
             }),
         }
+    }
+
+    /// Parse a RECORD pattern after the constructor name, cursor on `{`:
+    /// `R { a = x, b = y }` or `R {}` (Haskell 2010 §3.17.2). The written
+    /// field order is kept — the Report matches fields "in the order they are
+    /// named in the field list".
+    fn parse_record_pattern(&mut self, ctor: &str) -> Result<Pattern, CompileError> {
+        self.eat(&Tok::LBrace)?;
+        let mut fields: Vec<(String, Pattern)> = Vec::new();
+        if self.peek().tok == Tok::RBrace {
+            self.bump();
+            return Ok(Pattern::Record(ctor.to_string(), 0, fields));
+        }
+        loop {
+            let (field, fspan) = self.expect_ident()?;
+            // Record pattern syntax is `f = pat` (Haskell 2010 §3.17.2).
+            self.eat(&Tok::Eq)?;
+            let pat = self.parse_pattern()?;
+            if fields.iter().any(|(n, _)| n == &field) {
+                return Err(CompileError::Parse {
+                    msg: format!("duplicate field `{field}` in `{ctor}` pattern"),
+                    span: fspan,
+                });
+            }
+            fields.push((field, pat));
+            if self.peek().tok == Tok::Comma {
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        self.eat(&Tok::RBrace)?;
+        Ok(Pattern::Record(ctor.to_string(), 0, fields))
     }
 
     /// Whether an equation argument pattern may start here. Adjacency rules
@@ -1647,6 +1854,11 @@ impl<'a> Parser<'a> {
     fn at_equation_arg_start(&self) -> bool {
         match self.peek().tok {
             Tok::Bang => is_attached_bang(self.toks, self.cur()),
+            Tok::Tilde => {
+                // `~pat` as an argument pattern.
+                let next = self.toks.get(self.cur() + 1).map(|x| x.span.start);
+                next == Some(self.peek().span.end)
+            }
             Tok::Ident(_)
             | Tok::Int(_)
             | Tok::FractionalLit(..)
@@ -1882,6 +2094,77 @@ impl<'a> Parser<'a> {
         self.parse_top_def()
     }
 
+    /// Whether the cursor is at an INFIX constructor declaration
+    /// (`data T = Double :*: Double`): a type (with optional type
+    /// application) followed by a `consym` or a backticked identifier.
+    fn is_infix_ctor_decl_start(&self) -> bool {
+        let mut i = self.cur();
+        let skip_type_atom = |toks: &[crate::lexer::Token], mut i: usize| -> usize {
+            // Skip one type atom: a name, or a parenthesized/bracketed group.
+            match toks.get(i).map(|t| &t.tok) {
+                Some(Tok::Ident(_)) => i += 1,
+                Some(Tok::LParen) => {
+                    let mut depth = 0usize;
+                    while i < toks.len() {
+                        match toks[i].tok {
+                            Tok::LParen => depth += 1,
+                            Tok::RParen => {
+                                depth -= 1;
+                                i += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                Some(Tok::LBracket) => {
+                    let mut depth = 0usize;
+                    while i < toks.len() {
+                        match toks[i].tok {
+                            Tok::LBracket => depth += 1,
+                            Tok::RBracket => {
+                                depth -= 1;
+                                i += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                _ => return i,
+            }
+            i
+        };
+        // Skip optional type arguments (type application): keep skipping type
+        // atoms for as long as the next token is not an operator.
+        loop {
+            let next = self.toks.get(i).map(|t| &t.tok);
+            match next {
+                Some(Tok::Ident(_)) | Some(Tok::LParen) | Some(Tok::LBracket) => {
+                    i = skip_type_atom(self.toks, i);
+                }
+                None => return false,
+                _ => break,
+            }
+        }
+        match self.toks.get(i).map(|t| &t.tok) {
+            Some(Tok::Backtick) => {
+                // `Ident` between backticks starts with uppercase (conid).
+                matches!(self.toks.get(i + 1).map(|t| &t.tok), Some(Tok::Ident(n)) if n.chars().next().is_some_and(|c| c.is_uppercase()))
+            }
+            Some(Tok::Symbol(s)) if s.starts_with(':') => true,
+            _ => false,
+        }
+    }
+
     /// `data Name = ...` — product or sum type declaration.
     fn parse_data_def(&mut self) -> Result<Decl, CompileError> {
         let start = self.bump().span.start;
@@ -1908,6 +2191,45 @@ impl<'a> Parser<'a> {
         // 9.10.3). One loop collects them all into the declaration's `ctors`.
         let mut ctors: Vec<crate::ast::Constructor> = Vec::new();
         loop {
+            // INFIX CONSTRUCTOR declaration (Haskell 2010 §4.1.2/§4.2.1):
+            // `data T = Double :*: Double` or `data B = Double `Pair` Double`.
+            // The first token is the LEFT FIELD type, then a consym or a
+            // backticked constructor name, then the RIGHT FIELD type.
+            if self.is_infix_ctor_decl_start() {
+                let left = self.parse_type_single()?;
+                let op = if self.peek().tok == Tok::Backtick {
+                    self.bump();
+                    let (n, _) = self.expect_ident()?;
+                    self.eat(&Tok::Backtick)?;
+                    n
+                } else {
+                    match &self.peek().tok {
+                        Tok::Symbol(s) if s.starts_with(':') => {
+                            let n = s.clone();
+                            self.bump();
+                            n
+                        }
+                        Tok::Colon => {
+                            self.bump();
+                            ":".to_string()
+                        }
+                        _ => {
+                            return Err(self.error("expected an infix constructor operator"));
+                        }
+                    }
+                };
+                let right = self.parse_type_single()?;
+                ctors.push(crate::ast::Constructor {
+                    name: op,
+                    fields: vec![(None, left, false), (None, right, false)],
+                    is_record: false,
+                });
+                if self.peek().tok == Tok::Pipe {
+                    self.bump();
+                    continue;
+                }
+                break;
+            }
             // `()` is a CONSTRUCTOR name, not a pun: Haskell 2010 §3.9 makes the
             // empty tuple the constructor of `data Unit = ()`, and it is that
             // type's only spelling. Every other constructor is an identifier.

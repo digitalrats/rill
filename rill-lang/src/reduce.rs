@@ -21,6 +21,16 @@ pub(crate) fn pattern_vars(p: &Pattern) -> Vec<String> {
                 out.extend(pattern_vars(a));
             }
         }
+        Pattern::Record(_, _, fields) => {
+            for (_, p) in fields {
+                out.extend(pattern_vars(p));
+            }
+        }
+        Pattern::As(name, inner) => {
+            out.push(name.clone());
+            out.extend(pattern_vars(inner));
+        }
+        Pattern::Irrefutable(inner) => out.extend(pattern_vars(inner)),
         Pattern::Bang(inner) => out.extend(pattern_vars(inner)),
         Pattern::UnboxedTuple1(a) => out.extend(pattern_vars(a)),
         Pattern::UnboxedTuple2(a, b) => {
@@ -240,6 +250,11 @@ fn substitute_decl(decl: &Decl, subst: &HashMap<String, Expr>) -> Decl {
 fn pattern_binds(pattern: &crate::ast::Pattern, name: &str) -> bool {
     match pattern {
         crate::ast::Pattern::Var(n) => n == name,
+        crate::ast::Pattern::Record(_, _, fields) => {
+            fields.iter().any(|(_, p)| pattern_binds(p, name))
+        }
+        crate::ast::Pattern::As(n, inner) => n == name || pattern_binds(inner, name),
+        crate::ast::Pattern::Irrefutable(inner) => pattern_binds(inner, name),
         crate::ast::Pattern::Bang(inner) => pattern_binds(inner, name),
         crate::ast::Pattern::Ctor(_, _, args) => args.iter().any(|a| pattern_binds(a, name)),
         crate::ast::Pattern::UnboxedTuple1(a) => pattern_binds(a, name),

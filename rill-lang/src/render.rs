@@ -928,6 +928,25 @@ fn render_pattern(p: &Pattern, buf: &mut String) {
                 render_pattern_nested(a, buf);
             }
         }
+        Pattern::Record(ctor, _, fields) => {
+            write!(buf, "{ctor} {{").ok();
+            for (i, (f, p)) in fields.iter().enumerate() {
+                if i > 0 {
+                    write!(buf, ", ").ok();
+                }
+                write!(buf, "{f} = ").ok();
+                render_pattern(p, buf);
+            }
+            write!(buf, "}}").ok();
+        }
+        Pattern::As(name, inner) => {
+            write!(buf, "{name}@").ok();
+            render_pattern_nested(inner, buf);
+        }
+        Pattern::Irrefutable(inner) => {
+            write!(buf, "~").ok();
+            render_pattern_nested(inner, buf);
+        }
         Pattern::Bang(inner) => {
             write!(buf, "!").ok();
             render_pattern_nested(inner, buf);

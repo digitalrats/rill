@@ -226,6 +226,19 @@ pub enum Pattern {
     /// `data Bool = False | True`, so this is the ONLY pattern form a boolean
     /// match uses — there is no separate boolean-literal pattern.
     Ctor(String, crate::types::ty::ModuleId, Vec<Pattern>),
+    /// Record (labeled-field) pattern `R { a = x, b = y }` / `R {}`. The
+    /// fields are matched in WRITTEN order (Haskell 2010 §3.17.2); an unnamed
+    /// field is `Wild`. Desugared to a constructor pattern once the declaration
+    /// is known.
+    Record(String, crate::types::ty::ModuleId, Vec<(String, Pattern)>),
+    /// As-pattern `var@apat` (GHC's terminology, Haskell 2010 §3.17): binds
+    /// `var` to the value the inner `apat` matches, with the SAME strictness as
+    /// the inner pattern. No whitespace is allowed around `@` (§3.17.2).
+    As(String, Box<Pattern>),
+    /// Irrefutable (lazy) pattern `~pat`: matches without evaluating the
+    /// scrutinee; a variable bound inside is matched lazily when used
+    /// (Haskell 2010 §3.17.2).
+    Irrefutable(Box<Pattern>),
     /// Bang pattern `!pat` — force the matched value to WHNF before matching
     /// the inner pattern (GHC-style extension; no deep strictness).
     Bang(Box<Pattern>),
@@ -259,6 +272,16 @@ impl Pattern {
                     a.adopt(id);
                 }
             }
+            Pattern::Record(_, owner, fields) => {
+                if *owner == ModuleId::default() {
+                    *owner = id;
+                }
+                for (_, p) in fields.iter_mut() {
+                    p.adopt(id);
+                }
+            }
+            Pattern::As(_, inner) => inner.adopt(id),
+            Pattern::Irrefutable(inner) => inner.adopt(id),
             Pattern::Bang(inner) => inner.adopt(id),
             Pattern::UnboxedTuple1(a) => a.adopt(id),
             Pattern::UnboxedTuple2(a, b) => {
@@ -284,6 +307,20 @@ impl Pattern {
     pub fn strip_bang(&self) -> &Pattern {
         match self {
             Pattern::Bang(inner) => inner.strip_bang(),
+            other => other,
+        }
+    }
+
+    /// The CONSTRUCTOR SHAPE of this pattern, looking through wrappers that do
+    /// not change which constructor (if any) it tests: bang markers, as-patterns
+    /// and irrefutable patterns. Used by STATIC analyses (exhaustiveness, sum
+    /// derivation, pattern variable collection) that ask "what does this pattern
+    /// match?", not "what does it force?".
+    pub fn shape(&self) -> &Pattern {
+        match self {
+            Pattern::Bang(inner) => inner.shape(),
+            Pattern::As(_, inner) => inner.shape(),
+            Pattern::Irrefutable(inner) => inner.shape(),
             other => other,
         }
     }

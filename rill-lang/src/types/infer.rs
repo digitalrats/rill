@@ -9422,6 +9422,47 @@ fn bind_pattern(
             Ok(())
         }
         Pattern::Wild => Ok(()),
+        Pattern::Record(ctor, _, fields) => {
+            // Resolve the record pattern against the declaration: each written
+            // field must exist on the constructor and be checked at its
+            // declared field type. Desugares to matching the named fields in
+            // written order.
+            let ty_name = ctx
+                .env
+                .type_of_ctor(ctor, ctx.module)
+                .unwrap_or_else(|| ctor.to_string());
+            let cs = ctx
+                .env
+                .data_of_owned(&ty_name, ctx.module)
+                .and_then(|i| i.constructor(ctor))
+                .map(|c| c.fields.clone());
+            let Some(ctor_fields) = cs else {
+                return Err(CompileError::Type {
+                    msg: format!("`{ctor}` is not a constructor, so it has no fields"),
+                    span: arm_span,
+                });
+            };
+            for (fname, pat) in fields {
+                let Some(fi) = ctor_fields
+                    .iter()
+                    .position(|f| f.name.as_deref() == Some(fname.as_str()))
+                else {
+                    return Err(CompileError::Type {
+                        msg: format!("no field `{fname}` in `{ctor}`"),
+                        span: arm_span,
+                    });
+                };
+                let fty = &ctor_fields[fi].ty;
+                bind_pattern(ctx, pat, fty, fallback_sum, arm_span)?;
+            }
+            Ok(())
+        }
+        Pattern::As(name, inner) => {
+            ctx.locals
+                .insert(name.clone(), ArrowTy::value_channel(vty.clone()));
+            bind_pattern(ctx, inner, vty, fallback_sum, arm_span)
+        }
+        Pattern::Irrefutable(inner) => bind_pattern(ctx, inner, vty, fallback_sum, arm_span),
         Pattern::Ctor(name, owner, args) => {
             // A NEWTYPE constructor is not a sum constructor: `newtype N = P`
             // has exactly one constructor, so matching it is an unconditional
@@ -9733,6 +9774,43 @@ fn check_scalar_pattern(
             Ok(())
         }
         Pattern::Wild => Ok(()),
+        Pattern::Record(ctor, _, fields) => {
+            let ty_name = ctx
+                .env
+                .type_of_ctor(ctor, ctx.module)
+                .unwrap_or_else(|| ctor.to_string());
+            let cs = ctx
+                .env
+                .data_of_owned(&ty_name, ctx.module)
+                .and_then(|i| i.constructor(ctor))
+                .map(|c| c.fields.clone());
+            let Some(ctor_fields) = cs else {
+                return Err(CompileError::Type {
+                    msg: format!("`{ctor}` is not a constructor, so it has no fields"),
+                    span: arm_span,
+                });
+            };
+            for (fname, pat) in fields {
+                let Some(fi) = ctor_fields
+                    .iter()
+                    .position(|f| f.name.as_deref() == Some(fname.as_str()))
+                else {
+                    return Err(CompileError::Type {
+                        msg: format!("no field `{fname}` in `{ctor}`"),
+                        span: arm_span,
+                    });
+                };
+                let fty = &ctor_fields[fi].ty;
+                check_scalar_pattern(ctx, pat, fty, arm_span)?;
+            }
+            Ok(())
+        }
+        Pattern::As(name, inner) => {
+            ctx.locals
+                .insert(name.clone(), ArrowTy::value_channel(scrutinee_vty.clone()));
+            check_scalar_pattern(ctx, inner, scrutinee_vty, arm_span)
+        }
+        Pattern::Irrefutable(inner) => check_scalar_pattern(ctx, inner, scrutinee_vty, arm_span),
         Pattern::IntegerLit(_) => {
             // An integer PATTERN literal is the same `fromInteger` leaf its
             // scrutinee has: `f :: Double -> Double; f 2 = …` is well typed in
@@ -9847,7 +9925,7 @@ fn check_exhaustive_scalar(
 ) -> Result<(), CompileError> {
     let has_wild = arms.iter().any(|a| {
         (!arm_is_guarded(a) || arm_ends_unconditionally(a))
-            && matches!(a.pattern.strip_bang(), Pattern::Wild | Pattern::Var(_))
+            && matches!(a.pattern.shape(), Pattern::Wild | Pattern::Var(_))
     });
     if has_wild || totality_is_dynamic(ctx.mode) {
         return Ok(());
@@ -9857,7 +9935,7 @@ fn check_exhaustive_scalar(
     // every value of the tuple type.
     let has_total_tuple = arms.iter().any(|a| {
         (!arm_is_guarded(a) || arm_ends_unconditionally(a))
-            && match a.pattern.strip_bang() {
+            && match a.pattern.shape() {
                 Pattern::UnboxedTuple1(a) => pattern_is_irrefutable(a),
                 Pattern::UnboxedTuple2(a, b) => {
                     pattern_is_irrefutable(a) && pattern_is_irrefutable(b)
@@ -9882,7 +9960,7 @@ fn check_exhaustive_scalar(
 /// Whether a pattern matches every value of its type (wildcard, variable, or
 /// an unboxed tuple of irrefutable components).
 fn pattern_is_irrefutable(p: &Pattern) -> bool {
-    match p.strip_bang() {
+    match p.shape() {
         Pattern::Wild | Pattern::Var(_) => true,
         Pattern::UnboxedTuple1(a) => pattern_is_irrefutable(a),
         Pattern::UnboxedTuple2(a, b) => pattern_is_irrefutable(a) && pattern_is_irrefutable(b),
@@ -9929,7 +10007,7 @@ fn check_exhaustive_sum(
     // they belong to when the name is shadowed.
     let mentioned: Vec<&str> = arms
         .iter()
-        .filter_map(|a| match a.pattern.strip_bang() {
+        .filter_map(|a| match a.pattern.shape() {
             Pattern::Ctor(n, _, _) => Some(n.as_str()),
             _ => None,
         })
@@ -9957,7 +10035,7 @@ fn check_exhaustive_sum(
         if arm_is_guarded(a) && !arm_ends_unconditionally(a) {
             continue;
         }
-        match a.pattern.strip_bang() {
+        match a.pattern.shape() {
             Pattern::Ctor(name, _, _) => {
                 covered.insert(name.as_str());
             }
@@ -11043,31 +11121,30 @@ fn infer_expr_expected(
             // declared data shapes), so the pre-expected type is the wrapper. This
             // is what lets an unsigned `f (Hz q) = …` infer its scrutinee
             // instead of failing before the Newtype arm can run.
-            let pre_newtype: Option<ValueTy> =
-                arms.iter().find_map(|a| match a.pattern.strip_bang() {
-                    Pattern::Ctor(name, _, _) if ctx.env.newtype_of_ctor(name).is_some() => {
-                        // The wrapper applied to FRESH variables: a parameterised
-                        // newtype (`Box a`) must unify with any payload, not only
-                        // with the monomorphic `Box`.
-                        let wrapper = ctx.env.newtype_of_ctor(name).unwrap().to_string();
-                        let arity = ctx.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
-                        let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
-                        Some(ValueTy::Con(
-                            ctx.env.intern(&wrapper),
-                            ctx.env.tycon_owner_in(&wrapper, ctx.module),
-                            args,
-                        ))
-                    }
-                    _ => None,
-                });
+            let pre_newtype: Option<ValueTy> = arms.iter().find_map(|a| match a.pattern.shape() {
+                Pattern::Ctor(name, _, _) if ctx.env.newtype_of_ctor(name).is_some() => {
+                    // The wrapper applied to FRESH variables: a parameterised
+                    // newtype (`Box a`) must unify with any payload, not only
+                    // with the monomorphic `Box`.
+                    let wrapper = ctx.env.newtype_of_ctor(name).unwrap().to_string();
+                    let arity = ctx.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
+                    let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
+                    Some(ValueTy::Con(
+                        ctx.env.intern(&wrapper),
+                        ctx.env.tycon_owner_in(&wrapper, ctx.module),
+                        args,
+                    ))
+                }
+                _ => None,
+            });
             let pre_sum: Option<String> = if arms
                 .iter()
-                .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)))
+                .any(|a| matches!(a.pattern.shape(), Pattern::Ctor(_, _, _)))
             {
                 let mut candidates: Option<Vec<String>> = None;
                 let mut ok = true;
                 for a in arms {
-                    if let Pattern::Ctor(name, _, _) = a.pattern.strip_bang() {
+                    if let Pattern::Ctor(name, _, _) = a.pattern.shape() {
                         // A newtype constructor is not a sum constructor; it
                         // must not disqualify the sum candidate set.
                         if ctx.env.newtype_of_ctor(name).is_some() {
@@ -11123,7 +11200,7 @@ fn infer_expr_expected(
                         // THE SUM'S OWN DECLARATION, not the reader's scope
                         // (`ctx.m()` is the module typing). A wrong 0 here pads
                         // NOTHING and leaves `Con(Tuple2, [])` — measured.
-                        let owner = arms.iter().find_map(|a| match a.pattern.strip_bang() {
+                        let owner = arms.iter().find_map(|a| match a.pattern.shape() {
                             Pattern::Ctor(_, o, _)
                                 if *o != crate::types::ty::ModuleId::default() =>
                             {
@@ -11132,7 +11209,7 @@ fn infer_expr_expected(
                             _ => None,
                         });
                         let arity = owner
-                            .zip(arms.iter().find_map(|a| match a.pattern.strip_bang() {
+                            .zip(arms.iter().find_map(|a| match a.pattern.shape() {
                                 Pattern::Ctor(c, _, _) => Some(c.as_str()),
                                 _ => None,
                             }))
@@ -11233,7 +11310,7 @@ fn infer_expr_expected(
                 ValueTy::Var(_) => {
                     let mut found: Option<ValueTy> = None;
                     for a in arms {
-                        if let Pattern::Ctor(name, _, _) = a.pattern.strip_bang() {
+                        if let Pattern::Ctor(name, _, _) = a.pattern.shape() {
                             if let Some(wrapper) =
                                 ctx.env.newtype_of_ctor(name).map(|w| w.to_string())
                             {
@@ -11276,12 +11353,12 @@ fn infer_expr_expected(
             // not fall through to the sum resolver, whose `data_types` scan
             // cannot see a newtype and would report it as unknown.
             let has_newtype_arm = arms.iter().any(|a| {
-                matches!(a.pattern.strip_bang(), Pattern::Ctor(n, _, _) if ctx.env.newtype_of_ctor(n).is_some())
+                matches!(a.pattern.shape(), Pattern::Ctor(n, _, _) if ctx.env.newtype_of_ctor(n).is_some())
             });
             if !has_newtype_arm
                 && arms
                     .iter()
-                    .any(|a| matches!(a.pattern.strip_bang(), Pattern::Ctor(_, _, _)))
+                    .any(|a| matches!(a.pattern.shape(), Pattern::Ctor(_, _, _)))
             {
                 // A constructor pattern requires a sum scrutinee. Derive the
                 // sum name from the scrutinee, else from the constructor
@@ -11293,7 +11370,7 @@ fn infer_expr_expected(
                     None => {
                         let mut candidates: Option<Vec<String>> = None;
                         for a in arms {
-                            if let Pattern::Ctor(name, _, _) = a.pattern.strip_bang() {
+                            if let Pattern::Ctor(name, _, _) = a.pattern.shape() {
                                 // The CANDIDATE SET is names only: this walk asks which
                                 // sums could the arm belong to, so the declaring module
                                 // is not part of the question here.

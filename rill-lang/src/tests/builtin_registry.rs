@@ -425,3 +425,28 @@ fn unknown_builtin_symbol_faults_cleanly() {
         other => panic!("expected a clean user fault naming `__nope`, got {other:?}"),
     }
 }
+
+/// A literal pattern is a call of the `Eq` class method: Haskell 2010 §3.17.2
+/// defines `f 2 = …` as `f x = if x == 2 then … else …`, so lowering emits
+/// the `__eq_*` builtin fragment through the ordinary method path and has no
+/// dedicated comparison instruction.
+#[test]
+fn literal_patterns_compare_through_eq_method() {
+    let ir = legacy_ir("f 2 = 1.0; f _ = 2.0", "f 2");
+    assert!(
+        ir.fragments
+            .iter()
+            .any(|f| f.builtin_symbol() == Some("__eq_integer")),
+        "the numeric literal pattern must call `Eq Integer`'s `(==)` (`__eq_integer`), got {:?}",
+        ir.fragments
+            .iter()
+            .filter_map(|f| f.builtin_symbol())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !program_ops(&ir)
+            .iter()
+            .any(|op| matches!(op, crate::ir::Op::Compare(_))),
+        "no dedicated comparison op may remain for a literal pattern"
+    );
+}

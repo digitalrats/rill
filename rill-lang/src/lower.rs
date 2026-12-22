@@ -3345,8 +3345,8 @@ impl<'a> Lowerer<'a> {
                     None => None,
                 });
                 let (scrutinee_reg, scrutinee_vty) = match &scrutinee_expected {
-                    Some(se) => self.lower_value_expected(scrutinee, Some(se))?,
-                    None => self.lower_value(scrutinee)?,
+                    Some(se) => self.lower_lazy_arg_with_ty(scrutinee, Some(se))?,
+                    None => self.lower_lazy_arg_with_ty(scrutinee, None)?,
                 };
                 // A NEWTYPE match is IRREFUTABLE: the type has exactly one
                 // constructor and that constructor has NO runtime node (GHC
@@ -3575,14 +3575,19 @@ impl<'a> Lowerer<'a> {
                         // patterns (plus Var/Wild arms) in one pass; a
                         // nested-pattern arm needs recursive runtime payload
                         // extraction, so it is routed to runtime dispatch.
-                        let statically_lowerable =
-                            arms.iter().all(|arm| match arm.pattern.strip_bang() {
+                        let statically_lowerable = arms.iter().all(|arm| {
+                            match &arm.pattern {
                                 Pattern::Ctor(_, _, args) => args.iter().all(|a| {
                                     matches!(a.strip_bang(), Pattern::Var(_) | Pattern::Wild)
                                 }),
                                 Pattern::Var(_) | Pattern::Wild => true,
-                                _ => true,
-                            });
+                                // Wrapped/shape patterns (as, irrefutable,
+                                // record) and literal patterns go through the
+                                // runtime dispatch so the wrappers' semantics
+                                // are honoured.
+                                _ => false,
+                            }
+                        });
                         if statically_lowerable {
                             let static_sum = sum_name
                                 .as_ref()
@@ -3612,21 +3617,12 @@ impl<'a> Lowerer<'a> {
                 // no constructor and fell through to the non-exhaustive latch.
                 // The static fast path above matched a syntactically known
                 // constructor and needs no force.
-                // Force unconditionally: a force of a value that is not a thunk
-                // is a no-op, so asking the mode here bought nothing and hid the
-                // fact that a Strict `let` can also produce a value the block
-                // term must see in WHNF (OD-1 made `let` bind through a register).
-                let scrutinee_reg = {
-                    let forced = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(forced),
-                        rhs: Rhs::Prim {
-                            op: Op::Demand,
-                            args: vec![Atom::Reg(scrutinee_reg)],
-                        },
-                    });
-                    forced
-                };
+                // Do NOT force the scrutinee here (Haskell 2010 §3.17.2): a
+                // variable, wildcard, irrefutable or newtype pattern matches
+                // without evaluating it. Each REFUTABLE test forces the
+                // scrutinee itself (a constructor tag test, or the `Eq` call a
+                // literal pattern performs), so `case (error "boom") of { x ->
+                // 1.0 }` is 1.0.
                 let scrutinee_block = self.cur_value_block;
                 let out = self.fresh_value_reg();
                 let join = self.new_value_block();
@@ -16091,7 +16087,190 @@ impl<'a> Lowerer<'a> {
             }
             // `strip_bang` removed every marker before this match.
             Pattern::Bang(_) => unreachable!("bang markers are stripped before the pattern test"),
+            Pattern::As(name, inner) => {
+                // Bind the alias to the scrutinee value, then match the inner
+                // pattern with the SAME strictness (the inner pattern decides
+                // whether the scrutinee is forced).
+                let local = if field == usize::MAX {
+                    Local::Reg(scrutinee_reg)
+                } else {
+                    Local::Proj {
+                        base: scrutinee_reg,
+                        field,
+                    }
+                };
+                self.value_locals
+                    .last_mut()
+                    .unwrap()
+                    .insert(name.clone(), (local, vty.clone()));
+                self.lower_pattern_test(inner, scrutinee_reg, vty, top_args, else_t, span, field)
+            }
+            // `~pat` is irrefutable: it never fails and never forces the
+            // scrutinee. Its bound variables are matched lazily when used —
+            // modelled by a thunk fragment that runs the match on demand.
+            Pattern::Irrefutable(inner) => {
+                self.lower_irrefutable_bind(inner, scrutinee_reg, vty, span)
+            }
+            Pattern::Record(ctor, _, fields) => self.lower_record_pattern_test(
+                ctor,
+                fields,
+                scrutinee_reg,
+                vty,
+                top_args,
+                else_t,
+                span,
+            ),
         }
+    }
+
+    /// Bind every variable of an irrefutable pattern `~pat` to a lazily
+    /// evaluated projection: the variable's value is a thunk that, when forced,
+    /// matches `pat` against the scrutinee and projects the bound field.
+    /// Matching never fails at the binding site (Haskell 2010 §3.17.2).
+    fn lower_irrefutable_bind(
+        &mut self,
+        pattern: &Pattern,
+        scrutinee_reg: usize,
+        vty: &ValueTy,
+        span: Span,
+    ) -> Result<usize, CompileError> {
+        // Lower `case scrut of { pat -> v }` inside a thunk fragment for each
+        // bound variable: forcing the variable performs the match and yields
+        // the field; a failed match faults at that point.
+        let vars = crate::reduce::pattern_vars(pattern);
+        if vars.is_empty() {
+            return Ok(self.cur_value_block);
+        }
+        for var in vars {
+            // Build a synthetic lambda binding the scrutinee as a fresh name,
+            // then a match extracting `var`.
+            let scrut_name = format!("$lazy{}", self.fresh_value_reg());
+            let scrut_ref = Expr::Ref(scrut_name.clone(), self.module, span);
+            let body = Expr::Match {
+                scrutinee: Box::new(scrut_ref),
+                arms: vec![MatchArm {
+                    pattern: pattern.clone(),
+                    guards: vec![(None, Expr::Ref(var.clone(), self.module, span))],
+                    span,
+                }],
+                span,
+            };
+            let lam = Expr::Lambda {
+                param: Box::new(Param {
+                    name: scrut_name,
+                    span,
+                    bang: false,
+                }),
+                body: Box::new(body),
+                span,
+            };
+            let (closure_reg, _) = self.lower_value(&lam)?;
+            let dst = self.fresh_value_reg();
+            self.emit_call_one(dst, closure_reg, Some(scrutinee_reg));
+            self.value_locals
+                .last_mut()
+                .unwrap()
+                .insert(var, (Local::Reg(dst), vty.clone()));
+        }
+        Ok(self.cur_value_block)
+    }
+
+    /// Match a record pattern `R { a = x, b = y }` in WRITTEN field order
+    /// (Haskell 2010 §3.17.2): fields not named in the pattern are ignored.
+    fn lower_record_pattern_test(
+        &mut self,
+        ctor: &str,
+        fields: &[(String, Pattern)],
+        scrutinee_reg: usize,
+        vty: &ValueTy,
+        top_args: &[ValueTy],
+        else_t: usize,
+        span: Span,
+    ) -> Result<usize, CompileError> {
+        // A record pattern is a constructor pattern with its fields matched by
+        // NAME in written order. Resolve the constructor's declared field
+        // order and reorder the written patterns into a positional constructor
+        // pattern in WRITTEN order: match the constructor tag once, then test
+        // each named field in turn.
+        let (sum_name, ctor_idx, payload) =
+            self.sum_ctor(ctor).ok_or_else(|| CompileError::Type {
+                msg: format!("unknown constructor `{ctor}`"),
+                span,
+            })?;
+        let is_builtin = self.m().type_ctor_arity(&sum_name).is_some();
+        let scrutinee_args: Vec<ValueTy> = match vty {
+            ValueTy::Con(_, _, args) if !args.is_empty() => args.clone(),
+            _ => top_args.to_vec(),
+        };
+        let scrutinee_reg = {
+            let forced = self.fresh_value_reg();
+            self.emit_value(Stmt::Let {
+                dst: Some(forced),
+                rhs: Rhs::Prim {
+                    op: Op::Demand,
+                    args: vec![Atom::Reg(scrutinee_reg)],
+                },
+            });
+            forced
+        };
+        let bind_b = self.new_value_block();
+        let cur = self.cur_value_block;
+        self.set_value_term(
+            cur,
+            Term::Case {
+                scrut: Atom::Reg(scrutinee_reg),
+                alts: vec![
+                    Alt {
+                        tag: Some(ctor_idx as u32),
+                        target: bind_b,
+                    },
+                    Alt {
+                        tag: None,
+                        target: else_t,
+                    },
+                ],
+            },
+        );
+        self.cur_value_block = bind_b;
+        let ctor_fields = self
+            .data_of(&sum_name)
+            .and_then(|i| i.constructors().get(ctor_idx))
+            .map(|c| c.fields.clone())
+            .unwrap_or_default();
+        let mut pass = self.cur_value_block;
+        for (fname, pat) in fields {
+            let idx = ctor_fields
+                .iter()
+                .position(|f| f.name.as_deref() == Some(fname.as_str()))
+                .ok_or_else(|| CompileError::Type {
+                    msg: format!("no field `{fname}` in `{ctor}`"),
+                    span,
+                })?;
+            let raw = payload
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| ValueTy::double_ty(&self.env));
+            let pty = if is_builtin {
+                placeholders_resolved(raw, &scrutinee_args)
+            } else {
+                raw
+            };
+            let sub_args: Vec<ValueTy> = match &pty {
+                ValueTy::Con(_, _, a) => a.clone(),
+                _ => Vec::new(),
+            };
+            let field_reg = self.fresh_value_reg();
+            self.emit_value(Stmt::Let {
+                dst: Some(field_reg),
+                rhs: Rhs::Prim {
+                    op: Op::Project(idx),
+                    args: vec![Atom::Reg(scrutinee_reg)],
+                },
+            });
+            pass =
+                self.lower_pattern_test(pat, field_reg, &pty, &sub_args, else_t, span, usize::MAX)?;
+        }
+        Ok(pass)
     }
 
     /// The single newtype arm of an IRREFUTABLE match, if this match is one.

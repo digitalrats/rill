@@ -258,6 +258,16 @@ fn collect_bound_vars(p: &Pattern, out: &mut Vec<String>) {
                 collect_bound_vars(p, out);
             }
         }
+        Pattern::Record(_, _, fields) => {
+            for (_, p) in fields {
+                collect_bound_vars(p, out);
+            }
+        }
+        Pattern::As(name, inner) => {
+            out.push(name.clone());
+            collect_bound_vars(inner, out);
+        }
+        Pattern::Irrefutable(inner) => collect_bound_vars(inner, out),
         Pattern::Bang(inner) => collect_bound_vars(inner, out),
         Pattern::UnboxedTuple1(a) => collect_bound_vars(a, out),
         Pattern::UnboxedTuple2(a, b) => {
@@ -745,7 +755,9 @@ fn all_variable_patterns(patterns: &[Pattern]) -> bool {
 fn is_variable_pattern(p: &Pattern) -> bool {
     match p {
         Pattern::Wild | Pattern::Var(_) => true,
-        Pattern::Bang(inner) => matches!(inner.as_ref(), Pattern::Wild | Pattern::Var(_)),
+        Pattern::Bang(inner) => is_variable_pattern(inner),
+        Pattern::As(_, inner) => is_variable_pattern(inner),
+        Pattern::Irrefutable(inner) => is_variable_pattern(inner),
         _ => false,
     }
 }

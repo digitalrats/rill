@@ -185,6 +185,8 @@ mod one_result_one_arity;
 mod operator_syntax;
 #[path = "param_seed.rs"]
 mod param_seed;
+#[path = "pattern_matching_conformance.rs"]
+mod pattern_matching_conformance;
 mod pattern_typing;
 #[path = "prelude_shadowing.rs"]
 mod prelude_shadowing;
