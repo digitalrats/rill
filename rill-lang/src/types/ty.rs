@@ -3706,6 +3706,13 @@ instance Ord (FixedBuffer a) where {
 --  without special-casing surface syntax.
 otherwise = True;
 
+--  `undefined :: a` (§9.1): an ordinary binding of the polymorphic bottom, so
+--  `case undefined of { x -> 1.0 }` is a value and `(undefined :: Double)`
+--  faults when demanded. Written as `error` so it is the same bottom as
+--  `error "Prelude.undefined"` (GHC 9.10.3).
+undefined :: a;
+undefined = error "Prelude.undefined";
+
 --  `not :: Bool -> Bool` (§9.1): an ordinary Prelude definition over the
 --  constructors, no primitive instruction. Its equations flip the constructor.
 not :: Bool -> Bool;

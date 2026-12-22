@@ -246,7 +246,9 @@ fn irrefutable_patterns_are_lazy_until_a_bound_variable_is_used() {
     assert_float("", r#"case (error "boom") of { ~(Just x) -> 1.0 }"#, 1.0);
     assert_float("", "case Nothing of { ~(Just x) -> 1.0 }", 1.0);
     assert_faults("", "case Nothing of { ~(Just x) -> x }");
-    assert_float("", r#"(\(~(x, y) -> 5.0)) (error "boom")"#, 5.0);
+    // `~pat` is a `pat`, not an `apat`: a λ parameter needs parentheses around
+    // it (GHC 9.10.3 rejects `\(~(x, y) -> 5.0)` with a parse error).
+    assert_float("", r#"(\( ~(x, y)) -> 5.0) (error "boom")"#, 5.0);
     assert_float(r#"f ~(x, y) = 5.0;"#, r#"f (error "boom")"#, 5.0);
     assert_float("", "case Just (1.0, 2.0) of { ~(Just (x, y)) -> x }", 1.0);
 }
@@ -316,18 +318,11 @@ fn record_patterns_test_fields_in_written_order() {
     let decls = "data R = R { ra :: Double, rb :: Double }; \
                  f R { rb = 2.0, ra = 1.0 } = 1.0; f _ = 0.0;";
     // `ra` is 1.0 and matches; `rb` is bottom and is tested second -> fault.
-    assert_faults(
-        &format!(r#"{decls} f (R {{ ra = 1.0, rb = error "boom" }})"#),
-        "",
-    );
+    assert_faults(decls, r#"f (R { ra = 1.0, rb = error "boom" })"#);
     let decls2 = "data R = R { ra :: Double, rb :: Double }; \
                   f R { ra = 1.0, rb = 2.0 } = 1.0; f _ = 0.0;";
     // `ra` is 0.0 so the first test fails before `rb` (bottom) is demanded.
-    assert_float(
-        &format!(r#"{decls2} f (R {{ ra = 0.0, rb = error "boom" }})"#),
-        "",
-        0.0,
-    );
+    assert_float(decls2, r#"f (R { ra = 0.0, rb = error "boom" })"#, 0.0);
 }
 
 #[test]
