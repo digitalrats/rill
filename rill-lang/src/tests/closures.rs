@@ -188,16 +188,18 @@ fn a_thunk_of_bottom_faults_once() {
     // ONE shared thunk rather than in two independent `error` calls. MEASURED
     // on GHC 9.10.3 there is a single `error` call in the Core.
     let ir = ir_of("module Test where main = let v = error \"boom\" in v + v");
+    let fault_frag = ir
+        .fragments
+        .iter()
+        .position(|f| f.builtin_symbol() == Some("__fault"))
+        .expect("`error` lowers to a closure over the `__fault` builtin fragment");
     let faults = ir_count(&ir, |i| {
         matches!(
             i,
             crate::ir::Stmt::Let {
-                rhs: crate::ir::Rhs::Prim {
-                    op: crate::ir::Op::Fault,
-                    ..
-                },
+                rhs: crate::ir::Rhs::Closure { fragment, .. },
                 ..
-            }
+            } if *fragment as usize == fault_frag
         )
     });
     assert_eq!(

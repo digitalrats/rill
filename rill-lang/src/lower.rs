@@ -1644,95 +1644,6 @@ impl<'a> Lowerer<'a> {
     /// would ask the runtime for an n-ary call it cannot make — and, with the
     /// fragments now curried, it would also bind fewer arguments than registers
     /// were reserved for.
-    /// Build the fragment for a PARTIALLY APPLIED primitive.
-    ///
-    /// The same shape `apply_partial` gives a partially applied function, and
-    /// for the same reason: GHC represents `part = add2 1` as
-    /// `part = \r [b] + a b` — ONE parameter on the entry, the applied argument
-    /// in the closure context. Measured with `-ddump-stg-final`.
-    ///
-    /// `map f` therefore becomes `\r [xs] apply(map, f, xs)`, NOT a callable
-    /// carrying a growing argument record. That distinction is what removes the
-    /// need for a partial `BuiltinCallable`: a fragment suspends, forces and
-    /// executes through paths that already exist.
-    ///
-    /// `applied` counts the arguments that went into the closure context;
-    /// `remaining_arity` is how many the entry still takes (always >= 1: an
-    /// application that leaves nothing to apply is a full call, not a partial
-    /// one).
-    fn apply_partial_builtin(
-        &mut self,
-        op: crate::arena::PrimOp,
-        applied: usize,
-        remaining_arity: usize,
-        span: Span,
-    ) -> Result<usize, CompileError> {
-        let saved_blocks = std::mem::take(&mut self.value_blocks);
-        let saved_cur = self.cur_value_block;
-        self.cur_value_block = self.new_value_block();
-        let saved_next = self.next_value_reg;
-        let saved_locals = std::mem::take(&mut self.value_locals);
-        let saved_captures = std::mem::take(&mut self.fragment_captures);
-
-        // Entry registers `0..remaining_arity` are the parameters the caller
-        // will still supply; the temporaries follow.
-        let callee = remaining_arity;
-        let arg0 = remaining_arity + 1;
-        let call_dst = remaining_arity + 1 + applied;
-        self.next_value_reg = call_dst + 1;
-
-        self.emit_value(Stmt::Let {
-            dst: Some(callee),
-            rhs: Rhs::Prim {
-                op: Op::CreateBuiltinCallable(op),
-                args: vec![],
-            },
-        });
-        // The already-applied arguments come from the closure context. Capture 0
-        // is the MESSAGE slot the env record starts with, so the applied
-        // arguments are at 1..
-        for i in 0..applied {
-            self.emit_value(Stmt::Let {
-                dst: Some(arg0 + i),
-                rhs: Rhs::Prim {
-                    op: Op::ReadCell(1 + i),
-                    args: vec![],
-                },
-            });
-        }
-        let mut call_args: Vec<usize> = (arg0..arg0 + applied).collect();
-        call_args.extend(0..remaining_arity);
-        self.emit_call(call_dst, callee, call_args);
-        // The body's result terminates it (see `build_ffi_arrow`).
-        self.set_value_term(self.cur_value_block, Term::Halt);
-
-        // The body is an ARROW NEST: `remaining_arity` arguments, then the
-        // primitive's own result. This function is unreachable today (its only
-        // intended caller never landed — `apply_partial` took its place), so the
-        // result leaf is stated as the primitive's Double rather than guessed
-        // from a signature nobody passed. When a caller appears, it has the
-        // primitive's signature and must pass it here.
-        let mut body_ty = ValueTy::double_ty(&self.env);
-        for _ in 0..remaining_arity {
-            body_ty = ValueTy::thunk(ValueTy::double_ty(&self.env), body_ty);
-        }
-        let frag = FragmentIr::blocks(
-            std::mem::take(&mut self.value_blocks),
-            body_ty,
-            call_dst + 1,
-            1 + applied,
-        );
-        let id = self.intern_fragment(frag) as usize;
-
-        self.value_blocks = saved_blocks;
-        self.cur_value_block = saved_cur;
-        self.next_value_reg = saved_next;
-        self.value_locals = saved_locals;
-        self.fragment_captures = saved_captures;
-        let _ = span;
-        Ok(id)
-    }
-
     fn emit_call(&mut self, dst: usize, callee_reg: usize, args: Vec<usize>) {
         let mut arg_iter = args.into_iter();
         let Some(first) = arg_iter.next() else {
@@ -2126,140 +2037,6 @@ impl<'a> Lowerer<'a> {
         });
     }
 
-    /// Emit the runtime one-pole smoother over the Buffer register `x` and
-    /// return the output Buffer register.
-    ///
-    /// `smooth x ms sr` is `y = prev + a·(x − prev)` where `prev` is the scan's
-    /// own loop variable and `a` is computed per run (see
-    /// [`Self::emit_smooth_coef`]). Both `ms` and `sr` are ORDINARY value
-    /// arguments, lowered by the caller: the smoother has no privileged access
-    /// to a world rate, exactly as a Haskell function has no privileged access
-    /// to anything but its parameters.
-    fn emit_smooth(&mut self, x: usize, ms: usize, sr: usize) -> usize {
-        let acoef = self.emit_smooth_coef(ms, sr);
-        let y = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(y),
-            rhs: Rhs::Prim {
-                op: Op::BufferScan,
-                args: vec![Atom::Reg(x), Atom::Reg(acoef)],
-            },
-        });
-        y
-    }
-
-    /// Emit the smoother coefficient `a` as a whole-block buffer constant:
-    /// `a = 1 − exp(−1 / max((ms/1000)·sr, 0))`.
-    ///
-    /// The denominator is clamped at zero in the emitted sequence, so the
-    /// degenerate arguments all fall out of ONE formula instead of a static
-    /// special case: at `sr == 0` (or `ms == 0`, or a negative product) the
-    /// denominator is `0`, `-1/0 = −∞`, `exp(−∞) = 0`, so `a = 1` exactly —
-    /// the identity. Without the clamp a negative denominator would give
-    /// `-1/den > 0 → exp(+240) → +inf → a = −inf`, and a NaN or infinity would
-    /// escape into the output.
-    fn emit_smooth_coef(&mut self, ms: usize, sr: usize) -> usize {
-        let dst = self.fresh_value_reg();
-        let ms_buf = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(ms_buf),
-            rhs: Rhs::Prim {
-                op: Op::BufferFill,
-                args: vec![Atom::Reg(ms)],
-            },
-        });
-        let sr_buf = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(sr_buf),
-            rhs: Rhs::Prim {
-                op: Op::BufferFill,
-                args: vec![Atom::Reg(sr)],
-            },
-        });
-        // τ in seconds: `ms / 1000`. A division (not a `* 0.001`) so the
-        // operation order matches the formula the coefficient is defined by.
-        let thousand = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(thousand),
-            rhs: Rhs::Prim {
-                op: Op::BufferConst(1000.0),
-                args: vec![],
-            },
-        });
-        let tau = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(tau),
-            rhs: Rhs::Prim {
-                op: Op::BufferBin(BinArith::Div),
-                args: vec![Atom::Reg(ms_buf), Atom::Reg(thousand)],
-            },
-        });
-        let tau_sr = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(tau_sr),
-            rhs: Rhs::Prim {
-                op: Op::BufferBin(BinArith::Mul),
-                args: vec![Atom::Reg(tau), Atom::Reg(sr_buf)],
-            },
-        });
-        let zero = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(zero),
-            rhs: Rhs::Prim {
-                op: Op::BufferConst(0.0),
-                args: vec![],
-            },
-        });
-        let den = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(den),
-            rhs: Rhs::Prim {
-                op: Op::BufferBin(BinArith::Max),
-                args: vec![Atom::Reg(tau_sr), Atom::Reg(zero)],
-            },
-        });
-        let neg_one = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(neg_one),
-            rhs: Rhs::Prim {
-                op: Op::BufferConst(-1.0),
-                args: vec![],
-            },
-        });
-        let inv = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(inv),
-            rhs: Rhs::Prim {
-                op: Op::BufferBin(BinArith::Div),
-                args: vec![Atom::Reg(neg_one), Atom::Reg(den)],
-            },
-        });
-        let decay = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(decay),
-            rhs: Rhs::Prim {
-                op: Op::BufferUn(UnOp::Exp),
-                args: vec![Atom::Reg(inv)],
-            },
-        });
-        let one = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(one),
-            rhs: Rhs::Prim {
-                op: Op::BufferConst(1.0),
-                args: vec![],
-            },
-        });
-        self.emit_value(Stmt::Let {
-            dst: Some(dst),
-            rhs: Rhs::Prim {
-                op: Op::BufferBin(BinArith::Sub),
-                args: vec![Atom::Reg(one), Atom::Reg(decay)],
-            },
-        });
-        dst
-    }
-
     /// Type an already-emitted primitive effect closure as `ST s a`.
     ///
     /// A `newtype`'s in-memory representation IS its field's, so there is no
@@ -2524,14 +2301,10 @@ impl<'a> Lowerer<'a> {
                 span: call_args[0].span(),
             });
         }
-        let dst = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(dst),
-            rhs: Rhs::Prim {
-                op: Op::Fault,
-                args: vec![Atom::Reg(src)],
-            },
-        });
+        // `error` is an ordinary Prelude binding over the `__fault` builtin
+        // fragment: the call is an ordinary closure application, not a special
+        // fault instruction.
+        let dst = self.emit_builtin_apply("__fault", &[src], 1);
         let ret = match expected {
             Some(t) if is_concrete_ty(t) => t.clone(),
             _ => ValueTy::double_ty(&self.env),
@@ -4613,93 +4386,6 @@ impl<'a> Lowerer<'a> {
                         ),
                     ));
                 }
-                // `smooth sig ms sr` — one-pole smoothing over a Buffer.
-                //
-                // Three arguments is CURRYING SUGAR, not a ternary opcode: the
-                // type is `smooth :: Buffer -> Double -> Double -> Buffer`, and
-                // this arm sees the fully applied form. Both `ms` and `sr` are
-                // lowered as ordinary `Double` values, so a program passes
-                // whatever rate it wants (`?sample_rate`, a literal, a
-                // parameter) and the smoother has no implicit world rate.
-                if name == "smooth" {
-                    if call_args.len() != 3 {
-                        return Err(CompileError::Type {
-                            msg: format!("smooth expects 3 arguments, got {}", call_args.len()),
-                            span: *span,
-                        });
-                    }
-                    let (x, ty) =
-                        self.lower_value_expected(&call_args[0], Some(&self.env.buffer_vty()))?;
-                    if !ty.is_buffer(self.env) {
-                        return Err(CompileError::Type {
-                            msg: "smooth signal argument must be a Buffer".into(),
-                            span: call_args[0].span(),
-                        });
-                    }
-                    let (ms, _) = self.lower_value_expected(
-                        &call_args[1],
-                        Some(&ValueTy::double_ty(&self.env)),
-                    )?;
-                    let (sr, _) = self.lower_value_expected(
-                        &call_args[2],
-                        Some(&ValueTy::double_ty(&self.env)),
-                    )?;
-                    let y = self.emit_smooth(x, ms, sr);
-                    return Ok((y, self.env.buffer_vty()));
-                }
-                // BINARY ARITHMETIC OVER BUFFERS, BY NAME.
-                //
-                // A buffer is MUTATED IN PLACE, so it is not a `Num`:
-                // `(+) :: a -> a -> a` promises a fresh value with no effect, and
-                // a whole-block addition writes into the destination block. The
-                // `Num`/`Fractional` instances for `FixedBuffer` were therefore
-                // REMOVED (see the `#[ignore]` notes in `tests/typeclass.rs`),
-                // and whole-block arithmetic has explicit names instead:
-                //
-                //     bufferAdd b1 b2      element-wise `+`
-                //     bufferSub b1 b2      element-wise `-`
-                //     bufferMul b1 b2      element-wise `*`
-                //     bufferDiv b1 b2      element-wise `/`
-                //
-                // Each operand may be a Buffer or a scalar; a scalar operand is
-                // broadcast to a whole block by `buffer_operand`, which is the
-                // same rule `atan2` above applies.
-                if let Some(op) = match name {
-                    "bufferAdd" => Some(BinArith::Add),
-                    "bufferSub" => Some(BinArith::Sub),
-                    "bufferMul" => Some(BinArith::Mul),
-                    "bufferDiv" => Some(BinArith::Div),
-                    _ => None,
-                } {
-                    if call_args.len() != 2 {
-                        return Err(CompileError::Type {
-                            msg: format!("`{name}` expects 2 arguments, got {}", call_args.len()),
-                            span: *span,
-                        });
-                    }
-                    let (a_reg, a_ty) = self.lower_value(&call_args[0])?;
-                    let (b_reg, b_ty) = self.lower_value(&call_args[1])?;
-                    if !a_ty.is_buffer(self.env) && !b_ty.is_buffer(self.env) {
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "`{name}` needs at least one Buffer operand (a scalar-only \
-                                 application is `Num` arithmetic, which a buffer does not have)"
-                            ),
-                            span: *span,
-                        });
-                    }
-                    let a = self.buffer_operand(a_reg, &a_ty)?;
-                    let b = self.buffer_operand(b_reg, &b_ty)?;
-                    let dst = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(dst),
-                        rhs: Rhs::Prim {
-                            op: Op::BufferBin(op),
-                            args: vec![Atom::Reg(a), Atom::Reg(b)],
-                        },
-                    });
-                    return Ok((dst, self.env.buffer_vty()));
-                }
                 // Unary math over a Buffer (`sin i1`, `sqrt x`). These remain
                 // BY NAME for now: they are `Floating` methods in Haskell 2010
                 // (§6.4.4), and this stage adds the `Ord`/`Num`/`Fractional`
@@ -4775,34 +4461,6 @@ impl<'a> Lowerer<'a> {
                 // two arguments were left unapplied (the result was a closure).
                 // The buffer element-wise form now comes from the `Ord`
                 // instance of `FixedBuffer elem`, like every other method.
-                if name == "atan2" {
-                    if call_args.len() != 2 {
-                        return Err(CompileError::Type {
-                            msg: format!("`{name}` expects 2 arguments, got {}", call_args.len()),
-                            span: *span,
-                        });
-                    }
-                    let (a_reg, a_ty) = self.lower_value(&call_args[0])?;
-                    let (b_reg, b_ty) = self.lower_value(&call_args[1])?;
-                    let buffer_op = a_ty.is_buffer(self.env) || b_ty.is_buffer(self.env);
-                    if buffer_op {
-                        let a = self.buffer_operand(a_reg, &a_ty)?;
-                        let b = self.buffer_operand(b_reg, &b_ty)?;
-                        let dst = self.fresh_value_reg();
-                        self.emit_value(Stmt::Let {
-                            dst: Some(dst),
-                            rhs: Rhs::Prim {
-                                op: Op::BufferBin(BinArith::Atan2),
-                                args: vec![Atom::Reg(a), Atom::Reg(b)],
-                            },
-                        });
-                        return Ok((dst, self.env.buffer_vty()));
-                    }
-                    return Err(CompileError::Type {
-                        msg: "`atan2` over scalar values is not supported; use buffers".into(),
-                        span: *span,
-                    });
-                }
                 // `error msg` — Haskell 2010 Prelude §9.1's `error :: String ->
                 // a`. Out of line so this arm does not grow `lower_value`'s
                 // stack frame (a large inline branch has pushed a nested-array
@@ -4856,7 +4514,13 @@ impl<'a> Lowerer<'a> {
                         // name, which is the other arm's business.
                         Decl::Foreign { body, .. } => {
                             let sym = body.symbol();
-                            crate::ir::legacy_symbol_op(sym).map(|_| sym.to_string())
+                            if crate::ir::legacy_symbol_op(sym).is_some()
+                                || crate::backend::registry::meta(sym).is_some()
+                            {
+                                Some(sym.to_string())
+                            } else {
+                                None
+                            }
                         }
                         _ => None,
                     })
@@ -7337,24 +7001,9 @@ impl<'a> Lowerer<'a> {
                     f64::INFINITY,
                     *span,
                 )?;
-                // LIFTED: `data Double = D# Double#`, so a parameter VALUE is
-                // `D# v##`. A bare `v##` unifies with nothing but itself.
-                let payload = self.fresh_value_reg();
-                self.emit_value(Stmt::Let {
-                    dst: Some(payload),
-                    rhs: Rhs::Prim {
-                        op: Op::ReadParam(idx),
-                        args: vec![],
-                    },
-                });
-                let dst = self.fresh_value_reg();
-                self.emit_value(Stmt::Let {
-                    dst: Some(dst),
-                    rhs: Rhs::Con {
-                        tag: 0,
-                        fields: vec![Atom::Reg(payload)],
-                    },
-                });
+                // A parameter read is the `__read_param:<idx>` leaf builtin
+                // (already a lifted `Double` value).
+                let dst = self.emit_builtin_apply(&format!("__read_param:{idx}"), &[], 0);
                 Ok((dst, ValueTy::double_ty(&self.env)))
             }
             // A record CONSTRUCTION, desugared into an APPLY CHAIN over the
@@ -12536,15 +12185,11 @@ impl<'a> Lowerer<'a> {
             )),
             _ => None,
         };
-        if let Some((handle, ty)) = stdio {
-            let dst = self.fresh_value_reg();
-            self.emit_value(Stmt::Let {
-                dst: Some(dst),
-                rhs: Rhs::Prim {
-                    op: Op::Opaque(handle),
-                    args: vec![],
-                },
-            });
+        if let Some((_handle, ty)) = stdio {
+            // The stdio handles are leaf registry builtins: a bare reference
+            // is an ordinary closure over the `stdout`/`stderr`/`stdin`
+            // builtin fragment applied niladically.
+            let dst = self.emit_builtin_apply(name, &[], 0);
             return Ok((dst, ty));
         }
         // `retry` is a VALUE (`retry :: STM a`), not a call, so a bare
@@ -12632,22 +12277,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         if let Some(&idx) = self.param_names.get(name) {
-            let payload = self.fresh_value_reg();
-            self.emit_value(Stmt::Let {
-                dst: Some(payload),
-                rhs: Rhs::Prim {
-                    op: Op::ReadParam(idx),
-                    args: vec![],
-                },
-            });
-            let dst = self.fresh_value_reg();
-            self.emit_value(Stmt::Let {
-                dst: Some(dst),
-                rhs: Rhs::Con {
-                    tag: 0,
-                    fields: vec![Atom::Reg(payload)],
-                },
-            });
+            let dst = self.emit_builtin_apply(&format!("__read_param:{idx}"), &[], 0);
             return Ok((dst, ValueTy::double_ty(&self.env)));
         }
         // A CONSTRUCTOR that shares its type's name (`data R = R { … }`) is a
@@ -15593,14 +15223,7 @@ impl<'a> Lowerer<'a> {
         let Some(selected) = selected else {
             let text = format!("non-exhaustive match: `{cname}` not covered");
             let msg = self.emit_string_chain(&text);
-            let dst = self.fresh_value_reg();
-            self.emit_value(Stmt::Let {
-                dst: Some(dst),
-                rhs: Rhs::Prim {
-                    op: Op::Fault,
-                    args: vec![Atom::Reg(msg)],
-                },
-            });
+            let dst = self.emit_builtin_apply("__fault", &[msg], 1);
             // `Bottom` unifies with everything, which is what a ⊥ value's type
             // must do: the match would have produced the arms' result type had an
             // arm existed, and any use of this value faults before it is read, so
@@ -17318,38 +16941,6 @@ impl<'a> Lowerer<'a> {
             }
         }
         const_f64(e)
-    }
-
-    /// Lower a signal expression as a `Value::Buffer` value-track register, for an
-    /// input-channel primitive. A bare reference to a program BUFFER input
-    /// resolves to the input's buffer register; any
-    /// other signal computation (`onepole 200.0 0.7 i1`) lowers through the signal
-    /// path (`self.lower`), whose `ValueBuffer*` ops share the value track.
-    /// Coerce a value-track operand into a `Buffer` operand for an element-wise
-    /// op: a `Buffer` value passes through; a scalar register is broadcast into
-    /// a buffer constant (`i1 * 0.5` → the constant fills a buffer).
-    fn buffer_operand(&mut self, reg: usize, ty: &ValueTy) -> Result<usize, CompileError> {
-        // A BUFFER operand is passed AS IS — a thunk included.
-        //
-        // Forcing belongs to the CONSUMER, not here: `ValueBufferBin` copes with
-        // a suspended operand by forcing it in the interpreter, where the
-        // evaluation policy lives. Doing it here forced every operand
-        // indiscriminately — including an already-evaluated one — and a
-        // `ValueForce` over a materialised buffer yields something that is no
-        // longer a `FixedBuffer`, which made `gain`-style scalar broadcast fail
-        // with `cannot unify Double with FixedBuffer Double`.
-        if ty.is_buffer(self.env) {
-            return Ok(reg);
-        }
-        let dst = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(dst),
-            rhs: Rhs::Prim {
-                op: Op::BufferFill,
-                args: vec![Atom::Reg(reg)],
-            },
-        });
-        Ok(dst)
     }
 }
 
@@ -19519,16 +19110,12 @@ mod tests {
             r"module Test where
 entry = bufferMul (sine 440.0 1.0 0.0) (bufferFromDouble 0.5);",
         );
-        assert!(has_instr(&ir, |i| matches!(
-            i,
-            Stmt::Let {
-                rhs: Rhs::Prim {
-                    op: Op::BufferBin(BinArith::Mul),
-                    ..
-                },
-                ..
-            }
-        )));
+        assert!(
+            ir.fragments
+                .iter()
+                .any(|f| f.builtin_symbol() == Some("bufferMul")),
+            "`bufferMul` must lower to its registry builtin fragment"
+        );
     }
 
     #[test]
@@ -19541,17 +19128,10 @@ entry = bufferMul (sine 440.0 1.0 0.0) (bufferFromDouble 0.5);",
 entry = ?gain * 1.0;",
         );
         assert!(
-            has_instr(&ir, |i| matches!(
-                i,
-                Stmt::Let {
-                    rhs: Rhs::Prim {
-                        op: Op::ReadParam(_),
-                        ..
-                    },
-                    ..
-                }
-            )),
-            "expected a ValueReadParam instruction for `?gain`"
+            ir.fragments
+                .iter()
+                .any(|f| f.builtin_symbol() == Some("__read_param:0")),
+            "expected the `__read_param:0` builtin fragment for `?gain`"
         );
     }
 
@@ -19620,16 +19200,12 @@ entry = lowpass 1000.0 0.7 (sine 440.0 1.0 0.0);",
             r"module Test where
 entry = smooth (sine 440.0 1.0 0.0) 10.0 44100.0;",
         );
-        assert!(has_instr(&ir, |i| matches!(
-            i,
-            Stmt::Let {
-                rhs: Rhs::Prim {
-                    op: Op::BufferScan,
-                    ..
-                },
-                ..
-            }
-        )));
+        assert!(
+            ir.fragments
+                .iter()
+                .any(|f| f.builtin_symbol() == Some("smooth")),
+            "`smooth` must lower to its registry builtin fragment"
+        );
     }
 
     #[test]
@@ -19639,6 +19215,11 @@ entry = smooth (sine 440.0 1.0 0.0) 10.0 44100.0;",
             r"module Test where
 entry = smooth (smooth (sine 440.0 1.0 0.0) 10.0 44100.0) 20.0 44100.0;",
         );
+        let smooth_frag = ir
+            .fragments
+            .iter()
+            .position(|f| f.builtin_symbol() == Some("smooth"))
+            .expect("`smooth` builtin fragment");
         let scans = ir
             .entry_body()
             .expect("entry track")
@@ -19649,16 +19230,13 @@ entry = smooth (smooth (sine 440.0 1.0 0.0) 10.0 44100.0) 20.0 44100.0;",
                 matches!(
                     i,
                     Stmt::Let {
-                        rhs: Rhs::Prim {
-                            op: Op::BufferScan,
-                            ..
-                        },
+                        rhs: Rhs::Closure { fragment, .. },
                         ..
-                    }
+                    } if *fragment as usize == smooth_frag
                 )
             })
             .count();
-        assert_eq!(scans, 2, "one scan per smooth site");
+        assert_eq!(scans, 2, "one smooth builtin reference per smooth site");
     }
 
     #[test]

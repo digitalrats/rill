@@ -574,6 +574,11 @@ impl Compiler {
         // ordinary functions, not foreign declarations, so they are assembled
         // here as `TypeExpr`s.
         let mut out: Vec<(String, crate::ast::TypeExpr)> = Vec::new();
+        // Buffer operations that are ordinary registry builtins over
+        // `Value::Buffer` (leaf functions applied through the generic
+        // closure/Apply path), declared as `Decl::Foreign` like every other
+        // compiler primitive.
+        let mut buffer_ops_builtins: Vec<crate::ast::Decl> = Vec::new();
         out.push((
             "runST".to_string(),
             crate::ast::TypeExpr::TFunc(
@@ -652,9 +657,10 @@ impl Compiler {
         // ordinary partial applications that yield functions. The sample rate
         // is the third PARAMETER — the smoother reads no ambient world state,
         // exactly as a Haskell function sees nothing but its arguments.
-        out.push((
-            "smooth".to_string(),
-            crate::ast::TypeExpr::TFunc(
+        buffer_ops_builtins.push(crate::ast::Decl::Foreign {
+            module: 0,
+            name: "smooth".to_string(),
+            sig: crate::ast::TypeExpr::TFunc(
                 vec![
                     crate::ast::TypeExpr::TApp(
                         "FixedBuffer".to_string(),
@@ -668,7 +674,11 @@ impl Compiler {
                     vec![crate::ast::TypeExpr::TName("Double".into())],
                 )),
             ),
-        ));
+            body: crate::ast::ForeignBody::Host {
+                symbol: "smooth".to_string(),
+            },
+            span: crate::error::Span::new(0, 0),
+        });
         // WHOLE-BLOCK ARITHMETIC, BY NAME — not `Num`.
         //
         // A buffer is MUTATED IN PLACE, so it cannot be a `Num`: `(+) :: a -> a
@@ -685,9 +695,10 @@ impl Compiler {
         // reaches the block through its named constructor `bufferFromDouble`.
         // The two parameters are the buffer type, not a union.
         for op in ["bufferAdd", "bufferSub", "bufferMul", "bufferDiv"] {
-            out.push((
-                op.to_string(),
-                crate::ast::TypeExpr::TFunc(
+            buffer_ops_builtins.push(crate::ast::Decl::Foreign {
+                module: 0,
+                name: op.to_string(),
+                sig: crate::ast::TypeExpr::TFunc(
                     vec![
                         crate::ast::TypeExpr::TApp(
                             "FixedBuffer".to_string(),
@@ -703,8 +714,36 @@ impl Compiler {
                         vec![crate::ast::TypeExpr::TName("Double".into())],
                     )),
                 ),
-            ));
+                body: crate::ast::ForeignBody::Host {
+                    symbol: op.to_string(),
+                },
+                span: crate::error::Span::new(0, 0),
+            });
         }
+        buffer_ops_builtins.push(crate::ast::Decl::Foreign {
+            module: 0,
+            name: "atan2".to_string(),
+            sig: crate::ast::TypeExpr::TFunc(
+                vec![
+                    crate::ast::TypeExpr::TApp(
+                        "FixedBuffer".to_string(),
+                        vec![crate::ast::TypeExpr::TName("Double".into())],
+                    ),
+                    crate::ast::TypeExpr::TApp(
+                        "FixedBuffer".to_string(),
+                        vec![crate::ast::TypeExpr::TName("Double".into())],
+                    ),
+                ],
+                Box::new(crate::ast::TypeExpr::TApp(
+                    "FixedBuffer".to_string(),
+                    vec![crate::ast::TypeExpr::TName("Double".into())],
+                )),
+            ),
+            body: crate::ast::ForeignBody::Host {
+                symbol: "atan2".to_string(),
+            },
+            span: crate::error::Span::new(0, 0),
+        });
         // `forkIO :: IO () -> IO ()` — the action runs later, in its own region.
         out.push((
             "forkIO".to_string(),
@@ -1920,6 +1959,7 @@ impl Compiler {
                 // library imports what it builds on. A program reaches the
                 // LIBRARY through `import Data.Array`, never these.
                 .chain(storage_builtins)
+                .chain(buffer_ops_builtins)
                 .collect(),
         }
     }

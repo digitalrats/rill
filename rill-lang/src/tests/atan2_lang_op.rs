@@ -50,35 +50,21 @@ fn atan2_in_value_position_lowers_to_buffer_bin() {
     // `atan2` over buffers lowers to `ValueBufferBin(Atan2)` — the curried
     // binary value function emits the buffer bin op when an operand is a
     // Buffer (here both, from the two DC generators).
-    use crate::ir::{Atom, Op, Rhs, Stmt};
     use crate::lower::lower_with_cafs;
 
     // A named module: a headerless file is `Main`, whose `main :: IO t`.
     let src = format!("module Test where\nmain = atan2 ({DC_ONE}) ({DC_ONE});");
     let toks = crate::lexer::tokenize(&src).unwrap();
     let mut prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
-    // `square` is an ordinary catalog name the source IMPORTS (§5.3); this test
-    // types a parsed fragment directly, so it states the dependency.
+    // `square` and `atan2` are catalog names the source IMPORTS (§5.3); this
+    // test types a parsed fragment directly, so it states the dependency.
     crate::add_import(&mut prog, crate::tests::CATALOG_MODULE);
     let typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = lower_with_cafs(&typed).unwrap();
     assert!(
-        ir.entry_body()
-            .expect("entry track")
-            .blocks_ref()
+        ir.fragments
             .iter()
-            .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref()))
-            .flat_map(|b| &b.instrs)
-            .any(|i| matches!(
-                i,
-                Stmt::Let {
-                    rhs: Rhs::Prim {
-                        op: Op::BufferBin(crate::ir::BinArith::Atan2),
-                        ..
-                    },
-                    ..
-                }
-            )),
-        "atan2 must lower to ValueBufferBin(Atan2)"
+            .any(|f| f.builtin_symbol() == Some("atan2")),
+        "atan2 must lower to its registry builtin fragment"
     );
 }

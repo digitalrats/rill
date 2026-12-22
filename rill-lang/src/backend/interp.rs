@@ -3249,32 +3249,6 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         }
                     }
                 }
-                Op::CreateBuiltinCallable(op) => {
-                    let dst_val = dst.expect("statement must bind a register");
-                    let dst = &dst_val;
-                    let op = op;
-                    {
-                        // An EMPTY env: the callable has received no arguments yet. Each
-                        // `ValueApply` appends one, and the NATIVE `ValueCallBuiltin` path
-                        // stays for the fully-applied form until lowering emits this shape.
-                        let empty = match world.heap.arena.alloc(Value::Sum(0, Vec::new())) {
-                            Ok(e) => e,
-                            Err(_) => {
-                                world.machine.value_regs[*dst + base] = None;
-                                return;
-                            }
-                        };
-                        world.machine.value_regs[*dst + base] = alloc_owned(
-                            ir,
-                            world,
-                            Value::BuiltinCallable {
-                                op: *op,
-                                env: empty,
-                                cell: None,
-                            },
-                        );
-                    }
-                }
                 Op::CallForeign => {
                     let dst_val = dst.expect("statement must bind a register");
                     let dst = &dst_val;
@@ -8146,23 +8120,67 @@ fn run_call<T: Transcendental, const BUF: usize>(
             // instead would release the cell's claim — measured as refcount
             // corruption (`__lt_integer` receiving a stale `Bool`).
             let mut heads: Vec<ArenaRef> = Vec::with_capacity(owned.len());
+            let mut any_bottom = false;
             if symbol != ":" && symbol != "[]" && !symbol.starts_with("__ctor#") {
                 for &f in &owned {
-                    heads.push(force(ir, world, f, drops));
+                    let head = force(ir, world, f, drops);
+                    if matches!(world.heap.arena.get(head), Some(Value::Bottom)) {
+                        any_bottom = true;
+                    }
+                    heads.push(head);
                 }
             } else {
                 heads.extend_from_slice(&owned);
             }
-            let res = match crate::backend::registry::invoke(
-                &symbol,
-                crate::backend::registry::ProgramView::Legacy(ir),
-                world,
-                &heads,
-            ) {
-                crate::backend::stg::runtime::PrimResult::Value(v) => Some(v),
-                crate::backend::stg::runtime::PrimResult::Fault(f) => {
-                    latch_fault(ir, world, &format!("{f:?}"));
-                    None
+            // A bottom operand propagates as bottom (Haskell 2010 §3.1): the
+            // strict builtin never runs on it. This is the same demand rule
+            // the STG machine applies before a builtin call.
+            let res = if any_bottom {
+                match symbol.as_str() {
+                    "__integer_tag" => {
+                        latch_fault(ir, world, "`integerTag` needs an Integer operand");
+                        None
+                    }
+                    "__integer_magnitude_bytes" => {
+                        latch_fault(
+                            ir,
+                            world,
+                            "`integerMagnitudeBytes` needs an Integer operand",
+                        );
+                        None
+                    }
+                    _ => write_bottom_value(ir, world, drops),
+                }
+            } else {
+                match crate::backend::registry::invoke(
+                    &symbol,
+                    crate::backend::registry::ProgramView::Legacy(ir),
+                    world,
+                    &heads,
+                ) {
+                    crate::backend::stg::runtime::PrimResult::Value(v) => Some(v),
+                    crate::backend::stg::runtime::PrimResult::Fault(f) => match f {
+                        crate::ir::Fault::User { message } => {
+                            latch_fault(ir, world, &message);
+                            None
+                        }
+                        crate::ir::Fault::NonExhaustive => {
+                            latch_fault(ir, world, "non-exhaustive match");
+                            None
+                        }
+                        crate::ir::Fault::ArrayHole => {
+                            latch_fault(ir, world, "array: undefined array element");
+                            None
+                        }
+                        crate::ir::Fault::Exhausted { what } => {
+                            latch_exhaustion(ir, world, what);
+                            None
+                        }
+                        other => {
+                            latch_fault(ir, world, &format!("{other:?}"));
+                            None
+                        }
+                    },
                 }
             };
             for f in owned {

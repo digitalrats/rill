@@ -127,6 +127,48 @@ fn stg_fault_and_error_message() {
 }
 
 #[test]
+fn stg_buffer_builtins_via_registry() {
+    // `bufferFromDouble` is a leaf registry builtin over `Value::Buffer`.
+    let mut r = runner("import Rill", "bufferFromDouble 2.0");
+    let v = r.eval("entry").expect("eval bufferFromDouble");
+    let m = r.materialize(v).expect("materialize");
+    match m {
+        MaterializedValue::Buffer(samples) => {
+            assert_eq!(samples.len(), 256, "a buffer is a whole block");
+            assert!(
+                samples.iter().all(|s| *s == 2.0),
+                "bufferFromDouble fills every sample"
+            );
+        }
+        other => panic!("expected Buffer, got {other:?}"),
+    }
+
+    // `arrayFromBuffer` snapshots the live block into an immutable array: the
+    // array bridge symbol runs through the registry on STG too.
+    let mut r = runner(
+        "import Rill\nimport Data.Array",
+        "arrayFromBuffer (bufferFromDouble 2.0)",
+    );
+    let v = r.eval("entry").expect("eval arrayFromBuffer");
+    let m = r.materialize(v).expect("materialize");
+    match m {
+        MaterializedValue::Array { elems, .. } => {
+            assert_eq!(elems.len(), 256, "one array element per block sample");
+            assert!(
+                elems.iter().all(|e| matches!(
+                    e,
+                    MaterializedValue::Sum(0, fields)
+                        if fields.len() == 1
+                            && matches!(&fields[0], MaterializedValue::DoubleHash(f) if *f == 2.0)
+                )),
+                "every array element is the lifted sample 2.0"
+            );
+        }
+        other => panic!("expected Array, got {other:?}"),
+    }
+}
+
+#[test]
 fn stg_read_param_at_execution() {
     let mut r = runner("x = ?level * 2.0", "x");
     r.vm_mut()

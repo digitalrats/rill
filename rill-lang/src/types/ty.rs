@@ -5021,7 +5021,7 @@ pub(crate) const BUILTIN_FOREIGN_DECLS: &str = r#"
 --  `bufferFromDouble` is the named `Double -> FixedBuffer Double` constructor
 --  (OD-69), so it belongs to the same signal surface; §5.2 lets an export list
 --  name an entity the module imports from `RLC.base`.
-module Rill (module Rill.Classes, bufferFromDouble) where
+module Rill (module Rill.Classes, bufferFromDouble, smooth, bufferAdd, bufferSub, bufferMul, bufferDiv, atan2) where
 import RLC.base;
 import Rill.Classes;
 

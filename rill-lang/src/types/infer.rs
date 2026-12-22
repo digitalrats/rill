@@ -12623,7 +12623,7 @@ fn infer_ref_inner_owned(
         let s = ctx.fresh_vty();
         return Ok(ArrowTy::value(ValueTy::thunk(s.clone(), s)));
     }
-    if matches!(name, "min" | "max" | "atan2") {
+    if matches!(name, "min" | "max") {
         // Binary math builtin: a curried value function of two arguments.
         let s = ctx.fresh_vty();
         let ty = nest_thunk(&[s.clone(), s.clone()], s);
@@ -13753,10 +13753,6 @@ fn infer_apply_impl_scoped(
     // arrow names `FixedBuffer Double` directly; the element-wise body is the
     // runtime's `ValueBufferBin`, which now goes through `rill-core`'s vector
     // layer like every other buffer arithmetic.
-    if name == "atan2" {
-        let buf = ValueTy::buffer_ty(&ctx.env, ValueTy::double_ty(&ctx.env));
-        return Ok(ArrowTy::value(nest_thunk(&[buf.clone(), buf.clone()], buf)));
-    }
     if name == "param" {
         return infer_param(&ctx.env, args, span);
     }

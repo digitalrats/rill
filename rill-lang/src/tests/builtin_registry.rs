@@ -261,12 +261,8 @@ fn ir_call_uses_builtin_table() {
         "the arithmetic call must reference the builtin through an ordinary closure over its fragment: {closures:?}"
     );
     assert!(
-        !ops.iter().any(|op| matches!(
-            op,
-            crate::ir::Op::Builtin(_)
-                | crate::ir::Op::Effect(_)
-                | crate::ir::Op::CreateBuiltinCallable(_)
-        )),
+        !ops.iter()
+            .any(|op| matches!(op, crate::ir::Op::Builtin(_) | crate::ir::Op::Effect(_))),
         "the compiled arithmetic must not emit any legacy op variant, got {ops:?}"
     );
     let prog = crate::backend::stg::ir::CoreProgram::from_ir(&ir);

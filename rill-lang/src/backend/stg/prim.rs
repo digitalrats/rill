@@ -869,6 +869,36 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
     Some(match symbol {
         ":" => alloc_cons_ctor(vm, args),
         "[]" => alloc_nil_ctor(vm),
+        "stdout" => match vm
+            .heap
+            .arena
+            .alloc(Value::Opaque(crate::program::STDOUT_HANDLE))
+        {
+            Ok(r) => PrimResult::Value(r),
+            Err(_) => PrimResult::Fault(Fault::Exhausted {
+                what: "value arena capacity",
+            }),
+        },
+        "stderr" => match vm
+            .heap
+            .arena
+            .alloc(Value::Opaque(crate::program::STDERR_HANDLE))
+        {
+            Ok(r) => PrimResult::Value(r),
+            Err(_) => PrimResult::Fault(Fault::Exhausted {
+                what: "value arena capacity",
+            }),
+        },
+        "stdin" => match vm
+            .heap
+            .arena
+            .alloc(Value::Opaque(crate::program::STDIN_HANDLE))
+        {
+            Ok(r) => PrimResult::Value(r),
+            Err(_) => PrimResult::Fault(Fault::Exhausted {
+                what: "value arena capacity",
+            }),
+        },
         "__add_int" | "__sub_int" | "__mul_int" => {
             let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
                 return Some(PrimResult::Fault(Fault::User {

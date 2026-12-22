@@ -224,14 +224,6 @@ fn translate_prim_stmt(
             let func = interner.op(Prim::CallForeign);
             (StgOp::Call(func), args.to_vec())
         }
-        Op::CreateBuiltinCallable(PrimOp::Value(vbo)) => {
-            let func = interner.prim(Prim::from_builtin(*vbo));
-            (StgOp::Call(func), args.to_vec())
-        }
-        Op::CreateBuiltinCallable(PrimOp::Effect(eop)) => {
-            let func = interner.prim(Prim::from_effect(*eop));
-            (StgOp::Call(func), args.to_vec())
-        }
     };
     StgStmt { dst, op, args }
 }

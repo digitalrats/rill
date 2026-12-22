@@ -565,85 +565,18 @@ impl ValueBuiltinOp {
             "arrayIndexFlat" => ArrayIndexFlat,
             "arrayUpdate" => ArrayUpdate,
             "arrayAccum" => ArrayAccum,
-            "arrayFromBuffer" => ArrayFromBuffer,
-            "bufferFromArray" => BufferFromArray,
-            "bufferFromDouble" => BufferFromDouble,
-            "bufferCompare" => BufferCompare,
             "arrayFromAssocs" => ArrayFromAssocs,
             "arraySeed" => ArraySeed,
             "listRange" => ListRange,
             "arrayFromListChecked" => ArrayFromListChecked,
-            // Reserved spellings, resolved by NAME here and by the prelude's
-            // instance bodies. A program cannot intercept them: `Compiler`
-            // declares them, and §5.5.2 means its own chain never reaches a
-            // user module (measured: with the program redeclaring a `Compiler`
-            // name, `resolve` FROM the prelude still answers `Compiler`).
-            "__negate_int" => NegateInt,
-            "__negate_integer" => NegateInteger,
-            "__negate_double" => NegateDouble,
-            "__abs_int" => AbsInt,
-            "__abs_integer" => AbsInteger,
-            "__abs_double" => AbsDouble,
-            "__signum_int" => SignumInt,
-            "__signum_integer" => SignumInteger,
-            "__signum_double" => SignumDouble,
-            "__lt_int" => LtInt,
-            "__lt_integer" => LtInteger,
-            "__lt_double" => LtDouble,
-            "__lt_char" => LtChar,
-            "__eq_int" => EqInt,
-            "__eq_integer" => EqInteger,
-            "__eq_double" => EqDouble,
-            "__eq_char" => EqChar,
-            "__quot_int" => QuotInt,
-            "__quot_integer" => QuotInteger,
-            "__rem_int" => RemInt,
-            "__rem_integer" => RemInteger,
-            "__div_int" => DivInt,
-            "__div_integer" => DivInteger,
-            "__mod_int" => ModInt,
-            "__mod_integer" => ModInteger,
-            "__to_integer_int" => ToIntegerInt,
-            "__to_integer_integer" => ToIntegerInteger,
-            // Buffer instances (`Num (FixedBuffer e)`) keep their own
-            // whole-block operations; they are not scalar and have no payload
-            // reader to classify.
-            "__abs_buffer" => AbsBuffer,
-            "__negate_buffer" => NegateBuffer,
-            "__signum_buffer" => SignumBuffer,
-            "__add_int" => AddInt,
-            "__add_integer" => AddInteger,
-            "__add_double" => AddDouble,
-            "__sub_int" => SubInt,
-            "__sub_integer" => SubInteger,
-            "__sub_double" => SubDouble,
-            "__mul_int" => MulInt,
-            "__mul_integer" => MulInteger,
-            "__mul_double" => MulDouble,
-            "__div_double" => DivDouble,
-            "__from_integer_int" => FromIntegerInt,
-            "__from_integer_integer" => FromIntegerInteger,
-            "__from_integer_double" => FromIntegerDouble,
-            "__from_rational_double" => FromRationalDouble,
-            "__from_integer_buffer" => FromIntegerBuffer,
-            "__from_rational_buffer" => FromRationalBuffer,
-            "__add_buffer" => AddBuffer,
-            "__sub_buffer" => SubBuffer,
-            "__mul_buffer" => MulBuffer,
-            "__div_buffer" => DivBuffer,
-            // The PRELUDE's reserved kernels. They are `Decl::Builtin`s in
-            // `Compiler` like every other primitive, so they answer here too —
-            // `of_name` is the ONE `name → operation` table, and a second one
-            // in a lowering pass is what made a migrated primitive report
-            // "unknown collection op".
-            "__fault" => Fault,
-            "__gcd" => Gcd,
-            "__ratio_percent" => RatioPercent,
-            "__show_double" => ShowDouble,
-            "__show_int" => ShowInt,
-            "__show_integer" => ShowInteger,
-            "__integer_tag" => IntegerTag,
-            "__integer_magnitude_bytes" => IntegerMagnitudeBytes,
+            // `bufferFromArray` forces each lazy array element, so it stays on
+            // the legacy flat path until the Task 7 array redesign expresses
+            // the bridge as a text loop over leaf array symbols.
+            "bufferFromArray" => BufferFromArray,
+            // Numeric/show/comparison/conversion/gcd/ratio/fault families are
+            // registry builtins (`stg::prim::run_symbol` / `registry::invoke`);
+            // they have no legacy enum mapping here, so both backends dispatch
+            // them through the symbol registry.
             _ => return None,
         })
     }
@@ -776,13 +709,10 @@ pub fn effect_op_of(name: &str) -> Option<ValueEffectOp> {
 /// every family is registry-backed (final task of the STG unified-builtins
 /// plan).
 pub(crate) fn legacy_symbol_op(symbol: &str) -> Option<ValueBuiltinOp> {
-    match symbol {
-        "__recip_double" => return Some(ValueBuiltinOp::RecipDouble),
-        "__recip_buffer" => return Some(ValueBuiltinOp::RecipBuffer),
-        ":" => return Some(ValueBuiltinOp::Cons),
-        _ => {}
-    }
-    if matches!(symbol, "cons" | "length" | "listEmpty" | "__error_fault") {
+    if matches!(
+        symbol,
+        "cons" | "length" | "listEmpty" | "__error_fault" | "__recip_double" | "__recip_buffer"
+    ) {
         return None;
     }
     ValueBuiltinOp::of_name(symbol)
@@ -1309,8 +1239,6 @@ pub enum Op {
     CallForeign,
     /// Create a built-in instance from the IR recipe at this index.
     CreateBuiltin(usize),
-    /// Create a curried built-in VALUE for this primitive.
-    CreateBuiltinCallable(crate::arena::PrimOp),
     /// Read a named parameter by its IR declaration index.
     ReadParam(usize),
     /// Read a variable cell (capture index inside a fragment, register otherwise).

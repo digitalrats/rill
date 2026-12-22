@@ -116,7 +116,7 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
         self.heap.region_ids.clear();
         self.heap.next_region = 0;
         self.heap.st_cells.clear();
-        self.heap.block_len = 0;
+        self.heap.block_len = BUF;
         self.world.params_meta = ir.params.clone();
         self.world.param_names = ir
             .params

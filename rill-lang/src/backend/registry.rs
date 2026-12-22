@@ -65,6 +65,15 @@ impl<'a> ProgramView<'a> {
             ProgramView::Legacy(_) => std::borrow::Cow::Owned(CoreProgram::empty()),
         }
     }
+
+    /// The name of the program parameter at `idx`, from either backend's
+    /// program image.
+    fn param_name(&self, idx: usize) -> Option<&str> {
+        match self {
+            ProgramView::Core(prog) => prog.param_names.get(idx).map(String::as_str),
+            ProgramView::Legacy(ir) => ir.params.get(idx).map(|p| p.name.as_str()),
+        }
+    }
 }
 
 /// The static builtin table: one entry per compiler primitive symbol.
@@ -453,6 +462,36 @@ const BUILTINS: &[BuiltinMeta] = &[
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {
+        symbol: "bufferAdd",
+        arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "bufferSub",
+        arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "bufferMul",
+        arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "bufferDiv",
+        arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "smooth",
+        arity: 3,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "atan2",
+        arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
         symbol: "bufferCompare",
         arity: 2,
         capabilities: Capabilities::Pure,
@@ -642,6 +681,21 @@ const BUILTINS: &[BuiltinMeta] = &[
         arity: 3,
         capabilities: Capabilities::Env,
     },
+    BuiltinMeta {
+        symbol: "stdout",
+        arity: 0,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "stderr",
+        arity: 0,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "stdin",
+        arity: 0,
+        capabilities: Capabilities::Pure,
+    },
 ];
 
 /// Look up one builtin entry by symbol.
@@ -666,15 +720,24 @@ pub(crate) fn invoke<T: Transcendental, const BUF: usize>(
     vm: &mut Vm<T, BUF>,
     args: &[ArenaRef],
 ) -> PrimResult {
-    let known =
-        meta(symbol).is_some() || legacy_prim(symbol).is_some() || symbol.starts_with("__ctor#");
-    if !known {
-        return PrimResult::Fault(Fault::User {
-            message: format!("unknown builtin symbol `{symbol}`"),
-        });
-    }
     if symbol == "[]" {
         return prim::alloc_nil_ctor(vm);
+    }
+    // `__read_param:<idx>` reads a named control parameter at execution time.
+    if let Some(rest) = symbol.strip_prefix("__read_param:") {
+        let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
+        let value = prog
+            .param_name(idx)
+            .map(|name| match vm.world.param_value(name) {
+                rill_core::traits::ParamValue::Float(f) => f as f64,
+                rill_core::traits::ParamValue::Int(i) => i as f64,
+                _ => 0.0,
+            })
+            .unwrap_or(0.0);
+        return match prim::alloc_double(vm, value) {
+            Ok(r) => PrimResult::Value(r),
+            Err(f) => PrimResult::Fault(f),
+        };
     }
     // The fault kernels take a `[Char]` message that may be a lazy chain; read
     // its host text by forcing every node with the backend that owns the heap.
@@ -707,14 +770,21 @@ pub(crate) fn invoke<T: Transcendental, const BUF: usize>(
     if let Some(out) = prim::run_symbol(symbol, vm, args) {
         return out;
     }
-    match legacy_prim(symbol) {
-        Some(p) => {
-            let core = prog.core();
-            prim::run(&core, vm, &p, args)
-        }
-        None => PrimResult::Fault(Fault::User {
+    if let Some(out) = crate::backend::stg::buffers::run_symbol(symbol, vm, args) {
+        return out;
+    }
+    if let Some(p) = legacy_prim(symbol) {
+        let core = prog.core();
+        return prim::run(&core, vm, &p, args);
+    }
+    if meta(symbol).is_some() || symbol.starts_with("__ctor#") {
+        PrimResult::Fault(Fault::User {
             message: format!("builtin symbol `{symbol}` has no implementation yet"),
-        }),
+        })
+    } else {
+        PrimResult::Fault(Fault::User {
+            message: format!("unknown builtin symbol `{symbol}`"),
+        })
     }
 }
 
