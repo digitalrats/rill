@@ -4,7 +4,7 @@
 
 **Goal:** Collapse the parallel operation tables (`ValueBuiltinOp`, `ValueEffectOp`, `PrimOp`, `Prim`, `Op::{Builtin, Effect, CreateBuiltinCallable, CallForeign, CreateBuiltin}`) into one symbol-keyed builtin/foreign registry, with state (`State#`) passed as an ordinary value and env exposed through the builtin/foreign API, so AST/IR/machine keep only control and representation intrinsics.
 
-**Architecture:** A static registry (`backend/registry.rs`) maps symbols to `BuiltinMeta { symbol, arity, capabilities }` and one invoke function with a uniform `OpOutcome` result. Compiler primitives become `Decl::Foreign { body: ForeignBody::Host { symbol } }` with declared signatures; host entries live in `ForeignRegistry<T>` under the same contract. `Ir::builtin_table` and `FuncKind::Builtin { symbol }` replace op enums; calls are `Op::Apply`. State-taking builtins take `State#` arguments and return it in unboxed tuples; ST/IO/STM are newtypes over state-passing functions; `runST`/`run_io` create and close states. Env (memory/pages, I/O, params, state) is an explicit capability context per entry class.
+**Architecture:** A static registry (`backend/registry.rs`) maps symbols to `BuiltinMeta { symbol, arity, capabilities }` and one invoke function with a uniform `OpOutcome` result. Compiler primitives become `Decl::Foreign { body: ForeignBody::Host { symbol } }` with declared signatures; host entries live in `ForeignRegistry<T>` under the same contract. `Ir::builtin_table` and `FuncKind::Builtin { symbol }` replace op enums; calls are `Op::Apply`. State-taking builtins take `State#` arguments and return it in unboxed tuples; ST/IO/STM are newtypes over state-passing functions; `runST`/`run_io` create and close states. Env (memory/pages, I/O, params, state) is an explicit capability context per entry class. The compiler output separates the **executable program** (`CoreProgram`: function table, declarations, fragments, machine-derived flags) from the **compilation context** (`CompileMeta`: module identity, name table, exports, params, layout/sizing, and compiler-only dictionary descriptors/gaps); `compile()` returns both, and nothing compiler-only is part of the runtime image.
 
 **Tech Stack:** Rust (`rill-lang`, `rill-core`), existing AST/inference/lowering, legacy interpreter (`backend/interp.rs`) and STG backend (`backend/stg/*`), tests under `rill-lang/src/tests/`.
 
@@ -18,7 +18,8 @@
 - `State# s` is captured hidden state, not a marker or ordering token; ordering comes from `(>>=)`. ST region, World and STM stay distinct entities; share only the calling convention. No ambient state (no `region_ids.last()`/`WORLD_TOKEN` fallback).
 - Unified state representation uses unboxed tuples: `ST s a = ST (State# s -> (# State# s, a #))`, `IO a = IO (State# World -> (# State# World, a #))`; hidden array primitives use `Int#` where GHC uses `Int#`, never `Int`.
 - Builtins are ordinary Rust; off-rill-heap memory is allowed and owned through handles/`Drop`; env access (memory/io/params/state) is explicit in the registry capability class.
-- Legacy interpreter and STG backend both remain runnable during migration; each family is migrated behind the registry with a temporary `legacy_prim`/`legacy_op` bridge deleted before the final task.
+- Legacy interpreter and STG backend both remain runnable during migration; each family is migrated behind the registry with a temporary `legacy_prim`/`legacy_op` bridge deleted before the final task. The final task removes the legacy `Ir`/`backend/interp.rs` path so lowering targets `CoreProgram` directly.
+- Compiler-only data (`dicts`, `dict_gaps`, `DictDesc`, `DictSlot`, `names`, `exports`, `params`, `builtins`, layout/sizing) lives in the compilation context, never in the executable `CoreProgram` or runtime `Value`/arena types.
 - Every real divergence is a RED test; never `#[ignore]`; closed register rows deleted; regressions judged by failing-name SET (`comm -13`).
 - Gate: `RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --no-fail-fast --lib`; `cargo test -p rill-core --lib`; `cargo fmt`; probe files `rill-lang/src/tests/zz_*.rs` deleted before commit.
 - Never `git checkout/restore <file>`; restore via `git show HEAD:<file>` or `/tmp/opencode` copy; no rollback without diagnosis and explicit permission.
@@ -31,6 +32,7 @@
 - Builtins that call language closures (`map`/`filter`/`concatMap`/`modifySTRef`/`runST`/`atomically`/`orElse`/`makeInputStream`) resume through frames on both backends with no native recursion, including the deep-fold and wide-array tests.
 - Host entries and compiler builtins share one lookup/thunk/arity/force path: unknown symbols fault cleanly, partial application curries, pure entries cannot touch I/O/state, host constructors returning `Builtin` apply to buffers as ordinary values.
 - Replacing the legacy flat array layer with the eight registry symbols keeps public `Data.Array` semantics (lenient list construction, out-of-range cell faults, `Eq`/`Ord` over `assocs`, `runSTArray` freeze, buffer bridge).
+- The executable program carries no compiler-only table: `CoreProgram` has no `dicts`/`dict_gaps`/`names`/`exports`/`params`/layout; `compile()` returns code plus metadata; `dicts`/`dict_gaps` are inspectable on the metadata for diagnostics/tests only, and `DictSlot`/`DictDesc` are not part of the runtime value vocabulary or `prelude` re-exports.
 
 ---
 
@@ -358,7 +360,78 @@ git commit -m 'feat(rill-lang): add capability-based host FFI, world copies for 
 
 ---
 
-### Task 7 (optional follow-up, for the array plan): Arrays over the registry
+### Task 7: Separate the executable program from the compilation context; retire the legacy `Ir`
+
+**Files:**
+- Create: `rill-lang/src/artifact.rs` (or `compile_meta.rs`) — `CompiledModule { code: CoreProgram, meta: CompileMeta }` and `CompileMeta`
+- Modify: `rill-lang/src/ir.rs` — remove compiler-only fields from `Ir` (`dicts`, `dict_gaps`, `names`, `exports`, `params`, `builtins`, `value_state`, `num_value_regs`, `max_call_regs`, `num_buffers`, `module`) once the artifact exists; delete `Ir` after the legacy backend is gone
+- Modify: `rill-lang/src/backend/stg/ir.rs` — `CoreProgram` holds only executable tables (`funcs`, `decls`, `fragments`, plus machine-derived `suspends_calls`/`array_hole_frag`); move `param_names` out of the code image into metadata/registry
+- Modify: `rill-lang/src/dicts.rs` — `DictPlan`/`DictGap`/`DictDesc`/`DictSlot` are compiler-only; `DictSlot` moves here (or `types/`), not `arena.rs`
+- Modify: `rill-lang/src/arena.rs`, `rill-lang/src/prelude.rs` — delete `DictSlot` from the runtime module and public re-exports; delete the `DictDesc` prelude re-export
+- Modify: `rill-lang/src/lower.rs` — return `CompiledModule` (code = `CoreProgram`, meta = dictionary descriptors/gaps + layout/params/exports/names); dictionary planning stays a compiler decision, never an IR instruction or runtime value
+- Modify: `rill-lang/src/lib.rs` — `compile()` returns `CompiledModule`; `compile_eval`/`test_eval` stay `#[cfg(any(test, feature = "test-support"))]` test support (not product API)
+- Modify: `rill-lang/src/program_runner.rs`, `rill-lang/src/program.rs`, `rill-lang/src/vm.rs`, `rill-lang/src/test_runner.rs` — runner/seat read `code` and the needed `meta` fields; STG machine is the only executor
+- Modify/Delete: `rill-lang/src/backend/interp.rs`, `rill-lang/src/backend/stg/translate.rs` — delete the legacy interpreter and the `from_ir` translation once lowering emits `CoreProgram` directly
+- Test: `rill-lang/src/tests/artifact.rs` (new), `tests/dictionaries.rs`, `tests/od68_derived_context.rs`, `tests/numeric_tracks.rs`, `tests/typeclass.rs`
+
+**Interfaces:**
+- Consumes: Tasks 1–6 registry, STG core, state values, and host capabilities.
+- Produces:
+  ```rust
+  pub struct CompiledModule {
+      pub code: CoreProgram,
+      pub meta: CompileMeta,
+  }
+  pub struct CompileMeta {
+      pub module: ModuleId,
+      pub names: Interner,
+      pub exports: Vec<String>,
+      pub params: Vec<ParamDef>,
+      pub builtins: Vec<BuiltinSpec>, // until Task 6 removes the last spec table
+      pub layout: ValueLayout,
+      pub num_value_regs: usize,
+      pub max_call_regs: usize,
+      pub num_buffers: usize,
+      pub dicts: Vec<DictDesc>,        // compiler diagnostics / test introspection only
+      pub dict_gaps: Vec<DictGap>,     // compiler diagnostics only
+  }
+  ```
+  `CoreProgram` fields are only `funcs`, `decls`, `fragments`, `suspends_calls`, `array_hole_frag`; no `dicts`/`dict_gaps`/`names`/`exports`/`params`/layout. `compile_eval`/`test_eval` remain test-only (`#[cfg(any(test, feature = "test-support"))]`) and return/consume `CompiledModule` or `CoreProgram`, never a product API.
+
+- [ ] **Step 1: Write failing tests** in `artifact.rs` and update dictionary/typeclass tests to read metadata:
+  - `executable_program_has_no_compiler_tables`: compiling a program that uses `Eq`/`Num`/`Show` yields a `CompiledModule` whose `code` (`CoreProgram`) exposes no `dicts`, `dict_gaps`, `names`, `exports`, `params` or layout fields; dictionary descriptors/gaps are present on `meta` only.
+  - `dictionary_descriptors_are_compiler_metadata`: `compile("main = 1.0 + 2.0;")` has `meta.dicts` with `Num Double` and `meta.dict_gaps` empty; the executable `code` has no dictionary entries.
+  - `runtime_has_no_dictionary_vocabulary`: `arena`/`prelude` expose no `DictSlot`/`DictDesc`/`Value::Dictionary`; a compiled program's runtime image (`CoreProgram`) contains only function/declaration/fragment tables.
+  - `runner_and_seat_read_code_and_meta`: `ProgramRunner` runs `main :: IO ()` from `code` and reads `main :: IO t`/exports/params from `meta`; `compile_eval`/`test_eval` remain test-only and are not exported from the product surface.
+  - `core_program_is_the_only_lowering_target`: lowering a program produces `CompiledModule` directly; `translate.rs::from_ir` and `backend/interp.rs` are gone (compile-time check), and the full gate runs through the STG machine.
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `cargo test -p rill-lang --features dsp --lib tests::artifact tests::dictionaries tests::typeclass`
+Expected: FAIL (`CompiledModule`/`CompileMeta` absent; `CoreProgram`/`Ir` still mixed).
+
+- [ ] **Step 3: Implement the split and remove legacy `Ir`/interpreter**
+
+Introduce `CompiledModule`/`CompileMeta` in `artifact.rs`; move dictionary descriptors/gaps, name table, exports, params, builtin specs and layout/sizing out of `Ir` into `CompileMeta`; keep `DictSlot`/`DictDesc`/`DictGap` in the compiler side (`dicts.rs`/`types/`) and remove them from `arena.rs` and `prelude.rs`. Change `lower_module` to emit `CompiledModule` with `CoreProgram` as `code`; move `param_names` to metadata/registry; adapt `ProgramRunner`, `Vm::seat`, `TestRunner`, `test_eval` and `compile_eval` to the split; keep `compile_eval`/`test_eval` under test-support. Port the remaining legacy-interpreter tests to `TestRunner`/STG machine, then delete `backend/interp.rs` and `translate.rs` (and `Ir` if no caller remains). Dictionary planning remains compile-time only: no runtime `Value::Dictionary`, no dictionary fields in `CoreProgram`, no `DictSlot`/`DictDesc` in runtime modules.
+
+- [ ] **Step 4: Run tests + full gate**
+
+Run: `cargo test -p rill-lang --features dsp --lib tests::artifact tests::dictionaries tests::od68_derived_context tests::numeric_tracks tests::typeclass tests::stg_ tests::io_is_a_region`, then:
+`RUST_MIN_STACK=33554432 cargo test -r -p rill-lang --features dsp --no-fail-fast --lib > /tmp/opencode/gate-stg-artifact.txt 2>&1`
+`cargo test -p rill-core --lib`
+Compare failing-name sets with `comm -13` against the last green gate artifact (expect empty difference). Verify `rg 'DictSlot|DictDesc|DictGap|\.dicts\b|\.dict_gaps\b' rill-lang/src/backend rill-lang/src/arena.rs rill-lang/src/prelude.rs` is empty for runtime modules, and `rg 'compile_eval|test_eval' rill-lang/src/lib.rs` shows only test-support declarations/uses.
+
+- [ ] **Step 5: Commit**
+
+```bash
+cargo fmt
+git add rill-lang/src/artifact.rs rill-lang/src/ir.rs rill-lang/src/backend rill-lang/src/dicts.rs rill-lang/src/arena.rs rill-lang/src/prelude.rs rill-lang/src/lower.rs rill-lang/src/lib.rs rill-lang/src/program_runner.rs rill-lang/src/program.rs rill-lang/src/vm.rs rill-lang/src/test_runner.rs rill-lang/src/tests docs/superpowers
+git commit -m 'refactor(rill-lang): separate executable core program from compile metadata and retire legacy Ir'
+```
+
+---
+
+### Task 8 (optional follow-up, for the array plan): Arrays over the registry
 
 **Files:**
 - Modify: `rill-lang/src/types/compiler.rs` (`Decl::Data` shapes for `Array`/`STArray` with `Array#`/`MutableArray#` fields; eight hidden array primitive declarations with `Int#`/`State#`/`Array#`/`(# ... #)` signatures)
@@ -379,3 +452,5 @@ cargo fmt
 git add rill-lang/src rill-lang/src/tests
 git commit -m 'feat(rill-lang): implement GHC-shape arrays over the builtin symbol registry'
 ```
+
+---
