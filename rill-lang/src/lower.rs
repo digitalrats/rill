@@ -298,6 +298,18 @@ fn is_concrete_ty(v: &ValueTy) -> bool {
 /// pin the wrong parameter — e.g. `first: m a` matching `List Int` binds `m`
 /// before discovering `a` disagrees), and an unresolved placeholder keeps the
 /// parameterized type opaque (`Data("Kleisli", [])`), exactly as before.
+/// Replace the innermost unresolved result of a thunk nest with `scheme_ret`
+/// when it is a bare variable; concrete results are kept as they are.
+fn replace_unresolved_tail(t: &ValueTy, scheme_ret: Option<&ValueTy>) -> ValueTy {
+    match t {
+        ValueTy::Var(_) => scheme_ret.cloned().unwrap_or_else(|| t.clone()),
+        ValueTy::Thunk(p, r) => {
+            ValueTy::thunk(p.as_ref().clone(), replace_unresolved_tail(r, scheme_ret))
+        }
+        other => other.clone(),
+    }
+}
+
 fn record_args_from_fields(
     fields: &[(String, ValueTy, bool)],
     field_tys: &[ValueTy],
@@ -1116,6 +1128,34 @@ fn check_specialized_result(
 /// 2010 §4.4.3.1, so arity is a property of the BODY).
 fn is_local_function(d: &Decl) -> bool {
     d.arity() > 0
+}
+
+/// Whether a CAF body is already a VALUE, so inlining it at a lazy reference
+/// evaluates nothing. A literal, λ, constructor application, unit or character
+/// is a value; a reference is not (it may name another CAF to resolve), and an
+/// application / `let` / `match` / `do` is a computation that must be
+/// suspended when the reference is demanded lazily.
+impl Lowerer<'_> {
+    fn caf_body_is_value(&self, e: &Expr) -> bool {
+        match e {
+            Expr::IntegerLit(_, _)
+            | Expr::FractionalLit(_, _, _)
+            | Expr::Void(_)
+            | Expr::Ch(_, _)
+            | Expr::Lambda { .. }
+            | Expr::Ctor { .. } => true,
+            Expr::Annot { expr, .. } => self.caf_body_is_value(expr),
+            // A positional constructor application `Just x` / `Circle 1.5` is
+            // a VALUE: its arguments are stored lazily, so constructing it
+            // evaluates no computation. A function application is not.
+            Expr::Apply { .. } => e
+                .flatten_apply()
+                .0
+                .callee_ref_name()
+                .is_some_and(|name| self.sum_ctor(name).is_some()),
+            _ => false,
+        }
+    }
 }
 
 /// Restores a table when its frame ends.
@@ -2797,10 +2837,31 @@ impl<'a> Lowerer<'a> {
         // whose lowered body re-enters the shared-cell decl's compile, recursing
         // forever. Only a COMPOUND expression (`tail fibs`) becomes a thunk.
         match e {
-            // A bare reference is already lazy: to a shared-cell decl it is its
-            // thunk/closure in the cell; to anything else it is a capture or an
-            // inlined constant — never a computation that must be suspended.
-            Expr::Ref(..) => {
+            // A bare reference is lazy when it denotes an already-computed
+            // value: a shared-cell decl (its thunk in the cell), a capture, a
+            // λ-parameter, or a literal constant. A reference to a top-level
+            // CAF whose body is a COMPOUND expression (`undefined = error …`)
+            // is NOT: inlining it here would run the computation at the
+            // reference, so `case undefined of { x -> 1.0 }` would fault
+            // instead of matching the variable pattern (Haskell 2010 §3.17.2,
+            // STG: a CAF is entered only when demanded). Such a reference is
+            // suspended exactly like the compound expression itself.
+            Expr::Ref(name, owner, _) => {
+                if self.policy.allow_cycles
+                    && !self.value_locals.iter().any(|s| s.contains_key(name))
+                    && !self.fragment_captures.iter().any(|(n, _)| n == name)
+                {
+                    if let Some(decl) = self.lookup(name, *owner).cloned() {
+                        if let Decl::Eval { body, .. } = &decl {
+                            if decl.arity() == 0
+                                && !self.recursive_locals.contains(name)
+                                && !self.caf_body_is_value(body)
+                            {
+                                return self.lower_lazy_arg_with_ty(body, expected);
+                            }
+                        }
+                    }
+                }
                 return self.lower_value_expected(e, expected);
             }
             Expr::Lambda { .. } | Expr::FractionalLit(_, _, _) | Expr::IntegerLit(_, _) => {
@@ -14743,6 +14804,12 @@ impl<'a> Lowerer<'a> {
         // a closure body is its own fragment, so no call-site expected type can
         // reach it, and `f :: Double -> Double; f p = 1234…890` otherwise
         // lowered the literal on the `Int` track.
+        // A NULLARY binding's declared type (`x :: Integer`) is the body's
+        // expectation exactly as a function's declared result leaf is: the
+        // shared-cell thunk is compiled in its own fragment, so no call site's
+        // expectation reaches the body. Without this, `x :: Integer;
+        // x = fromIntegral (3 :: Int)` lowered the body with no expected type
+        // and `fromIntegral` reported "the expected type is not concrete".
         let declared_result = self.declared_result_leaf(name);
         // A RECURSIVE BODY IS COMPILED AGAINST THE CALL'S DICTIONARY.
         //
@@ -14915,6 +14982,21 @@ impl<'a> Lowerer<'a> {
             // what makes `f 2` an `Integer` constant rather than a `Double`
             // constant in an `Integer` fragment slot.
             let arg_tys = self.closure_param_tys(name, decl_params.len());
+            // The fragment's result is a reconstruction from the ONE λ level's
+            // body; a recursive reference inside that body reads the closure's
+            // in-flight shared cell and can come back as a bare fresh variable
+            // although the declaration's scheme pins the result
+            // (`(++) :: [a] -> [a] -> [a]`). Replace an unresolved innermost
+            // result with the scheme's, leaving a concrete one (a pinned
+            // specialisation) untouched.
+            let ret_ty = match (&ret_ty, self.decl_result_tys(name)) {
+                (ValueTy::Var(_), Some(tys)) => tys.first().cloned().unwrap_or(ret_ty),
+                (ValueTy::Thunk(p, r), Some(tys)) => {
+                    let inner = replace_unresolved_tail(r, tys.first());
+                    ValueTy::thunk(p.as_ref().clone(), inner)
+                }
+                _ => ret_ty,
+            };
             nest_value_thunk(&arg_tys, ret_ty)
         } else {
             ret_ty
@@ -16467,6 +16549,23 @@ impl<'a> Lowerer<'a> {
                     span: g.span(),
                 });
             }
+            // The guard is DEMANDED here: it must be evaluated to a Bool
+            // constructor before its tag is inspected. A guard that is a
+            // shared-cell thunk (`otherwise`, a top-level Bool binding) or a
+            // suspended comparison would otherwise not be a `Sum` at the
+            // branch, and the tag test would miss. Forcing is the test's
+            // demand, not the binding's (Haskell 2010 §3.13).
+            let guard_reg = {
+                let forced = self.fresh_value_reg();
+                self.emit_value(Stmt::Let {
+                    dst: Some(forced),
+                    rhs: Rhs::Prim {
+                        op: Op::Demand,
+                        args: vec![Atom::Reg(guard_reg)],
+                    },
+                });
+                forced
+            };
             let body_b = self.new_value_block();
             // A guard evaluates to a `Bool` SUM value, so the test is the
             // constructor-tag branch (`True` is tag 1).

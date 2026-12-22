@@ -911,7 +911,11 @@ impl<'a> Parser<'a> {
             | Tok::Ch(_)
             | Tok::Tilde => true,
             Tok::Symbol(s) if s == "-" => true,
-            Tok::Bang => is_attached_bang(self.toks, self.cur()),
+            // `!x` is a BANG PARAMETER (parse_param), not a bang PATTERN: the
+            // marker belongs on `Param.bang` so the fragment forces on entry
+            // and the parameter keeps its name (`\!x -> …`). Routing it through
+            // `parse_apat` renamed the parameter to `$\…` and lost the bang.
+            Tok::Bang => false,
             Tok::Ident(n) if n.chars().next().is_some_and(char::is_uppercase) => true,
             Tok::Ident(_) => {
                 // `xs@pat` is an as-pattern PARAMETER, not a plain variable

@@ -419,6 +419,20 @@ fn desugar_equations(
         }
     }
 
+    // A single equation whose arguments are all variable patterns binds them
+    // directly: nothing is tested, so a `case` over the tuple would be a match
+    // on irrefutable patterns that only re-binds the same names. Keeping the
+    // user's names as the λ parameters is the same translation with the
+    // guaranteed-matching case elided (Haskell 2010 §4.4.3.1), and it lets the
+    // parameter types carry straight into the body.
+    if let [only] = equations {
+        if all_variable_patterns(&only.patterns) {
+            let params = variable_params(&only.patterns, span)?;
+            let body = equation_leaf(only, &params, module)?;
+            return Ok(curried_eval_def(name, params, body, sig, span, module));
+        }
+    }
+
     // Haskell 2010 §4.4.3.1's Translation: the group becomes ONE `case` over
     // the argument tuple, with one arm per equation in SOURCE ORDER. A
     // variable pattern in an arm matches whatever is in its position, so the
@@ -1199,19 +1213,19 @@ mod tests {
         let Expr::Match { arms, .. } = body.as_ref() else {
             panic!("expected a match, got {body:?}");
         };
-        // One arm for the literal equation and one for the variable catch-all.
-        // The catch-all is a wildcard: its body re-binds the equation's own name
-        // (`x`) to the shared argument parameter with a transparent `let`.
+        // One arm for the literal equation and one for the variable equation, in
+        // source order (Haskell 2010 §4.4.3.1: one `case` over the argument
+        // tuple, one arm per equation, each arm's own pattern binding the names
+        // the equation wrote).
         assert_eq!(arms.len(), 2);
         assert!(matches!(
             &arms[0].pattern,
             Pattern::FractionalLit(v, _) if **v == BigRational::from_integer(0.into())
         ));
-        assert!(matches!(arms[1].pattern, Pattern::Wild));
+        assert!(matches!(&arms[1].pattern, Pattern::Var(n) if n == "x"));
         assert!(
-            matches!(&arms[1].guards[0].1, Expr::Let { decls, .. }
-                if matches!(&decls[0], Decl::Eval { name, .. } if name == "x")),
-            "the catch-all must re-bind `x`: {:?}",
+            matches!(&arms[1].guards[0].1, Expr::Ref(n, _, _) if n == "x"),
+            "the catch-all body must read the equation's own `x`: {:?}",
             arms[1].guards[0].1
         );
     }
