@@ -109,15 +109,25 @@ is freed by Rust `Drop` when the handle dies.
   `exec_effect` special handling, `finish_st_effect`/`finish_stm`/`finish_io`
   and the legacy lowering tables (`value_builtin_from`,
   `value_builtin_ty_from`, `is_collection_op`) are removed.
+- **Executable program vs compile metadata.** `Ir` currently mixes the
+  executable image with compiler-only context; the target artifact separates
+  them: `CoreProgram` (function table, declarations, fragments, machine-derived
+  flags) is the executable program, and `CompileMeta` (module identity, name
+  table, exports, parameters, layout/sizing, builtin specs, compiler-only
+  dictionary descriptors/gaps) is the compilation context. `compile()` returns
+  both; no compiler-only table is part of the runtime image. Dictionary
+  planning is a compiler decision and never a runtime value.
 
 ## Non-goals
 
 - No change to Haskell 2010 conformance, rank-N polymorphism, lexer/parser
   rules (`#` stays rejected in source text; no `#` names in text modules).
-- No switch of `ProgramRunner`/`test_eval` to the STG backend in this plan;
-  the legacy interpreter stays as a second executor until parity is proven,
-  but it uses the same symbol registry, so the switch is mechanical and no op
-  enum survives.
+- No switch of `ProgramRunner`/`test_eval` to the STG backend until Tasks 1–6
+  reach parity; the legacy interpreter stays as a second executor during
+  migration, but it uses the same symbol registry, so the switch is mechanical
+  and no op enum survives. Task 7 then makes the STG machine the only
+  executor, separates `CoreProgram` (code) from `CompileMeta` (compile
+  context), and deletes legacy `Ir`/`backend/interp.rs`.
 - No real OS-thread scheduler; fork/thread work here is limited to the data
   model (child world copies over shared `Arc` parts) and existing fork
   semantics.
@@ -242,6 +252,48 @@ pub enum ForeignBody {
   `Apply`, `Force`/`Demand`, `Case`/`Jump`/`Halt`, `Project`, `UpdateField`,
   `Unwrap`, `Move`/`Copy`/`Drop`, `BindCell`/`ReadCell`/`WriteCell`, and the two
   fault intrinsics. Everything else is a function-table entry.
+
+### 3a. Compiler artifact: code vs metadata
+
+`Ir` today carries both the executable image and compiler bookkeeping in one
+struct. The target splits them:
+
+```rust
+pub struct CompiledModule {
+    pub code: CoreProgram,   // executable: funcs, decls, fragments, machine flags
+    pub meta: CompileMeta,   // compiler context
+}
+pub struct CompileMeta {
+    pub module: ModuleId,
+    pub names: Interner,
+    pub exports: Vec<String>,
+    pub params: Vec<ParamDef>,
+    pub builtins: Vec<BuiltinSpec>, // deleted with Task 6
+    pub layout: ValueLayout,
+    pub num_value_regs: usize,
+    pub max_call_regs: usize,
+    pub num_buffers: usize,
+    pub dicts: Vec<DictDesc>,       // compile-time only, for diagnostics/tests
+    pub dict_gaps: Vec<DictGap>,    // compile-time only, for diagnostics
+}
+```
+
+- `CoreProgram` holds only `funcs`, `decls`, `fragments`, `suspends_calls`,
+  `array_hole_frag`; `param_names` moves to metadata/registry. No `dicts`,
+  `dict_gaps`, `names`, `exports`, `params`, layout or `builtins` in the
+  runtime image.
+- Dictionary planning (`dicts::plan` → `DictDesc`/`DictGap`/`DictSlot`) stays a
+  compiler decision: lowering uses it to choose method fragments and emits
+  ordinary calls; the descriptors are reported on `CompileMeta` for
+  diagnostics/tests only. `DictSlot`/`DictDesc` are removed from
+  `arena.rs`/`prelude.rs`; no runtime `Value::Dictionary` exists (already
+  deleted).
+- Lowering targets `CoreProgram` directly; `stg::translate::from_ir` and the
+  legacy recursive interpreter (`backend/interp.rs`) are deleted once
+  `ProgramRunner`/`seat`/tests run on the STG machine.
+- `compile_eval`/`test_eval` are test-only (`#[cfg(any(test,
+  feature = "test-support"))]`) support, never a product API; they consume
+  `CompiledModule`/`CoreProgram`.
 
 ### 4. State (`State#`) is a value, not an effect opcode
 
@@ -402,6 +454,10 @@ design plugs in:
 | `value_builtin_from`/`value_builtin_ty_from`/`is_collection_op` | declared `Decl::Foreign` signatures |
 | `Ir::builtins: Vec<BuiltinSpec>` recipes, `Op::CreateBuiltin`, `Op::CallForeign` | host registry entries / `HostResult::Builtin` |
 | legacy flat array ops and `Data.Array` exports of them | eight hidden array symbols + text `Data.Array` |
+| `Ir` (mixed code + compile context) | `CompiledModule { code: CoreProgram, meta: CompileMeta }` |
+| `Ir::{dicts, dict_gaps, names, exports, params, builtins, value_state, num_value_regs, max_call_regs, num_buffers, module}` | `CompileMeta` fields |
+| `arena::DictSlot` / `prelude::{DictSlot, DictDesc}` | compiler-only `dicts` module types, not runtime/prelude |
+| `backend::interp` legacy executor and `translate::from_ir` | STG machine over `CoreProgram` as the only executor |
 
 Kept machine intrinsics: `Apply`, `Force`/`Demand`, `Case`/`Jump`/`Halt`,
 `Project`, `UpdateField`, `Unwrap`, `Move`/`Copy`/`Drop`,
@@ -420,6 +476,12 @@ remain unboxed payloads only.
 - `runSTArray` lowering keeps its effect arm only until the array task
   replaces it with the library wrapper; its inference path is already general
   rank-N.
+- After parity (Tasks 1–6), Task 7 separates the executable `CoreProgram` from
+  `CompileMeta`, switches `ProgramRunner`/`seat`/`test_eval` to the STG
+  machine, and deletes legacy `Ir`/`backend/interp.rs`/`translate.rs`.
+- The old value surface has no product API: `compile_eval`/`test_eval` are
+  test support only; dictionary descriptors/gaps remain available on
+  `CompileMeta` for diagnostics and tests.
 
 ### 10. Tests
 
@@ -440,6 +502,12 @@ remain unboxed payloads only.
   region rejected).
 - Arrays: the array design's tests plus a check that all eight primitives are
   registry symbols and no new machine instruction exists.
+- Artifact split: a compiled module exposes `code: CoreProgram` with only
+  executable tables and `meta: CompileMeta` with names/exports/params/layout;
+  dictionary descriptors/gaps appear on the metadata only; `arena`/`prelude`
+  expose no dictionary vocabulary; `ProgramRunner`/`seat` read code and
+  metadata separately; `translate::from_ir` and `backend/interp.rs` are gone
+  and the full gate runs through the STG machine.
 - Gate: full release gate and `rill-core` lib; compare failing-name sets with
   `comm -13`; `cargo fmt`.
 
@@ -470,3 +538,10 @@ remain unboxed payloads only.
 7. **Goal of the initiative.** Maximally simplify VM/AST/IR: keep only
    control/representation intrinsics; everything else is a function in one
    table.
+8. **Code and compile context are separate.** `Ir` mixes the executable image
+   with compiler context; the artifact is `CompiledModule { code: CoreProgram,
+   meta: CompileMeta }`. `dicts`/`dict_gaps` (and `names`/`exports`/`params`/
+   `builtins`/layout) are compiler metadata, never part of the runtime image;
+   `DictSlot`/`DictDesc`/`DictGap` are not runtime/prelude vocabulary;
+   lowering emits `CoreProgram` directly and the legacy `Ir`/interpreter are
+   retired. `compile_eval`/`test_eval` stay test-only.
