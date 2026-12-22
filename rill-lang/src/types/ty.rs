@@ -12845,11 +12845,7 @@ impl TypeEnv {
                 Some(d) => self.validate_body_type_names(d, tyvars, from),
                 None => Ok(()),
             },
-            Expr::IntegerLit(..)
-            | Expr::FractionalLit(..)
-            | Expr::Void(..)
-            | Expr::Ch(..)
-            | Expr::Ref(..) => Ok(()),
+            Expr::NumericLit(..) | Expr::Void(..) | Expr::Ch(..) | Expr::Ref(..) => Ok(()),
         }
     }
 

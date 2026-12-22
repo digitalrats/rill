@@ -121,7 +121,9 @@ fn component_pattern_is_checked_against_the_component_type() {
         TypeExpr::TUnboxedTuple2(Box::new(int_t()), Box::new(TypeExpr::TName("Bool".into()))),
         Pattern::UnboxedTuple2(
             Box::new(Pattern::Var("x".to_string())),
-            Box::new(Pattern::IntegerLit(crate::ast::IntLit::Small(0))),
+            Box::new(Pattern::NumericLit(crate::ast::NumericLit::Integer(
+                crate::ast::IntLit::Small(0),
+            ))),
         ),
         Expr::Ref("x".to_string(), ModuleId::default(), sp()),
     );

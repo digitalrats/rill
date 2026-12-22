@@ -47,8 +47,253 @@ pub fn desugar_program(
     //
     // `curry_expr` is idempotent: an already-unary `Apply` has nothing to
     // split, and a `Kernel` node has no name to rebind.
+    let mut counter = 0usize;
+    rewrite_literal_patterns_decls(&mut program.decls, owner, &mut counter);
     crate::parser::curry_program(program);
     Ok(())
+}
+
+/// Haskell 2010 §3.17.2: a literal pattern (`k` numeric, character, or string)
+/// matches `v` iff `v == k`, where `(==)` is overloaded at the pattern's type.
+/// The translation is uniform for every literal kind: bind the scrutinee to a
+/// fresh variable and test `fresh == k` in the arm's guard. The static class
+/// constraints (`Num`/`Fractional`, and `Eq` from the test) then fall out of
+/// the ordinary typing of `(==)` and the literal — no constructor pattern over
+/// an unlifted representation constructor is ever produced.
+fn rewrite_literal_patterns_decls(
+    decls: &mut [Decl],
+    owner: crate::types::ty::ModuleId,
+    counter: &mut usize,
+) {
+    for d in decls.iter_mut() {
+        match d {
+            Decl::Eval {
+                body, where_decls, ..
+            } => {
+                rewrite_literal_patterns_decls(where_decls, owner, counter);
+                rewrite_literal_patterns_expr(body, owner, counter);
+            }
+            Decl::Class { defaults, .. } => {
+                for (_, body) in defaults.iter_mut() {
+                    rewrite_literal_patterns_expr(body, owner, counter);
+                }
+            }
+            Decl::Instance { method_bodies, .. } => {
+                for (_, body) in method_bodies.iter_mut() {
+                    rewrite_literal_patterns_expr(body, owner, counter);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_literal_patterns_expr(
+    e: &mut Expr,
+    owner: crate::types::ty::ModuleId,
+    counter: &mut usize,
+) {
+    match e {
+        Expr::Apply { callee, arg, .. } => {
+            rewrite_literal_patterns_expr(callee, owner, counter);
+            rewrite_literal_patterns_expr(arg, owner, counter);
+        }
+        Expr::Neg(inner, _) => rewrite_literal_patterns_expr(inner, owner, counter),
+        Expr::Let { decls, body, .. } => {
+            rewrite_literal_patterns_decls(decls, owner, counter);
+            rewrite_literal_patterns_expr(body, owner, counter);
+        }
+        Expr::Ctor { fields, .. } => {
+            for (_, f) in fields.iter_mut() {
+                rewrite_literal_patterns_expr(f, owner, counter);
+            }
+        }
+        Expr::ActorParam {
+            default: Some(d), ..
+        } => rewrite_literal_patterns_expr(d, owner, counter),
+        Expr::FieldProject { record, .. } => rewrite_literal_patterns_expr(record, owner, counter),
+        Expr::FieldUpdate { record, value, .. } => {
+            rewrite_literal_patterns_expr(record, owner, counter);
+            rewrite_literal_patterns_expr(value, owner, counter);
+        }
+        Expr::Lambda { body, .. } => rewrite_literal_patterns_expr(body, owner, counter),
+        Expr::Annot { expr, .. } => rewrite_literal_patterns_expr(expr, owner, counter),
+        Expr::Match {
+            scrutinee,
+            arms,
+            span,
+        } => {
+            rewrite_literal_patterns_expr(scrutinee, owner, counter);
+            let span = *span;
+            for arm in arms.iter_mut() {
+                let (new_pat, conds) = rewrite_literal_pattern(&arm.pattern, owner, span, counter);
+                arm.pattern = new_pat;
+                if !conds.is_empty() {
+                    // The literal test precedes any written guard: it is part
+                    // of matching the pattern (§3.17.2), and a failed test
+                    // falls to the next alternative/arm like a failed guard.
+                    let lit_guard = conj_conds(conds, owner, span);
+                    for (g, _) in arm.guards.iter_mut() {
+                        *g = Some(match g.take() {
+                            Some(existing) => Expr::apply_chain(
+                                "&&",
+                                vec![lit_guard.clone(), existing],
+                                owner,
+                                span,
+                            ),
+                            None => lit_guard.clone(),
+                        });
+                    }
+                }
+                for (g, b) in arm.guards.iter_mut() {
+                    if let Some(g) = g {
+                        rewrite_literal_patterns_expr(g, owner, counter);
+                    }
+                    rewrite_literal_patterns_expr(b, owner, counter);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn conj_conds(mut conds: Vec<Expr>, owner: crate::types::ty::ModuleId, span: Span) -> Expr {
+    let mut acc = conds.remove(0);
+    for c in conds {
+        acc = Expr::apply_chain("&&", vec![acc, c], owner, span);
+    }
+    acc
+}
+
+/// Rewrite one pattern: literal subpatterns become fresh variables plus
+/// `fresh == literal` conditions (in left-to-right order).
+fn rewrite_literal_pattern(
+    p: &Pattern,
+    owner: crate::types::ty::ModuleId,
+    span: Span,
+    counter: &mut usize,
+) -> (Pattern, Vec<Expr>) {
+    match p {
+        Pattern::NumericLit(nl) => {
+            let fresh = fresh_lit_name(counter);
+            let lit = Expr::NumericLit(nl.clone(), span);
+            let cond = Expr::apply_chain(
+                "==",
+                vec![Expr::Ref(fresh.clone(), owner, span), lit],
+                owner,
+                span,
+            );
+            (Pattern::Var(fresh), vec![cond])
+        }
+        Pattern::CharLit(c) => {
+            let fresh = fresh_lit_name(counter);
+            let lit = Expr::Ch(*c, span);
+            let cond = Expr::apply_chain(
+                "==",
+                vec![Expr::Ref(fresh.clone(), owner, span), lit],
+                owner,
+                span,
+            );
+            (Pattern::Var(fresh), vec![cond])
+        }
+        Pattern::StrLit(text) => {
+            let fresh = fresh_lit_name(counter);
+            let lit = string_literal_expr(text, owner, span);
+            let cond = Expr::apply_chain(
+                "==",
+                vec![Expr::Ref(fresh.clone(), owner, span), lit],
+                owner,
+                span,
+            );
+            (Pattern::Var(fresh), vec![cond])
+        }
+        Pattern::Ctor(name, o, args) => {
+            let mut conds = Vec::new();
+            let new_args = args
+                .iter()
+                .map(|a| {
+                    let (na, cs) = rewrite_literal_pattern(a, owner, span, counter);
+                    conds.extend(cs);
+                    na
+                })
+                .collect();
+            (Pattern::Ctor(name.clone(), *o, new_args), conds)
+        }
+        Pattern::Record(ctor, o, fields) => {
+            let mut conds = Vec::new();
+            let new_fields = fields
+                .iter()
+                .map(|(fname, a)| {
+                    let (na, cs) = rewrite_literal_pattern(a, owner, span, counter);
+                    conds.extend(cs);
+                    (fname.clone(), na)
+                })
+                .collect();
+            (Pattern::Record(ctor.clone(), *o, new_fields), conds)
+        }
+        Pattern::As(name, inner) => {
+            let (ni, cs) = rewrite_literal_pattern(inner, owner, span, counter);
+            (Pattern::As(name.clone(), Box::new(ni)), cs)
+        }
+        Pattern::Bang(inner) => {
+            let (ni, cs) = rewrite_literal_pattern(inner, owner, span, counter);
+            (Pattern::Bang(Box::new(ni)), cs)
+        }
+        // `~apat` matches without testing, so its literal subpatterns are NOT
+        // turned into guards (they only matter lazily, when a bound variable is
+        // demanded — `lower_irrefutable_bind` performs that deferred match).
+        Pattern::Irrefutable(inner) => (Pattern::Irrefutable(inner.clone()), Vec::new()),
+        Pattern::UnboxedTuple1(a) => {
+            let (na, cs) = rewrite_literal_pattern(a, owner, span, counter);
+            (Pattern::UnboxedTuple1(Box::new(na)), cs)
+        }
+        Pattern::UnboxedTuple2(a, b) => {
+            let (na, ca) = rewrite_literal_pattern(a, owner, span, counter);
+            let (nb, cb) = rewrite_literal_pattern(b, owner, span, counter);
+            let mut cs = ca;
+            cs.extend(cb);
+            (Pattern::UnboxedTuple2(Box::new(na), Box::new(nb)), cs)
+        }
+        Pattern::UnboxedTuple3(a, b, c) => {
+            let (na, ca) = rewrite_literal_pattern(a, owner, span, counter);
+            let (nb, cb) = rewrite_literal_pattern(b, owner, span, counter);
+            let (nc, cc) = rewrite_literal_pattern(c, owner, span, counter);
+            let mut cs = ca;
+            cs.extend(cb);
+            cs.extend(cc);
+            (
+                Pattern::UnboxedTuple3(Box::new(na), Box::new(nb), Box::new(nc)),
+                cs,
+            )
+        }
+        other => (other.clone(), Vec::new()),
+    }
+}
+
+fn fresh_lit_name(counter: &mut usize) -> String {
+    let n = *counter;
+    *counter += 1;
+    format!("$lit{n}")
+}
+
+/// The expression form of a string literal (`String = [Char]`): a cons chain
+/// of character literals, exactly as the parser builds one.
+fn string_literal_expr(s: &str, owner: crate::types::ty::ModuleId, span: Span) -> Expr {
+    let mut acc = Expr::Ref(crate::types::ty::LIST_TY.to_string(), owner, span);
+    if s.is_empty() {
+        return Expr::Annot {
+            expr: Box::new(acc),
+            ty: crate::ast::TypeExpr::TApp(
+                crate::types::ty::LIST_TY.to_string(),
+                vec![crate::ast::TypeExpr::TName("Char".to_string())],
+            ),
+            span,
+        };
+    }
+    for c in s.chars().rev() {
+        acc = Expr::apply_chain(":", vec![Expr::Ch(c, span), acc], owner, span);
+    }
+    acc
 }
 
 /// Desugar a definition list: a whole program, a `where` block, or a `let`
@@ -251,8 +496,7 @@ fn bound_pattern_vars(p: &Pattern) -> Vec<String> {
 fn collect_bound_vars(p: &Pattern, out: &mut Vec<String>) {
     match p {
         Pattern::Var(n) => out.push(n.clone()),
-        Pattern::Wild | Pattern::IntegerLit(_) | Pattern::FractionalLit(_, _) | Pattern::Lit(_) => {
-        }
+        Pattern::Wild | Pattern::NumericLit(_) | Pattern::CharLit(_) | Pattern::StrLit(_) => {}
         Pattern::Ctor(_, _, ps) => {
             for p in ps {
                 collect_bound_vars(p, out);
@@ -408,15 +652,12 @@ fn desugar_equations(
         });
     }
 
-    // A single equation with variable-only arguments binds them directly:
-    // nothing branches on a pattern, so no match is needed. Its `where` block
-    // wraps the body and a guarded equation keeps the guard-match shape.
-    if let [only] = equations {
-        if all_variable_patterns(&only.patterns) {
-            let params = variable_params(&only.patterns, span)?;
-            let body = equation_leaf(only, &params, module)?;
-            return Ok(curried_eval_def(name, params, body, sig, span, module));
-        }
+    // Haskell 2010 §3.17: a pattern is LINEAR — no variable may be bound twice
+    // in the same pattern. A function's argument patterns are ONE tuple pattern
+    // in the Report's translation (§4.4.3.1), so `f x x = …` is as non-linear as
+    // `f (x, x) = …` even when every individual argument is a variable.
+    for eq in equations {
+        check_equation_linearity(&eq.patterns, eq.span)?;
     }
 
     // A single equation whose arguments are all variable patterns binds them
@@ -914,6 +1155,63 @@ fn variable_params_or_fresh(
     Ok(params)
 }
 
+/// Reject a duplicate variable across one equation's argument patterns
+/// (Haskell 2010 §3.17 linearity; the patterns form one tuple pattern in
+/// §4.4.3.1's translation).
+fn check_equation_linearity(patterns: &[Pattern], span: Span) -> Result<(), CompileError> {
+    fn walk(p: &Pattern, seen: &mut Vec<String>, span: Span) -> Result<(), CompileError> {
+        match p {
+            Pattern::Var(n) => {
+                if seen.iter().any(|s| s == n) {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "conflicting definitions for `{n}`: the pattern is not linear"
+                        ),
+                        span,
+                    });
+                }
+                seen.push(n.clone());
+                Ok(())
+            }
+            Pattern::Wild | Pattern::NumericLit(_) | Pattern::CharLit(_) | Pattern::StrLit(_) => {
+                Ok(())
+            }
+            Pattern::Ctor(_, _, args) => {
+                for a in args {
+                    walk(a, seen, span)?;
+                }
+                Ok(())
+            }
+            Pattern::Record(_, _, fields) => {
+                for (_, a) in fields {
+                    walk(a, seen, span)?;
+                }
+                Ok(())
+            }
+            Pattern::As(name, inner) => {
+                walk(&Pattern::Var(name.clone()), seen, span)?;
+                walk(inner, seen, span)
+            }
+            Pattern::Irrefutable(inner) | Pattern::Bang(inner) => walk(inner, seen, span),
+            Pattern::UnboxedTuple1(a) => walk(a, seen, span),
+            Pattern::UnboxedTuple2(a, b) => {
+                walk(a, seen, span)?;
+                walk(b, seen, span)
+            }
+            Pattern::UnboxedTuple3(a, b, c) => {
+                walk(a, seen, span)?;
+                walk(b, seen, span)?;
+                walk(c, seen, span)
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    for p in patterns {
+        walk(p, &mut seen, span)?;
+    }
+    Ok(())
+}
+
 /// Whether an equation is written with no guard at all (`f x = e`).
 fn is_unconditional(equation: &Equation) -> bool {
     matches!(equation.guards.as_slice(), [(None, _)])
@@ -1131,11 +1429,7 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
             ty,
             span,
         },
-        other @ (Expr::IntegerLit(..)
-        | Expr::FractionalLit(..)
-        | Expr::Void(..)
-        | Expr::Ch(..)
-        | Expr::Ref(..)) => other,
+        other @ (Expr::NumericLit(..) | Expr::Void(..) | Expr::Ch(..) | Expr::Ref(..)) => other,
     })
 }
 
@@ -1220,7 +1514,8 @@ mod tests {
         assert_eq!(arms.len(), 2);
         assert!(matches!(
             &arms[0].pattern,
-            Pattern::FractionalLit(v, _) if **v == BigRational::from_integer(0.into())
+            Pattern::NumericLit(crate::ast::NumericLit::Fractional(v, _))
+                if **v == BigRational::from_integer(0.into())
         ));
         assert!(matches!(&arms[1].pattern, Pattern::Var(n) if n == "x"));
         assert!(

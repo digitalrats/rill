@@ -122,7 +122,7 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
     // second parameter list existed beside the body.
     let inner = lambda_body(&body);
     assert!(
-        matches!(inner, Expr::FractionalLit(_, t, _) if t == "3.0"),
+        matches!(inner, Expr::NumericLit(crate::ast::NumericLit::Fractional(_, t), _) if t == "3.0"),
         "expected the 3-D instance body, got {body:?}"
     );
     let (_, _, body) = env
@@ -130,7 +130,7 @@ fn resolve_method_uses_the_full_applied_type_as_key() {
         .expect("`C Idx1` resolves by its own index type");
     let inner = lambda_body(&body);
     assert!(
-        matches!(inner, Expr::FractionalLit(_, t, _) if t == "2.0"),
+        matches!(inner, Expr::NumericLit(crate::ast::NumericLit::Fractional(_, t), _) if t == "2.0"),
         "expected the 2-D instance body, got {body:?}"
     );
 }

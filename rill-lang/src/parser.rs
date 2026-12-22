@@ -279,6 +279,7 @@ fn plain_definition(
         return None;
     }
     let mut params = Vec::with_capacity(eq.patterns.len());
+    let mut seen: Vec<&str> = Vec::with_capacity(eq.patterns.len());
     for (pat, span) in eq.patterns.iter().zip(spans) {
         let (bang, inner) = match pat {
             Pattern::Bang(inner) => (true, inner.as_ref()),
@@ -287,6 +288,14 @@ fn plain_definition(
         let Pattern::Var(name) = inner else {
             return None;
         };
+        // A plain definition's arguments form ONE tuple pattern in Haskell
+        // 2010 §4.4.3.1's translation, so a repeated variable (`f x x = …`) is
+        // not linear (§3.17). Leave the group for the desugar pass, which
+        // reports the linearity error like any other pattern binding.
+        if seen.contains(&name.as_str()) {
+            return None;
+        }
+        seen.push(name.as_str());
         params.push(Param {
             name: name.clone(),
             span: *span,
@@ -663,10 +672,14 @@ impl<'a> Parser<'a> {
                     }) => {
                         self.bump();
                         self.bump();
-                        Ok(Pattern::IntegerLit(match v {
-                            crate::ast::IntLit::Small(i) => crate::ast::IntLit::Small(-i),
-                            crate::ast::IntLit::Big(b) => crate::ast::IntLit::from_bigint(-(*b)),
-                        }))
+                        Ok(Pattern::NumericLit(crate::ast::NumericLit::Integer(
+                            match v {
+                                crate::ast::IntLit::Small(i) => crate::ast::IntLit::Small(-i),
+                                crate::ast::IntLit::Big(b) => {
+                                    crate::ast::IntLit::from_bigint(-(*b))
+                                }
+                            },
+                        )))
                     }
                     Some(Token {
                         tok: Tok::FractionalLit(v, text),
@@ -674,10 +687,10 @@ impl<'a> Parser<'a> {
                     }) => {
                         self.bump();
                         self.bump();
-                        Ok(Pattern::FractionalLit(
+                        Ok(Pattern::NumericLit(crate::ast::NumericLit::Fractional(
                             Box::new(-v.clone()),
                             format!("-{text}"),
-                        ))
+                        )))
                     }
                     _ => Err(CompileError::Parse {
                         msg: "expected a numeric literal after `-` in a pattern".into(),
@@ -688,25 +701,26 @@ impl<'a> Parser<'a> {
             Tok::Int(v) => {
                 let v = v.clone();
                 self.bump();
-                Ok(Pattern::IntegerLit(v))
+                Ok(Pattern::NumericLit(crate::ast::NumericLit::Integer(v)))
             }
             Tok::FractionalLit(v, text) => {
                 self.bump();
-                Ok(Pattern::FractionalLit(Box::new(v.clone()), text.clone()))
+                Ok(Pattern::NumericLit(crate::ast::NumericLit::Fractional(
+                    Box::new(v.clone()),
+                    text.clone(),
+                )))
             }
             Tok::Str(s) => {
+                // `String` is `[Char]`, and a string literal pattern is a
+                // literal at that lifted type — matched by `(==)` at `[Char]`
+                // (Haskell 2010 §3.17.2), never by constructor arms over its
+                // characters.
                 self.bump();
-                // `String` is `[Char]`, so a string pattern is the list
-                // pattern `'a' : 'b' : … : []` over character literals.
-                let mut acc = Pattern::Ctor("[]".to_string(), 0, Vec::new());
-                for c in s.chars().rev() {
-                    acc = Pattern::Ctor(":".to_string(), 0, vec![char_pattern(c), acc]);
-                }
-                Ok(acc)
+                Ok(Pattern::StrLit(s.clone()))
             }
             Tok::Ch(c) => {
                 self.bump();
-                Ok(char_pattern(*c))
+                Ok(Pattern::CharLit(*c))
             }
             Tok::Ident(name) => {
                 // `true` / `false` are ALIASES of the constructors `True` /
@@ -3857,10 +3871,9 @@ impl<'a> Parser<'a> {
     fn parse_atom(&mut self, arg_list: bool) -> Result<Expr, CompileError> {
         let t = self.bump();
         match t.tok {
-            Tok::Int(v) => Ok(Expr::IntegerLit(v, t.span)),
-            Tok::FractionalLit(v, text) => Ok(Expr::FractionalLit(
-                Box::new(v.clone()),
-                text.clone(),
+            Tok::Int(v) => Ok(Expr::NumericLit(crate::ast::NumericLit::Integer(v), t.span)),
+            Tok::FractionalLit(v, text) => Ok(Expr::NumericLit(
+                crate::ast::NumericLit::Fractional(Box::new(v.clone()), text.clone()),
                 t.span,
             )),
             Tok::Str(s) => {
@@ -4241,17 +4254,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// A character-literal pattern: `C#` applied to an unlifted `Char#` payload
-/// (Haskell 2010 §6.1.2 — `data Char = C# Char#`, so the literal IS the
-/// constructor applied to its code point).
-fn char_pattern(c: char) -> Pattern {
-    Pattern::Ctor(
-        "C#".to_string(),
-        0,
-        vec![Pattern::Lit(crate::ir::Lit::Char(c as u32))],
-    )
-}
-
 /// Resolve the legacy lowercase boolean spelling to the Prelude constructor it
 /// names.
 ///
@@ -4443,13 +4445,13 @@ mod tests {
     /// A fractional literal carries its EXACT value, so tests compare the
     /// source spelling the parser kept rather than an `f64`.
     fn is_fl(e: &Expr, text: &str) -> bool {
-        matches!(e, Expr::FractionalLit(_, t, _) if t == text)
+        matches!(e, Expr::NumericLit(crate::ast::NumericLit::Fractional(_, t), _) if t == text)
     }
 
     #[test]
     fn a_fractional_literal_keeps_both_its_exact_value_and_its_text() {
         match body("main = 0.1") {
-            Expr::FractionalLit(v, text, _) => {
+            Expr::NumericLit(crate::ast::NumericLit::Fractional(v, text), _) => {
                 assert_eq!(*v, BigRational::new(1.into(), 10.into()));
                 assert_eq!(text, "0.1");
             }
@@ -4464,7 +4466,7 @@ mod tests {
         // would make `-0.0` indistinguishable from `0.0`.
         match body("main = -0.5") {
             Expr::Neg(inner, _) => match inner.as_ref() {
-                Expr::FractionalLit(v, text, _) => {
+                Expr::NumericLit(crate::ast::NumericLit::Fractional(v, text), _) => {
                     assert_eq!(**v, BigRational::new(1.into(), 2.into()));
                     assert_eq!(text, "0.5");
                 }
@@ -4960,7 +4962,7 @@ mod tests {
                     assert_eq!(args.len(), 2);
                     assert!(matches!(args[0], Expr::Ref(g, _, _) if g == "g"));
                     assert!(
-                        matches!(&args[1], Expr::IntegerLit(v, _) if *v == crate::ast::IntLit::Small(2))
+                        matches!(&args[1], Expr::NumericLit(crate::ast::NumericLit::Integer(v), _) if *v == crate::ast::IntLit::Small(2))
                     );
                 }
                 other => panic!("expected Apply, got {other:?}"),
@@ -5205,7 +5207,7 @@ mod tests {
                 assert_eq!(fields.len(), 1);
                 assert_eq!(fields[0].0.as_deref(), Some("channels"));
                 assert!(
-                    matches!(&fields[0].1, Expr::IntegerLit(v, _) if *v == crate::ast::IntLit::Small(3))
+                    matches!(&fields[0].1, Expr::NumericLit(crate::ast::NumericLit::Integer(v), _) if *v == crate::ast::IntLit::Small(3))
                 );
             }
             other => panic!("expected Ctor, got {other:?}"),
@@ -5774,7 +5776,7 @@ mod tests {
             "a bare `Circle r -> r` arm carries no guard at all"
         );
         assert!(
-            matches!(&arms[1].pattern, Pattern::IntegerLit(v) if *v == crate::ast::IntLit::Small(0))
+            matches!(&arms[1].pattern, Pattern::NumericLit(crate::ast::NumericLit::Integer(v)) if *v == crate::ast::IntLit::Small(0))
         );
         assert!(matches!(arms[2].pattern, Pattern::Wild));
         assert!(matches!(&arms[3].pattern, Pattern::Var(v) if v == "n"));
@@ -5984,10 +5986,9 @@ mod tests {
         match curry_head(&body("main = a ! i + 1")) {
             Some(("+", args)) => {
                 // Task 6b split the names: `!` desugars to `(!)`, not `index`.
-                // The stash's rename `Expr::Int` -> `Expr::IntegerLit` stands.
                 assert!(matches!(curry_head(args[0]), Some(("!", inner)) if inner.len() == 2));
                 assert!(
-                    matches!(&args[1], Expr::IntegerLit(v, _) if *v == crate::ast::IntLit::Small(1))
+                    matches!(&args[1], Expr::NumericLit(crate::ast::NumericLit::Integer(v), _) if *v == crate::ast::IntLit::Small(1))
                 );
             }
             other => panic!("expected `+` at the root, got {other:?}"),
@@ -6015,7 +6016,9 @@ mod tests {
             panic!("expected a `(!)` application for `main = a!1`, got {e:?}");
         };
         assert_eq!(args.len(), 2);
-        assert!(matches!(&args[1], Expr::IntegerLit(v, _) if *v == crate::ast::IntLit::Small(1)));
+        assert!(
+            matches!(&args[1], Expr::NumericLit(crate::ast::NumericLit::Integer(v), _) if *v == crate::ast::IntLit::Small(1))
+        );
     }
 
     #[test]

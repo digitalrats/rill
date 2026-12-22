@@ -213,6 +213,29 @@ correctness requirement, not an aspiration.
   comparisons and non-associativity, `infixr 5 :` and `++`, `infixl 6 + -`,
   `infixl 7 * /`, `infixl 9` backtick operators and `!!`). Any table that
   disagrees with §4.4.2 is a bug — including associativity, not just precedence.
+- **`fromInteger` / `fromRational` are widening conversions, NOT constructors.**
+  They are class methods (`Num`/`Fractional`, Haskell 2010 §6.4.1) applied to an
+  exact `Integer`/`Rational` payload; they produce a value of any `Num`/
+  `Fractional` type and have no constructor node. The constructors of the
+  primitive lifted types are fixed and spelled with `#`:
+  - `Integer`: `IS` (`Int#`), `IP` (`ByteArray#`), `IN` (`ByteArray#`);
+  - `Int`: `I#` (`Int#`);
+  - `Double`: `D#` (`Double#`);
+  - `Char`: `C#` (`Char#`).
+  A literal `42` is `fromInteger (42 :: Integer)`, a literal `3.5` is
+  `fromRational (7/2 :: Rational)` — never a bare constructor application.
+  Literal **patterns** follow §3.17.2: a numeric/char/string literal pattern `k`
+  matches `v` iff `v == k` with `(==)` overloaded at the pattern's type (numeric
+  literals additionally via `fromInteger`/`fromRational`), and the static
+  constraints are `Num`/`Fractional` (and `Eq` from the `(==)` test). They are
+  never lowered to constructor-pattern matching against `I#`/`D#`/`C#`/`IS`/`IP`/`IN`.
+- **Consequence: unlifted-type constructors never take part in pattern matching
+  in user code.** `IS`/`IP`/`IN`/`I#`/`D#`/`C#` are representation constructors
+  of unlifted payloads (`Int#`, `Double#`, `Char#`, `ByteArray#`); a user
+  program cannot spell them (`#` is not a lexeme), and no user-visible pattern
+  may be compiled into matching against them. A literal pattern is a `(==)`
+  method test (§3.17.2), not a constructor pattern; `Char`/`String`/numeric
+  literals must reach the class system, never a `C#`/`I#`/`D#` arm.
 - **Placeholder comments do not satisfy conformance.** A code comment that
   admits a known-wrong grouping, or a test that happens to pass under both the
   correct and the incorrect reading, is not evidence. Every conformance test

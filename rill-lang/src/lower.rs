@@ -1138,8 +1138,7 @@ fn is_local_function(d: &Decl) -> bool {
 impl Lowerer<'_> {
     fn caf_body_is_value(&self, e: &Expr) -> bool {
         match e {
-            Expr::IntegerLit(_, _)
-            | Expr::FractionalLit(_, _, _)
+            Expr::NumericLit(..)
             | Expr::Void(_)
             | Expr::Ch(_, _)
             | Expr::Lambda { .. }
@@ -2864,7 +2863,7 @@ impl<'a> Lowerer<'a> {
                 }
                 return self.lower_value_expected(e, expected);
             }
-            Expr::Lambda { .. } | Expr::FractionalLit(_, _, _) | Expr::IntegerLit(_, _) => {
+            Expr::Lambda { .. } | Expr::NumericLit(..) => {
                 return self.lower_value_expected(e, expected);
             }
             // An annotation around an already-lazy form is equally lazy: the
@@ -2872,10 +2871,7 @@ impl<'a> Lowerer<'a> {
             // no-thunk path as their inner expression, not spawn a fragment
             // that suspends a value.
             Expr::Annot { expr, ty, .. } => match expr.as_ref() {
-                Expr::Ref(..)
-                | Expr::Lambda { .. }
-                | Expr::FractionalLit(_, _, _)
-                | Expr::IntegerLit(_, _) => {
+                Expr::Ref(..) | Expr::Lambda { .. } | Expr::NumericLit(..) => {
                     return self.lower_value_expected(e, expected);
                 }
                 // THE ANNOTATION IS THE BODY'S EXPECTATION.
@@ -3011,13 +3007,14 @@ impl<'a> Lowerer<'a> {
             // `i64`), then `ValueFromInteger` converts it to the instance's
             // target. `expected` is the type inference gave the literal — the
             // answer stages 1–3 settled — so no representation is guessed here.
-            Expr::IntegerLit(v, sp) => self
+            Expr::NumericLit(crate::ast::NumericLit::Integer(v), sp) => self
                 .lower_integer_literal(v, self.literal_instance(*sp).or_else(|| expected.cloned())),
             // `fromRational (r :: Rational)`, the fractional companion.
-            Expr::FractionalLit(v, _, sp) => self.lower_fractional_literal(
-                v,
-                self.literal_instance(*sp).or_else(|| expected.cloned()),
-            ),
+            Expr::NumericLit(crate::ast::NumericLit::Fractional(v, _), sp) => self
+                .lower_fractional_literal(
+                    v,
+                    self.literal_instance(*sp).or_else(|| expected.cloned()),
+                ),
             Expr::Ref(name, owner, span) => {
                 self.lower_value_ref_qualified(name, *owner, *span, expected)
             }
@@ -6919,7 +6916,7 @@ impl<'a> Lowerer<'a> {
                 // `zero - inner`.
                 //
                 // The result keeps the OPERAND's track: an integer literal
-                // negates to a `Value::Int` (an `Expr::IntegerLit` is Int-track
+                // negates to a `Value::Int` (an integer literal is Int-track
                 // unconditionally, so `-3` must be too) unless the expected
                 // type is `Integer`, in which case it folds to a
                 // `ValueConstInteger` — `-3 :: Integer` must be a typed-`Integer`
@@ -7004,7 +7001,8 @@ impl<'a> Lowerer<'a> {
                 }
                 // A negated FRACTIONAL literal is `fromRational` of the exact
                 // negated ratio, for exactly the same reason.
-                if let Expr::FractionalLit(r, _text, sp) = &**inner {
+                if let Expr::NumericLit(crate::ast::NumericLit::Fractional(r, _text), sp) = &**inner
+                {
                     let neg = std::ops::Neg::neg(&**r);
                     return self.lower_fractional_literal(
                         &neg,
@@ -13742,10 +13740,7 @@ impl<'a> Lowerer<'a> {
                     out.push(name.clone());
                 }
             }
-            Expr::IntegerLit(_, _)
-            | Expr::FractionalLit(_, _, _)
-            | Expr::Void(_)
-            | Expr::Ch(_, _) => {}
+            Expr::NumericLit(..) | Expr::Void(_) | Expr::Ch(_, _) => {}
             // An annotation is transparent to free-variable analysis: the type
             // it names is compile-time only, so only the inner expression can
             // contribute a capture.
@@ -15825,7 +15820,7 @@ impl<'a> Lowerer<'a> {
                 Ok(self.cur_value_block)
             }
             Pattern::Wild => Ok(self.cur_value_block),
-            Pattern::IntegerLit(v) => {
+            Pattern::NumericLit(crate::ast::NumericLit::Integer(v)) => {
                 // The pattern literal takes its representation from the
                 // SCRUTINEE's type — the one expected type a pattern has. An
                 // `Integer`/`Double` scrutinee therefore compares against an
@@ -15855,7 +15850,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            Pattern::FractionalLit(v, _) => {
+            Pattern::NumericLit(crate::ast::NumericLit::Fractional(v, _)) => {
                 let lit_reg = self.fresh_value_reg();
                 self.emit_value(Stmt::Let {
                     dst: Some(lit_reg),
@@ -15869,17 +15864,27 @@ impl<'a> Lowerer<'a> {
                 let lit_reg = self.emit_lift_literal(lit_reg);
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
             }
-            Pattern::Lit(lit) => {
-                // A primitive-literal pattern carries an unlifted payload
-                // (`Char#` for `'a'`), so the test compares the raw payload
-                // value the way an `Int` literal test does — no lifting, the
-                // scrutinee here is already the unlifted payload.
+            Pattern::CharLit(c) => {
+                // A character literal pattern `'a'` (Haskell 2010 §3.17.2) is a
+                // literal at the lifted type `Char`; desugar turns it into an
+                // `(==)` guard. This arm is the deferred-match fallback used
+                // under `~pat`, where the literal is tested against the `Char`
+                // constructor's payload only when a bound variable is demanded.
                 let lit_reg = self.fresh_value_reg();
                 self.emit_value(Stmt::Let {
                     dst: Some(lit_reg),
-                    rhs: Rhs::Atom(Atom::Lit(lit.clone())),
+                    rhs: Rhs::Atom(Atom::Lit(Lit::Char(*c as u32))),
                 });
                 Ok(self.emit_literal_test(scrutinee_reg, lit_reg, else_t))
+            }
+            Pattern::StrLit(text) => {
+                // A string literal pattern is `[Char]`; under `~pat` the
+                // deferred match compares it as a character-list chain.
+                let mut acc = Pattern::Ctor("[]".to_string(), 0, Vec::new());
+                for c in text.chars().rev() {
+                    acc = Pattern::Ctor(":".to_string(), 0, vec![Pattern::CharLit(c), acc]);
+                }
+                self.lower_pattern_test(&acc, scrutinee_reg, vty, top_args, else_t, span, field)
             }
             Pattern::Ctor(name, _, args) => {
                 // A NEWTYPE constructor pattern is an unconditional UNWRAP: the
@@ -17632,7 +17637,7 @@ fn qualify_refs(
             }
         }
         // Values with no reference inside them.
-        Expr::Void(..) | Expr::Ch(..) | Expr::IntegerLit(..) | Expr::FractionalLit(..) => e.clone(),
+        Expr::Void(..) | Expr::Ch(..) | Expr::NumericLit(..) => e.clone(),
     }
 }
 
@@ -17908,9 +17913,7 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                 span: *span,
             }
         }
-        Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _) | Expr::Void(_) | Expr::Ch(_, _) => {
-            e.clone()
-        }
+        Expr::NumericLit(..) | Expr::Void(_) | Expr::Ch(_, _) => e.clone(),
     }
 }
 
@@ -18067,11 +18070,7 @@ fn body_carries_class_demand(
     let mut kids: Vec<&Expr> = Vec::new();
     // Every child expression whose subtree can hold a demand.
     match e {
-        Expr::Ref(..)
-        | Expr::IntegerLit(..)
-        | Expr::FractionalLit(..)
-        | Expr::Void(..)
-        | Expr::Ch(..) => {}
+        Expr::Ref(..) | Expr::NumericLit(..) | Expr::Void(..) | Expr::Ch(..) => {}
         Expr::Apply { callee, arg, .. } => {
             kids.push(callee.as_ref());
             kids.push(arg.as_ref());
@@ -18206,7 +18205,7 @@ fn const_bigint(e: &Expr) -> Option<BigInt> {
 
 fn const_intlit(e: &Expr) -> Option<crate::ast::IntLit> {
     match e {
-        Expr::IntegerLit(v, _) => Some(v.clone()),
+        Expr::NumericLit(crate::ast::NumericLit::Integer(v), _) => Some(v.clone()),
         Expr::Neg(inner, _) => const_intlit(inner).map(|v| v.negated()),
         _ => None,
     }
@@ -18282,8 +18281,8 @@ fn rational_to_f64(v: &BigRational) -> f64 {
 
 fn const_f64(e: &Expr) -> Option<f64> {
     match e {
-        Expr::FractionalLit(v, _, _) => Some(rational_to_f64(v)),
-        Expr::IntegerLit(v, _) => Some(v.to_f64()),
+        Expr::NumericLit(crate::ast::NumericLit::Fractional(v, _), _) => Some(rational_to_f64(v)),
+        Expr::NumericLit(crate::ast::NumericLit::Integer(v), _) => Some(v.to_f64()),
         Expr::Neg(inner, _) => const_f64(inner).map(|v| -v),
         // Constant arithmetic: an infix operator IS an application of the
         // method (`a + b` ≡ `(+) a b`), so folding matches the same shape.

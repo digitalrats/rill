@@ -461,11 +461,7 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
     match e {
         // Leaves: no sub-expressions, and listing them explicitly is what makes
         // the match exhaustive without a `_` arm.
-        Expr::IntegerLit(..)
-        | Expr::FractionalLit(..)
-        | Expr::Ch(..)
-        | Expr::Void(_)
-        | Expr::Ref(..) => {}
+        Expr::NumericLit(..) | Expr::Ch(..) | Expr::Void(_) | Expr::Ref(..) => {}
         Expr::Neg(inner, _) => f(inner),
         Expr::Annot { expr, .. } => f(expr),
         Expr::Lambda { body, .. } => f(body),
@@ -662,9 +658,7 @@ fn eta_redex_target<'e>(e: &'e Expr, param: &str) -> Option<&'e Expr> {
 fn is_free_in(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Ref(n, _, _) => n == name,
-        Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _) | Expr::Void(_) | Expr::Ch(_, _) => {
-            false
-        }
+        Expr::NumericLit(..) | Expr::Void(_) | Expr::Ch(_, _) => false,
         Expr::Apply { callee, arg, .. } => is_free_in(callee, name) || is_free_in(arg, name),
         Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => is_free_in(inner, name),
         Expr::FieldProject { record, .. } => is_free_in(record, name),
@@ -711,9 +705,7 @@ fn is_free_in(e: &Expr, name: &str) -> bool {
 /// a bet.
 fn is_total(e: &Expr, ctx: &HashMap<String, Decl>, seen: &mut Vec<String>) -> bool {
     match e {
-        Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _) | Expr::Void(_) | Expr::Ch(_, _) => {
-            true
-        }
+        Expr::NumericLit(..) | Expr::Void(_) | Expr::Ch(_, _) => true,
         // A reference is total when the thing it names is total. The CYCLE guard
         // makes a self-referential definition answer `false` (its totality is
         // exactly what is in doubt), which is the sound direction.
@@ -2009,11 +2001,11 @@ mod tests {
         assert_eq!(name, op, "expected `{op}`, got {e:?}");
         assert_eq!(args.len(), 2, "`{op}` must have two operands, got {e:?}");
         assert!(
-            matches!(args[0], Expr::FractionalLit(_, t, _) if t == lhs_v),
+            matches!(args[0], Expr::NumericLit(crate::ast::NumericLit::Fractional(_, t), _) if t == lhs_v),
             "left operand of `{op}` must be {lhs_v}, got {e:?}"
         );
         assert!(
-            matches!(args[1], Expr::FractionalLit(_, t, _) if t == rhs_v),
+            matches!(args[1], Expr::NumericLit(crate::ast::NumericLit::Fractional(_, t), _) if t == rhs_v),
             "right operand of `{op}` must be {rhs_v}, got {e:?}"
         );
     }

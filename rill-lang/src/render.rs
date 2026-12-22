@@ -547,7 +547,7 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
         Expr::Do { .. } => Err(CompileError::Unsupported(
             "`do` must be desugared before this pass".to_string(),
         )),
-        Expr::IntegerLit(v, _) => {
+        Expr::NumericLit(crate::ast::NumericLit::Integer(v), _) => {
             write!(buf, "{v}").ok();
             Ok(())
         }
@@ -559,7 +559,7 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
         // `1e3` and `1.00` stays `1.00` instead of folding to a canonical
         // `f64` print. The exact value is not consulted: the text is part of
         // the node precisely so the round-trip is faithful.
-        Expr::FractionalLit(_, text, _) => {
+        Expr::NumericLit(crate::ast::NumericLit::Fractional(_, text), _) => {
             write!(buf, "{text}").ok();
             Ok(())
         }
@@ -900,27 +900,25 @@ fn render_pattern(p: &Pattern, buf: &mut String) {
         Pattern::Var(n) => {
             write!(buf, "{n}").ok();
         }
-        Pattern::IntegerLit(v) => {
+        Pattern::NumericLit(crate::ast::NumericLit::Integer(v)) => {
             write!(buf, "{v}").ok();
         }
-        Pattern::FractionalLit(_, text) => {
+        Pattern::NumericLit(crate::ast::NumericLit::Fractional(_, text)) => {
             write!(buf, "{text}").ok();
         }
-        Pattern::Lit(lit) => match lit {
-            crate::ir::Lit::Char(c) => {
-                let c = char::from_u32(*c).unwrap_or(char::REPLACEMENT_CHARACTER);
-                write!(buf, "'{c}'").ok();
-            }
-            crate::ir::Lit::Int(i) => {
-                write!(buf, "{i}").ok();
-            }
-            crate::ir::Lit::Double(f) => {
-                write!(buf, "{f:?}").ok();
-            }
-            crate::ir::Lit::Bytes(_) => {
-                write!(buf, "#bytes").ok();
-            }
-        },
+        Pattern::CharLit(c) => {
+            write!(buf, "'{c}'").ok();
+        }
+        Pattern::StrLit(s) => {
+            write!(
+                buf,
+                "\"{}\"",
+                s.chars()
+                    .flat_map(|c| c.escape_default())
+                    .collect::<String>()
+            )
+            .ok();
+        }
         Pattern::Ctor(n, _, args) => {
             write!(buf, "{n}").ok();
             for a in args {
@@ -1008,9 +1006,11 @@ mod tests {
     /// A fractional literal for `text`, carrying the exact value its digits
     /// spell and the source spelling the renderer reproduces.
     fn fl(text: &str) -> Expr {
-        Expr::FractionalLit(
-            Box::new(crate::lexer::decimal_rational(text).unwrap()),
-            text.to_string(),
+        Expr::NumericLit(
+            crate::ast::NumericLit::Fractional(
+                Box::new(crate::lexer::decimal_rational(text).unwrap()),
+                text.to_string(),
+            ),
             span(),
         )
     }

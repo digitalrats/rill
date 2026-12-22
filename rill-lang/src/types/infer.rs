@@ -1354,7 +1354,7 @@ fn apply_args_curried(
             let at =
                 infer_method_value_vty_expected(ctx, a, "argument", Some(resolved_pt.clone()))?;
             unify_value(&ctx.env, &at, &resolved_pt, &mut ctx.subst, a.span())?;
-            if let Expr::IntegerLit(..) | Expr::FractionalLit(..) = a {
+            if let Expr::NumericLit(..) = a {
                 record_literal_instance(ctx, a.span());
             }
             continue;
@@ -1368,7 +1368,7 @@ fn apply_args_curried(
         // compile time (`x :: Double; x = 1` is `D# 1.0##`); rill keeps the
         // exact payload and converts at run time, so the TARGET is the thing it
         // must remember, and the argument's parameter type is exactly that.
-        if let Expr::IntegerLit(..) | Expr::FractionalLit(..) = a {
+        if let Expr::NumericLit(..) = a {
             record_literal_instance(ctx, a.span());
         }
         // An ordinary application: the argument must inhabit the parameter,
@@ -2406,7 +2406,7 @@ fn collect_static_calls(
                 out.push((src.to_string(), name.clone()));
             }
         }
-        Expr::IntegerLit(_, _) | Expr::FractionalLit(_, _, _) | Expr::Ch(_, _) => {}
+        Expr::NumericLit(..) | Expr::Ch(_, _) => {}
         Expr::Neg(inner, _) => collect_static_calls(inner, src, bound, nodes, out),
         Expr::Let { decls, body, .. } => {
             // A `let` binding shadows its own name ONLY inside its own
@@ -2695,8 +2695,12 @@ fn infer_method_value_vty_expected(
         // typing is the signal-constant compatibility), everything else resolves
         // to the registry's buffer type.
         b if b.is_buffer(&ctx.env) => match e {
-            Expr::IntegerLit(_, _) => Ok(ValueTy::int_ty(&ctx.env)),
-            Expr::FractionalLit(_, _, _) => Ok(ValueTy::double_ty(&ctx.env)),
+            Expr::NumericLit(crate::ast::NumericLit::Integer(_), _) => {
+                Ok(ValueTy::int_ty(&ctx.env))
+            }
+            Expr::NumericLit(crate::ast::NumericLit::Fractional(..), _) => {
+                Ok(ValueTy::double_ty(&ctx.env))
+            }
             _ => Ok(ctx.env.buffer_vty()),
         },
         vty => Ok(vty.clone()),
@@ -9178,8 +9182,10 @@ fn arm_result_vty(
     }
     match &bt.vty {
         b if b.is_buffer(env) => match body {
-            Expr::IntegerLit(_, _) => Ok(ValueTy::int_ty(env)),
-            Expr::FractionalLit(_, _, _) => Ok(ValueTy::double_ty(env)),
+            Expr::NumericLit(crate::ast::NumericLit::Integer(_), _) => Ok(ValueTy::int_ty(env)),
+            Expr::NumericLit(crate::ast::NumericLit::Fractional(..), _) => {
+                Ok(ValueTy::double_ty(env))
+            }
             _ => Err(CompileError::Type {
                 msg: "branch must be a value expression (0->1 value channel)".into(),
                 span,
@@ -9408,7 +9414,74 @@ fn guard_is_always_true(guard: &Expr) -> bool {
 /// `Left` in `Either` (the payload's sum), not `Maybe`. `fallback_sum` is used
 /// only when the matched type is not yet a known sum (a top-level wire
 /// scrutinee still typed by a fresh var).
+/// Haskell 2010 §3.17: a pattern is LINEAR — no variable may be bound twice
+/// in the same pattern (`f (x, x) = …`, `f x@x = …`, `~(x, x)`). The Report
+/// makes this a static condition ("A pattern is said to be linear if it has no
+/// repeated variable; it is a static error if a pattern in a binding group is
+/// not linear").
+fn check_pattern_linear(pattern: &Pattern, span: Span) -> Result<(), CompileError> {
+    fn walk(p: &Pattern, seen: &mut Vec<String>, span: Span) -> Result<(), CompileError> {
+        match p {
+            Pattern::Var(n) => {
+                if seen.iter().any(|s| s == n) {
+                    return Err(CompileError::Type {
+                        msg: format!(
+                            "conflicting definitions for `{n}`: the pattern is not linear"
+                        ),
+                        span,
+                    });
+                }
+                seen.push(n.clone());
+                Ok(())
+            }
+            Pattern::Wild | Pattern::NumericLit(_) | Pattern::CharLit(_) | Pattern::StrLit(_) => {
+                Ok(())
+            }
+            Pattern::Ctor(_, _, args) => {
+                for a in args {
+                    walk(a, seen, span)?;
+                }
+                Ok(())
+            }
+            Pattern::Record(_, _, fields) => {
+                for (_, a) in fields {
+                    walk(a, seen, span)?;
+                }
+                Ok(())
+            }
+            Pattern::As(name, inner) => {
+                walk(&Pattern::Var(name.clone()), seen, span)?;
+                walk(inner, seen, span)
+            }
+            Pattern::Irrefutable(inner) | Pattern::Bang(inner) => walk(inner, seen, span),
+            Pattern::UnboxedTuple1(a) => walk(a, seen, span),
+            Pattern::UnboxedTuple2(a, b) => {
+                walk(a, seen, span)?;
+                walk(b, seen, span)
+            }
+            Pattern::UnboxedTuple3(a, b, c) => {
+                walk(a, seen, span)?;
+                walk(b, seen, span)?;
+                walk(c, seen, span)
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    walk(pattern, &mut seen, span)
+}
+
 fn bind_pattern(
+    ctx: &mut Ctx,
+    pattern: &Pattern,
+    vty: &ValueTy,
+    fallback_sum: &str,
+    arm_span: Span,
+) -> Result<(), CompileError> {
+    check_pattern_linear(pattern, arm_span)?;
+    bind_pattern_inner(ctx, pattern, vty, fallback_sum, arm_span)
+}
+
+fn bind_pattern_inner(
     ctx: &mut Ctx,
     pattern: &Pattern,
     vty: &ValueTy,
@@ -9453,16 +9526,16 @@ fn bind_pattern(
                     });
                 };
                 let fty = &ctor_fields[fi].ty;
-                bind_pattern(ctx, pat, fty, fallback_sum, arm_span)?;
+                bind_pattern_inner(ctx, pat, fty, fallback_sum, arm_span)?;
             }
             Ok(())
         }
         Pattern::As(name, inner) => {
             ctx.locals
                 .insert(name.clone(), ArrowTy::value_channel(vty.clone()));
-            bind_pattern(ctx, inner, vty, fallback_sum, arm_span)
+            bind_pattern_inner(ctx, inner, vty, fallback_sum, arm_span)
         }
-        Pattern::Irrefutable(inner) => bind_pattern(ctx, inner, vty, fallback_sum, arm_span),
+        Pattern::Irrefutable(inner) => bind_pattern_inner(ctx, inner, vty, fallback_sum, arm_span),
         Pattern::Ctor(name, owner, args) => {
             // A NEWTYPE constructor is not a sum constructor: `newtype N = P`
             // has exactly one constructor, so matching it is an unconditional
@@ -9504,7 +9577,7 @@ fn bind_pattern(
                     .map(|i| i.target_spelling())
                     .unwrap_or_default();
                 let inner = field_ty;
-                bind_pattern(ctx, &args[0], &inner, &field_name, arm_span)?;
+                bind_pattern_inner(ctx, &args[0], &inner, &field_name, arm_span)?;
                 return Ok(());
             }
             // The sum this constructor belongs to: the type being matched when
@@ -9656,53 +9729,54 @@ fn bind_pattern(
                     // resolution do that pinning.
                     _ => String::new(),
                 };
-                bind_pattern(ctx, arg, &resolved_pt, &inner_fallback, arm_span)?;
+                bind_pattern_inner(ctx, arg, &resolved_pt, &inner_fallback, arm_span)?;
             }
             Ok(())
         }
-        Pattern::IntegerLit(_) => {
-            // A literal pattern nested inside a tuple/constructor: its type is
-            // the `Num` scalar the component already carries, or `Int` when
-            // still open (Haskell 2010 §3.17/§6.4.1). Do not force a conflict
-            // with a concrete component.
+        Pattern::NumericLit(nl) => {
+            // A literal pattern at the scrutinee's (component's) type. The
+            // static class constraint comes from the literal kind (Haskell 2010
+            // §3.17.2): an integer literal needs `Num`, a fractional one
+            // `Fractional`, and the `(==)` test needs `Eq`; the type itself is
+            // the scrutinee's, never a fixed representation chosen here.
+            let (class, fallback) = match nl {
+                crate::ast::NumericLit::Integer(_) => ("Num", ValueTy::int_ty(&ctx.env)),
+                crate::ast::NumericLit::Fractional(..) => {
+                    ("Fractional", ValueTy::double_ty(&ctx.env))
+                }
+            };
             let resolved = ctx.subst.resolve_value(vty);
-            if ctx.env.is_int_ty(&resolved)
+            if resolved == fallback
+                || ctx.env.is_int_ty(&resolved)
                 || ctx.env.is_double_ty(&resolved)
                 || ctx.env.is_integer_ty(&resolved)
             {
                 Ok(())
             } else {
-                unify_value(
-                    &ctx.env,
-                    vty,
-                    &ValueTy::int_ty(&ctx.env),
-                    &mut ctx.subst,
-                    arm_span,
-                )
+                unify_value(&ctx.env, vty, &fallback, &mut ctx.subst, arm_span)
             }
+            .map_err(|e| {
+                let _ = class;
+                e
+            })
         }
-        Pattern::FractionalLit(..) => unify_value(
+        Pattern::CharLit(_) => unify_value(
             &ctx.env,
             vty,
-            &ValueTy::double_ty(&ctx.env),
+            &ValueTy::builtin_ty(&ctx.env, "Char", Vec::new()),
             &mut ctx.subst,
             arm_span,
         ),
-        Pattern::Lit(lit) => {
-            // A primitive-literal pattern (`'a'` is `C# 'a'#`, so the inner
-            // pattern sits against the unlifted payload `Char#`): the scrutinee
-            // must be that primitive type.
-            let ty = match lit {
-                crate::ir::Lit::Char(_) => ValueTy::Prim(ctx.env.names.intern("Char#")),
-                crate::ir::Lit::Int(_) => ValueTy::Prim(ctx.env.names.intern("Int#")),
-                crate::ir::Lit::Double(_) => ValueTy::Prim(ctx.env.names.intern("Double#")),
-                crate::ir::Lit::Bytes(_) => ValueTy::Prim(ctx.env.names.intern("ByteArray#")),
-            };
-            unify_value(&ctx.env, vty, &ty, &mut ctx.subst, arm_span)
-        }
+        Pattern::StrLit(_) => unify_value(
+            &ctx.env,
+            vty,
+            &ValueTy::string_ty(&ctx.env),
+            &mut ctx.subst,
+            arm_span,
+        ),
         // A bang pattern forces the matched value at runtime but does not change
         // its type: bind/check the inner pattern.
-        Pattern::Bang(inner) => bind_pattern(ctx, inner, vty, fallback_sum, arm_span),
+        Pattern::Bang(inner) => bind_pattern_inner(ctx, inner, vty, fallback_sum, arm_span),
         // An unboxed tuple pattern is compiler-only; the scrutinee must BE an
         // unboxed tuple of the same arity, so unify against that shape and bind
         // each component against its resolved type. A mismatch is a type error,
@@ -9717,7 +9791,7 @@ fn bind_pattern(
                 arm_span,
             )?;
             let x = ctx.subst.resolve_value(&x);
-            bind_pattern(ctx, a, &x, fallback_sum, arm_span)
+            bind_pattern_inner(ctx, a, &x, fallback_sum, arm_span)
         }
         Pattern::UnboxedTuple2(a, b) => {
             let x = ctx.fresh_vty();
@@ -9731,8 +9805,8 @@ fn bind_pattern(
             )?;
             let x = ctx.subst.resolve_value(&x);
             let y = ctx.subst.resolve_value(&y);
-            bind_pattern(ctx, a, &x, fallback_sum, arm_span)?;
-            bind_pattern(ctx, b, &y, fallback_sum, arm_span)
+            bind_pattern_inner(ctx, a, &x, fallback_sum, arm_span)?;
+            bind_pattern_inner(ctx, b, &y, fallback_sum, arm_span)
         }
         Pattern::UnboxedTuple3(a, b, c) => {
             let x = ctx.fresh_vty();
@@ -9752,9 +9826,9 @@ fn bind_pattern(
             let x = ctx.subst.resolve_value(&x);
             let y = ctx.subst.resolve_value(&y);
             let z = ctx.subst.resolve_value(&z);
-            bind_pattern(ctx, a, &x, fallback_sum, arm_span)?;
-            bind_pattern(ctx, b, &y, fallback_sum, arm_span)?;
-            bind_pattern(ctx, c, &z, fallback_sum, arm_span)
+            bind_pattern_inner(ctx, a, &x, fallback_sum, arm_span)?;
+            bind_pattern_inner(ctx, b, &y, fallback_sum, arm_span)?;
+            bind_pattern_inner(ctx, c, &z, fallback_sum, arm_span)
         }
     }
 }
@@ -9786,6 +9860,16 @@ fn check_match_arms(
 /// Pin a literal pattern's type to the scrutinee type (so a `Wire` scrutinee
 /// infers `Int` from a `0` arm) and bind variable patterns.
 fn check_scalar_pattern(
+    ctx: &mut Ctx,
+    pattern: &Pattern,
+    scrutinee_vty: &ValueTy,
+    arm_span: Span,
+) -> Result<(), CompileError> {
+    check_pattern_linear(pattern, arm_span)?;
+    check_scalar_pattern_inner(ctx, pattern, scrutinee_vty, arm_span)
+}
+
+fn check_scalar_pattern_inner(
     ctx: &mut Ctx,
     pattern: &Pattern,
     scrutinee_vty: &ValueTy,
@@ -9825,63 +9909,53 @@ fn check_scalar_pattern(
                     });
                 };
                 let fty = &ctor_fields[fi].ty;
-                check_scalar_pattern(ctx, pat, fty, arm_span)?;
+                check_scalar_pattern_inner(ctx, pat, fty, arm_span)?;
             }
             Ok(())
         }
         Pattern::As(name, inner) => {
             ctx.locals
                 .insert(name.clone(), ArrowTy::value_channel(scrutinee_vty.clone()));
-            check_scalar_pattern(ctx, inner, scrutinee_vty, arm_span)
+            check_scalar_pattern_inner(ctx, inner, scrutinee_vty, arm_span)
         }
-        Pattern::Irrefutable(inner) => check_scalar_pattern(ctx, inner, scrutinee_vty, arm_span),
-        Pattern::IntegerLit(_) => {
-            // An integer PATTERN literal is the same `fromInteger` leaf its
-            // scrutinee has: `f :: Double -> Double; f 2 = …` is well typed in
-            // Haskell 2010 (§3.17/§6.4.1), exactly like `f 2` as an argument.
-            // Pinning every integer pattern to `Int` rejected that AND made the
-            // lowered constant (`lower_pattern_test`) a cross-kind comparison
-            // against an `Integer`/`Double` scrutinee.
+        Pattern::Irrefutable(inner) => {
+            check_scalar_pattern_inner(ctx, inner, scrutinee_vty, arm_span)
+        }
+        Pattern::NumericLit(nl) => {
+            let fallback = match nl {
+                crate::ast::NumericLit::Integer(_) => ValueTy::int_ty(&ctx.env),
+                crate::ast::NumericLit::Fractional(..) => ValueTy::double_ty(&ctx.env),
+            };
             let resolved = ctx.subst.resolve_value(scrutinee_vty);
-            if ctx.env.is_int_ty(&resolved)
+            if resolved == fallback
+                || ctx.env.is_int_ty(&resolved)
                 || ctx.env.is_double_ty(&resolved)
                 || ctx.env.is_integer_ty(&resolved)
             {
                 Ok(())
             } else {
-                unify_value(
-                    &ctx.env,
-                    scrutinee_vty,
-                    &ValueTy::int_ty(&ctx.env),
-                    &mut ctx.subst,
-                    arm_span,
-                )
+                unify_value(&ctx.env, scrutinee_vty, &fallback, &mut ctx.subst, arm_span)
             }
         }
-        Pattern::FractionalLit(..) => unify_value(
+        Pattern::CharLit(_) => unify_value(
             &ctx.env,
             scrutinee_vty,
-            &ValueTy::double_ty(&ctx.env),
+            &ValueTy::builtin_ty(&ctx.env, "Char", Vec::new()),
             &mut ctx.subst,
             arm_span,
         ),
-        Pattern::Lit(lit) => {
-            // A primitive-literal pattern (`'a'` is `C# 'a'#`, so the payload
-            // is an unlifted `Char#`/`Int#`/`Double#` atom): the scrutinee must
-            // be that primitive type.
-            let ty = match lit {
-                crate::ir::Lit::Char(_) => ValueTy::Prim(ctx.env.names.intern("Char#")),
-                crate::ir::Lit::Int(_) => ValueTy::Prim(ctx.env.names.intern("Int#")),
-                crate::ir::Lit::Double(_) => ValueTy::Prim(ctx.env.names.intern("Double#")),
-                crate::ir::Lit::Bytes(_) => ValueTy::Prim(ctx.env.names.intern("ByteArray#")),
-            };
-            unify_value(&ctx.env, scrutinee_vty, &ty, &mut ctx.subst, arm_span)
-        }
+        Pattern::StrLit(_) => unify_value(
+            &ctx.env,
+            scrutinee_vty,
+            &ValueTy::string_ty(&ctx.env),
+            &mut ctx.subst,
+            arm_span,
+        ),
         Pattern::Ctor(_, _, _) => Err(CompileError::Type {
             msg: "constructor pattern requires a sum scrutinee".into(),
             span: arm_span,
         }),
-        Pattern::Bang(inner) => check_scalar_pattern(ctx, inner, scrutinee_vty, arm_span),
+        Pattern::Bang(inner) => check_scalar_pattern_inner(ctx, inner, scrutinee_vty, arm_span),
         // Unboxed tuple patterns: the scrutinee must be an unboxed tuple of
         // the same arity; unify to enforce that and check each component.
         Pattern::UnboxedTuple1(a) => {
@@ -9894,7 +9968,7 @@ fn check_scalar_pattern(
                 arm_span,
             )?;
             let x = ctx.subst.resolve_value(&x);
-            check_scalar_pattern(ctx, a, &x, arm_span)
+            check_scalar_pattern_inner(ctx, a, &x, arm_span)
         }
         Pattern::UnboxedTuple2(a, b) => {
             let x = ctx.fresh_vty();
@@ -9908,8 +9982,8 @@ fn check_scalar_pattern(
             )?;
             let x = ctx.subst.resolve_value(&x);
             let y = ctx.subst.resolve_value(&y);
-            check_scalar_pattern(ctx, a, &x, arm_span)?;
-            check_scalar_pattern(ctx, b, &y, arm_span)
+            check_scalar_pattern_inner(ctx, a, &x, arm_span)?;
+            check_scalar_pattern_inner(ctx, b, &y, arm_span)
         }
         Pattern::UnboxedTuple3(a, b, c) => {
             let x = ctx.fresh_vty();
@@ -9929,9 +10003,9 @@ fn check_scalar_pattern(
             let x = ctx.subst.resolve_value(&x);
             let y = ctx.subst.resolve_value(&y);
             let z = ctx.subst.resolve_value(&z);
-            check_scalar_pattern(ctx, a, &x, arm_span)?;
-            check_scalar_pattern(ctx, b, &y, arm_span)?;
-            check_scalar_pattern(ctx, c, &z, arm_span)
+            check_scalar_pattern_inner(ctx, a, &x, arm_span)?;
+            check_scalar_pattern_inner(ctx, b, &y, arm_span)?;
+            check_scalar_pattern_inner(ctx, c, &z, arm_span)
         }
     }
 }
@@ -10531,8 +10605,12 @@ fn infer_expr_expected(
                 "`do` must be desugared before inference ({span:?})"
             )));
         }
-        Expr::IntegerLit(_, _) => infer_literal(ctx, "Num", e, expected),
-        Expr::FractionalLit(_, _, _) => infer_literal(ctx, "Fractional", e, expected),
+        Expr::NumericLit(crate::ast::NumericLit::Integer(_), _) => {
+            infer_literal(ctx, "Num", e, expected)
+        }
+        Expr::NumericLit(crate::ast::NumericLit::Fractional(..), _) => {
+            infer_literal(ctx, "Fractional", e, expected)
+        }
         Expr::Void(_) => Ok(ArrowTy::value_channel(ValueTy::unit_ty(&ctx.env))),
         // THE REFERENCE'S QUALIFIER decides the scope (§5.5.2).
         //
@@ -11254,8 +11332,10 @@ fn infer_expr_expected(
                 })
             };
             let st = match scrutinee.as_ref() {
-                Expr::IntegerLit(_, _) => ArrowTy::value_channel(ValueTy::int_ty(&ctx.env)),
-                Expr::FractionalLit(_, _, _) => {
+                Expr::NumericLit(crate::ast::NumericLit::Integer(_), _) => {
+                    ArrowTy::value_channel(ValueTy::int_ty(&ctx.env))
+                }
+                Expr::NumericLit(crate::ast::NumericLit::Fractional(..), _) => {
                     ArrowTy::value_channel(ValueTy::double_ty(&ctx.env))
                 }
                 _ => infer_expr_expected(ctx, scrutinee, pre_expected)?,
@@ -14354,7 +14434,10 @@ fn infer_apply_impl_scoped(
                 // The literal is a FALLBACK, not an exclusion: with no other
                 // operand naming an instance (`f x = x == 0`, `x` unconstrained)
                 // the literal's default is still the only evidence there is.
-                let selector_is_literal = matches!(args[selector_idx], Expr::IntegerLit(_, _));
+                let selector_is_literal = matches!(
+                    args[selector_idx],
+                    Expr::NumericLit(crate::ast::NumericLit::Integer(_), _)
+                );
                 // The selector's OWN static type, measured with the probe's
                 // effects rolled back. It is the "container" an arity-0 instance
                 // may still have: `instance Mono (List a)` is a NULLARY class

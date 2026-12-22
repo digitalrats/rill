@@ -81,6 +81,32 @@ impl IntLit {
     }
 }
 
+/// A NUMERIC LITERAL at its INITIAL AST representation — what the source
+/// digits denote before the `Num`/`Fractional` context picks the final type
+/// (`Int`, `Integer`, `Double`, ...). Haskell 2010 §6.4.1 gives a literal the
+/// meaning `fromInteger (n :: Integer)` / `fromRational (r :: Rational)`, so
+/// the value is exact and the spelling is kept for rendering. The final
+/// representation (the lifted type, or `I#`/`D#`/`IS`/`IP`/`IN` in the IR) is
+/// decided LATER by inference and lowering — never here.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum NumericLit {
+    /// An integer literal (`42`, `-3`), exact.
+    Integer(IntLit),
+    /// A fractional literal (`3.5`, `1e-3`), exact value plus source spelling.
+    Fractional(Box<BigRational>, String),
+}
+
+impl NumericLit {
+    /// The exact rational value: an integer literal is `n/1`.
+    pub fn to_rational(&self) -> BigRational {
+        match self {
+            NumericLit::Integer(v) => BigRational::from_integer(v.to_bigint()),
+            NumericLit::Fractional(r, _) => (**r).clone(),
+        }
+    }
+}
+
 impl From<i64> for IntLit {
     fn from(v: i64) -> Self {
         IntLit::Small(v)
@@ -201,25 +227,21 @@ pub enum Pattern {
     Var(String),
     /// Matches anything, binds nothing (`_`).
     Wild,
-    /// Integer literal (compact `i64` when it fits, exact `BigInt` otherwise).
-    /// A case-pattern integer is matched against the scrutinee's `Num` type, so
-    /// lowering converts it with the same `fromInteger` conversion the
-    /// expression form uses.
-    IntegerLit(IntLit),
-    /// Fractional literal, at arbitrary precision: the EXACT value the source
-    /// digits denote, plus the source spelling.
-    ///
-    /// Haskell 2010 §6.4.1 makes a fractional literal a `fromRational` of the
-    /// exact decimal fraction, so `0.1` is `1/10` and NOT the nearest
-    /// `Double` (`3602879701896397/36028797018963968`). The payload is built
-    /// from the digits, and the text is what `render` reproduces. The ratio is
-    /// boxed for the same size reason as the expression's variant.
-    FractionalLit(Box<BigRational>, String),
-    /// A primitive-literal pattern carrying an UNLIFTED payload (`Char#`,
-    /// `Int#`, `Double#`). A character literal pattern `'a'` is `C# 'a'#'`
-    /// lowered through this atom; a string literal pattern is desugared by the
-    /// parser into a list of these, because `String` is `[Char]`.
-    Lit(crate::ir::Lit),
+    /// A numeric literal pattern (`2`, `3.5`, `-1`) at its INITIAL AST
+    /// representation. Haskell 2010 §3.17.2 matches it through `(==)` at the
+    /// pattern's lifted type (with `fromInteger`/`fromRational` for the value),
+    /// so the final type (`Int`, `Integer`, `Double`, ...) is decided by the
+    /// scrutinee's type, not by this node.
+    NumericLit(NumericLit),
+    /// A character literal pattern `'a'` — a literal at the lifted type
+    /// `Char` (Haskell 2010 §3.17.2: a literal pattern `k` matches `v` iff
+    /// `v == k` through `Eq`). It is NOT a constructor pattern against any
+    /// unlifted representation constructor.
+    CharLit(char),
+    /// A string literal pattern `"ab"` — a literal at the lifted type
+    /// `String = [Char]` (Haskell 2010 §6.1.2), matched by `(==)` at `[Char]`
+    /// like any other literal pattern (§3.17.2).
+    StrLit(String),
     /// Constructor application with (possibly nested) argument patterns.
     ///
     /// `True` / `False` are ordinary constructor patterns of the Prelude's
@@ -295,9 +317,9 @@ impl Pattern {
             }
             Pattern::Var(_)
             | Pattern::Wild
-            | Pattern::IntegerLit(_)
-            | Pattern::FractionalLit(_, _)
-            | Pattern::Lit(_) => {}
+            | Pattern::NumericLit(_)
+            | Pattern::CharLit(_)
+            | Pattern::StrLit(_) => {}
         }
     }
 
@@ -375,28 +397,11 @@ pub enum DoStmt {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Expr {
-    /// Integer literal, at arbitrary precision — `123456789012345678901234567890`
-    /// is a valid literal. The value IS the Haskell 2010 `Integer` the Report's
-    /// literal denotes (§6.4.1), so the node names no *type*: which `Num` type
-    /// it lands on is decided at lowerering by the `fromInteger` application it
-    /// becomes (`fromInteger (42 :: Integer)`), and by unification with the
-    /// position's expected type.
-    IntegerLit(IntLit, Span),
-    /// Fractional literal, at arbitrary precision: the EXACT value the source
-    /// digits denote, plus the source spelling.
-    ///
-    /// Haskell 2010 §6.4.1: a fractional literal is `fromRational` applied to
-    /// the exact decimal fraction its digits spell, so `0.1` is `1 % 10`, not
-    /// the nearest `Double` (`3602879701896397/36028797018963968`). The
-    /// payload is built from the DIGITS (never from an `f64`), and the text is
-    /// kept beside it so `render` reproduces the source spelling (`1e3`
-    /// stays `1e3`).
-    ///
-    /// The ratio is BOXED so this variant stays within the AST's existing
-    /// size: a bare `BigRational` is 64 bytes, which pushed `Expr` from 72 to
-    /// 104 bytes and overflowed the recursion stack of the lowering pass on a
-    /// nested program (the same ceiling earlier stages hit).
-    FractionalLit(Box<BigRational>, String, Span),
+    /// A numeric literal (`42`, `3.5`, `1e-3`) at its INITIAL AST
+    /// representation, with its source span. The exact value and spelling are
+    /// kept; the final lifted type (`Int`, `Integer`, `Double`, ...) is decided
+    /// by the context (§6.4.1), never by this node.
+    NumericLit(NumericLit, Span),
     /// Imaginary literal is gone (Haskell 2010 has no imaginary literal).
     /// Unit literal `()` — the sole inhabitant of the unit type, `Con("()", [])`.
     Void(Span),
@@ -759,7 +764,7 @@ impl Expr {
                 }
                 result.adopt(id);
             }
-            Expr::IntegerLit(..) | Expr::FractionalLit(..) | Expr::Void(_) | Expr::Ch(..) => {}
+            Expr::NumericLit(..) | Expr::Void(_) | Expr::Ch(..) => {}
         }
     }
 
@@ -912,7 +917,7 @@ impl Expr {
     /// expected type alone.
     ///
     /// `-3` counts: the parser folds the sign into an [`Expr::Neg`] over
-    /// [`Expr::IntegerLit`], and Haskell 2010 §3.8's negative literal is one literal,
+    /// integer literal, and Haskell 2010 §3.8's negative literal is one literal,
     /// not an application of `negate` to a literal. This is the ONE definition
     /// of "integer literal" in the compiler — `reduce`'s annotation carrier,
     /// inference's widening rule and the `fromInteger` typing of a literal all
@@ -925,7 +930,7 @@ impl Expr {
     /// inference and lowering sites, which is stronger than the widening rule.
     pub fn is_int_literal(&self) -> bool {
         match self {
-            Expr::IntegerLit(_, _) => true,
+            Expr::NumericLit(NumericLit::Integer(_), _) => true,
             Expr::Neg(inner, _) => inner.is_int_literal(),
             _ => false,
         }
@@ -939,7 +944,7 @@ impl Expr {
     /// only the FINAL `Int`/`Double` conversion truncates or rounds.
     pub fn int_literal_value(&self) -> Option<BigInt> {
         match self {
-            Expr::IntegerLit(v, _) => Some(v.to_bigint()),
+            Expr::NumericLit(NumericLit::Integer(v), _) => Some(v.to_bigint()),
             Expr::Neg(inner, _) => inner.int_literal_value().map(|v| -v),
             _ => None,
         }
@@ -950,7 +955,7 @@ impl Expr {
     /// `BigInt` for literals that fit `i64`.
     pub fn int_literal(&self) -> Option<IntLit> {
         match self {
-            Expr::IntegerLit(v, _) => Some(v.clone()),
+            Expr::NumericLit(NumericLit::Integer(v), _) => Some(v.clone()),
             Expr::Neg(inner, _) => inner.int_literal().map(|v| v.negated()),
             _ => None,
         }
@@ -959,8 +964,7 @@ impl Expr {
     /// The source span of this node.
     pub fn span(&self) -> Span {
         match self {
-            Expr::IntegerLit(_, s)
-            | Expr::FractionalLit(_, _, s)
+            Expr::NumericLit(_, s)
             | Expr::Void(s)
             | Expr::Ch(_, s)
             | Expr::Ref(_, _, s)
