@@ -7329,51 +7329,131 @@ fn declaration_groups(decls: &[Decl]) -> Vec<Vec<usize>> {
 
 /// callee) into `out`.
 fn collect_ref_names(e: &Expr, out: &mut HashSet<String>) {
+    collect_ref_names_scoped(e, &HashSet::new(), out)
+}
+
+/// Free names of `e` in binding order: a λ parameter, a `let` binding, or a
+/// match arm's pattern variables SHADOW a top-level definition of the same
+/// name. Without this, `(a, b) = (1.0, 2.0); probe = a + b` produced a bogus
+/// cycle (the pattern-bound `a`/`b` looked like references to the top-level
+/// `a`/`b`), which merged the three into one binding group and defaulted
+/// `a + b` at `Integer` before the pattern bindings were generalised.
+fn collect_ref_names_scoped(e: &Expr, bound: &HashSet<String>, out: &mut HashSet<String>) {
     match e {
         Expr::Ref(name, _, _) => {
-            out.insert(name.to_string());
+            if !bound.contains(name) {
+                out.insert(name.to_string());
+            }
         }
         Expr::Apply { callee, arg, .. } => {
-            collect_ref_names(callee, out);
-            collect_ref_names(arg, out);
+            collect_ref_names_scoped(callee, bound, out);
+            collect_ref_names_scoped(arg, bound, out);
         }
-        // A kernel contributes no NAME (there is no callee to resolve), but an
-        // argument may reference a top-level decl whose value-rate
-        // re-registration this walk feeds (`infer_decl_body`'s complete-mode
-        // retry). Stopping at the node left a mutual-recursion partner on its
-        // signal-rate placeholder, so a value-demanding site inside the
-        // kernel argument failed.
-        Expr::Neg(inner, _) => collect_ref_names(inner, out),
-        // A DEFINITION's body is a λ-nest (Haskell 2010 §4.4.3.1: `f x = e` IS
-        // `f = \x -> e`), so a walk that stopped at a λ found NO references for
-        // any definition with parameters — which put mutually recursive bindings
-        // in separate §4.5.1 groups (`even x = odd x` looked reference-free).
-        Expr::Lambda { body, .. } => collect_ref_names(body, out),
+        Expr::Neg(inner, _) => collect_ref_names_scoped(inner, bound, out),
+        Expr::Lambda { param, body, .. } => {
+            let mut inner = bound.clone();
+            inner.insert(param.name.clone());
+            collect_ref_names_scoped(body, &inner, out);
+        }
         Expr::Let { decls, body, .. } => {
+            let mut inner = bound.clone();
             for d in decls {
                 if !d.is_type_declaration() {
-                    collect_ref_names(d.body(), out);
+                    inner.insert(d.name().to_string());
                 }
             }
-            collect_ref_names(body, out);
+            for d in decls {
+                if !d.is_type_declaration() {
+                    collect_ref_names_scoped(d.body(), &inner, out);
+                }
+            }
+            collect_ref_names_scoped(body, &inner, out);
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            collect_ref_names(scrutinee, out);
+            collect_ref_names_scoped(scrutinee, bound, out);
             for arm in arms {
+                let mut inner = bound.clone();
+                pattern_bound_names(&arm.pattern, &mut inner);
                 for (guard, body) in &arm.guards {
                     if let Some(g) = guard {
-                        collect_ref_names(g, out);
+                        collect_ref_names_scoped(g, &inner, out);
                     }
-                    collect_ref_names(body, out);
+                    collect_ref_names_scoped(body, &inner, out);
                 }
             }
         }
         Expr::Ctor { fields, .. } => {
             for (_, v) in fields {
-                collect_ref_names(v, out);
+                collect_ref_names_scoped(v, bound, out);
             }
+        }
+        Expr::FieldProject { record, .. } => collect_ref_names_scoped(record, bound, out),
+        Expr::FieldUpdate { record, value, .. } => {
+            collect_ref_names_scoped(record, bound, out);
+            collect_ref_names_scoped(value, bound, out);
+        }
+        Expr::Annot { expr, .. } => collect_ref_names_scoped(expr, bound, out),
+        Expr::Do { stmts, result, .. } => {
+            let mut inner = bound.clone();
+            for st in stmts {
+                match st {
+                    crate::ast::DoStmt::Bind(pat, e) => {
+                        collect_ref_names_scoped(e, &inner, out);
+                        pattern_bound_names(pat, &mut inner);
+                    }
+                    crate::ast::DoStmt::Stmt(e) => collect_ref_names_scoped(e, &inner, out),
+                    crate::ast::DoStmt::Let(ds) => {
+                        for d in ds {
+                            if !d.is_type_declaration() {
+                                inner.insert(d.name().to_string());
+                            }
+                        }
+                        for d in ds {
+                            if !d.is_type_declaration() {
+                                collect_ref_names_scoped(d.body(), &inner, out);
+                            }
+                        }
+                    }
+                }
+            }
+            collect_ref_names_scoped(result, &inner, out);
+        }
+        _ => {}
+    }
+}
+
+/// Insert every variable a pattern binds into `bound`.
+fn pattern_bound_names(p: &Pattern, bound: &mut HashSet<String>) {
+    match p {
+        Pattern::Var(n) => {
+            bound.insert(n.clone());
+        }
+        Pattern::Ctor(_, _, args) => {
+            for a in args {
+                pattern_bound_names(a, bound);
+            }
+        }
+        Pattern::Record(_, _, fields) => {
+            for (_, a) in fields {
+                pattern_bound_names(a, bound);
+            }
+        }
+        Pattern::As(n, inner) => {
+            bound.insert(n.clone());
+            pattern_bound_names(inner, bound);
+        }
+        Pattern::Irrefutable(inner) | Pattern::Bang(inner) => pattern_bound_names(inner, bound),
+        Pattern::UnboxedTuple1(a) => pattern_bound_names(a, bound),
+        Pattern::UnboxedTuple2(a, b) => {
+            pattern_bound_names(a, bound);
+            pattern_bound_names(b, bound);
+        }
+        Pattern::UnboxedTuple3(a, b, c) => {
+            pattern_bound_names(a, bound);
+            pattern_bound_names(b, bound);
+            pattern_bound_names(c, bound);
         }
         _ => {}
     }
@@ -8250,9 +8330,17 @@ fn quantified_vars(
         // nothing (measured: `double = \x -> x * 2.0` kept a quantified `Var(7)`
         // and generalised, which §4.5.5 forbids).
         let own = value_free_vars(&resolved.vty, &ctx.subst);
+        // A deferred residual is still a real constraint: it was moved aside
+        // for module-wide §4.5.5 defaulting, not solved. A simple pattern
+        // binding whose type shares a constrained monomorphic variable with an
+        // earlier binding (`(a, b) = (1.0, 2.0); x = a + b`) must NOT
+        // generalise that variable — doing so made `x` a fresh `Num a`
+        // defaulted to `Integer` instead of sharing the `Fractional` variable
+        // the literals created (GHC defaults it to `Double`).
         let mut constrained: HashSet<TypeVarId> = ctx
             .residual
             .iter()
+            .chain(ctx.deferred_defaults.iter())
             .filter_map(|r| match ctx.subst.resolve_value(&ValueTy::Var(r.var)) {
                 ValueTy::Var(v) | ValueTy::TyConVar(v) => Some(v),
                 _ => None,
