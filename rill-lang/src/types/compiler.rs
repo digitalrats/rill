@@ -1,10 +1,13 @@
 //! The `Compiler` module: the language's own vocabulary, as DATA.
 //!
 //! `Tuple2`, `Maybe`, `List`, `Either`, the arity-only containers (`Set`, `Map`,
-//! `Array`, `FixedBuffer`) and the 46 builtin signatures (`runST`, `newSTRef`,
-//! …) are not declared by any source file — they ARE the compiler. This is where
-//! they are stated, and [`Compiler::new`] returns them already assembled, so
-//! nothing is seeded into an empty module afterwards.
+//! `Array`, `FixedBuffer`) and the hidden representation primitives (the
+//! `State#`-taking leaves, storage operations and buffer operations) are not
+//! declared by any source file — they ARE the compiler. This is where they are
+//! stated, and [`Compiler::new`] returns them already assembled, so nothing is
+//! seeded into an empty module afterwards. Signatures are declaration fields
+//! like any other module's: text and Rust-built modules use the same one
+//! signature store.
 //!
 //! Two facts worth knowing:
 //!
@@ -172,15 +175,14 @@ pub fn st_family_instances() -> Vec<crate::ast::Decl> {
         }],
         span: sp,
     };
-    // The tuple CONSTRUCTOR is `(,)` (Haskell 2010 §3.8); `Tuple2` is the
-    // TYPE. Giving both the type's name made the registration loop skip the
-    // constructor, so the VALUE form must use the ctor spelling.
-    let tup2 = |a: Expr, b: Expr| ap(ap(var(&crate::types::ty::tuple_ctor_name(2)), a), b);
+    // The ST state pair is an UNBOXED tuple `(# State# s, a #)`: built by the
+    // hidden `__mk_unboxed_tuple2` builtin and matched with an unboxed-tuple
+    // pattern (Rust-built AST can spell it; source text cannot).
+    let tup2 = |a: Expr, b: Expr| ap(ap(var("__mk_unboxed_tuple2"), a), b);
     let pair_pat = |x: &str, y: &str| {
-        Pattern::Ctor(
-            crate::types::ty::tuple_ctor_name(2),
-            0,
-            vec![Pattern::Var(x.to_string()), Pattern::Var(y.to_string())],
+        Pattern::UnboxedTuple2(
+            Box::new(Pattern::Var(x.to_string())),
+            Box::new(Pattern::Var(y.to_string())),
         )
     };
     let con_pat =
@@ -553,103 +555,17 @@ impl Compiler {
         shapes
     }
 
-    /// The signatures this module declares, for the kind contract.
-    ///
-    /// The catalog is assembled in Rust, so it never passes the program-level
-    /// kind walk; the environment holds it to the same contract through this.
-    pub fn kind_signatures(&self) -> impl Iterator<Item = &crate::ast::TypeExpr> {
-        self.kinds.iter().filter_map(|(_, k)| match k {
-            NameKind::Signature(sig) => Some(sig),
-            _ => None,
-        })
-    }
-
     /// Build the module's declarations against `names`.
     ///
     /// `names` must be the SAME interner the environment uses: a second table
     /// would make two `List`s that do not unify.
     pub fn new(names: &Interner) -> Compiler {
         let data_types = Compiler::shapes(names);
-        // The builtin signatures: `runST` and friends are `forall`-typed
-        // ordinary functions, not foreign declarations, so they are assembled
-        // here as `TypeExpr`s.
-        let mut out: Vec<(String, crate::ast::TypeExpr)> = Vec::new();
         // Buffer operations that are ordinary registry builtins over
         // `Value::Buffer` (leaf functions applied through the generic
         // closure/Apply path), declared as `Decl::Foreign` like every other
         // compiler primitive.
         let mut buffer_ops_builtins: Vec<crate::ast::Decl> = Vec::new();
-        out.push((
-            "runST".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![crate::ast::TypeExpr::TForall(
-                    vec!["s".to_string()],
-                    Box::new(crate::ast::TypeExpr::TApp(
-                        "ST".to_string(),
-                        vec![
-                            crate::ast::TypeExpr::TName("s".into()),
-                            crate::ast::TypeExpr::TName("a".into()),
-                        ],
-                    )),
-                )],
-                Box::new(crate::ast::TypeExpr::TName("a".into())),
-            ),
-        ));
-        // STM: `atomically :: STM a -> IO a` and `retry :: STM a`.
-        //
-        // Note the ABSENCE of a phantom region parameter, unlike `STRef s a`.
-        // That is not an oversight — GHC's signatures are
-        //   atomically :: STM a -> IO a
-        //   data TVar a
-        // with no `s` anywhere: a `TVar` is shared between threads by design, so
-        // there is no region to isolate it to. What keeps STM safe is that
-        // `readTVar`/`writeTVar` exist ONLY inside `STM`, and `atomically` is the
-        // only door out.
-        let forall_a = |inner: crate::ast::TypeExpr| {
-            crate::ast::TypeExpr::TForall(vec!["a".to_string()], Box::new(inner))
-        };
-        let stm =
-            |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("STM".to_string(), args);
-        let io =
-            |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("IO".to_string(), args);
-        out.push((
-            "atomically".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![stm(vec![crate::ast::TypeExpr::TName("a".into())])],
-                Box::new(forall_a(io(vec![crate::ast::TypeExpr::TName("a".into())]))),
-            ),
-        ));
-        // `retry` is a NULLARY signature: a bare reference is a zero-argument
-        // call returning the result (`STM a`), matching GHC's `retry :: STM a`
-        // written as a value.
-        out.push((
-            "retry".to_string(),
-            // PROTOTYPE: a monomorphic `STM Unit`. The polymorphic
-            // `forall a. STM a` needs the nullary-reference path in
-            // `type_bare_ref` to look through `TForall`, which this prototype
-            // does not change; `STM Unit` is enough to exercise `retry`.
-            crate::ast::TypeExpr::TFunc(
-                vec![],
-                Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
-            ),
-        ));
-        // `orElse :: STM a -> STM a -> STM a` — try the first, else the second.
-        out.push((
-            "orElse".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![
-                    crate::ast::TypeExpr::TApp(
-                        "STM".to_string(),
-                        vec![crate::ast::TypeExpr::TName("Double".into())],
-                    ),
-                    crate::ast::TypeExpr::TApp(
-                        "STM".to_string(),
-                        vec![crate::ast::TypeExpr::TName("Double".into())],
-                    ),
-                ],
-                Box::new(stm(vec![crate::ast::TypeExpr::TName("Double".into())])),
-            ),
-        ));
         // `smooth :: FixedBuffer Double -> Double -> Double -> FixedBuffer Double`.
         //
         // A CURRIED signature, not a ternary opcode: three arguments is sugar
@@ -744,446 +660,7 @@ impl Compiler {
             },
             span: crate::error::Span::new(0, 0),
         });
-        // `forkIO :: IO () -> IO ()` — the action runs later, in its own region.
-        out.push((
-            "forkIO".to_string(),
-            crate::ast::TypeExpr::TFunc(
-                vec![io(vec![crate::ast::TypeExpr::TName("()".into())])],
-                Box::new(io(vec![crate::ast::TypeExpr::TName("()".into())])),
-            ),
-        ));
-        // STM primitives. The prototype is monomorphic in `Double` for the same
-        // reason `retry` is: the nullary/polymorphic reference path would need
-        // to look through `TForall`, which this step does not change.
         let tv = |n: &str| crate::ast::TypeExpr::TName(n.to_string());
-        let tvty = crate::ast::TypeExpr::TApp("TVar".to_string(), vec![tv("Double")]);
-        out.push((
-            "newTVar".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(stm(vec![tvty.clone()]))),
-        ));
-        out.push((
-            "readTVar".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tvty.clone()], Box::new(stm(vec![tv("Double")]))),
-        ));
-        // `writeTVar :: TVar a -> a -> STM ()`. Returns UNIT, not the value:
-        // GHC 9.10.3 measures `writeTVar t 42 >> readTVar t` as `42`, and the
-        // bind's result comes from the READ — a non-unit write result would make
-        // `do { writeTVar …; readTVar … }` type as the wrong payload.
-        out.push((
-            "writeTVar".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![tvty, tv("Double")], Box::new(stm(vec![tv("()")]))),
-        ));
-        // The ST cell primitives. Their signatures are `TForall`-bound over the
-        // region phantom `s` (and the element type `a`): the ordinary
-        // builtin-sig path instantiates each bound var to a fresh inference
-        // variable, so a call inside `runST (\s -> …)` unifies that variable
-        // with the enclosing region's `TyConVar` — that is what makes an
-        // escaping `STRef s a` a compile-time error.
-        //
-        //   newSTRef    :: a -> ST s (STRef s a)
-        //   readSTRef   :: STRef s a -> ST s a
-        //   writeSTRef  :: STRef s a -> a -> ST s ()
-        //   modifySTRef :: STRef s a -> (a -> a) -> ST s ()
-        let st =
-            |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("ST".to_string(), args);
-        let stref =
-            |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("STRef".to_string(), args);
-        let tv = |n: &str| crate::ast::TypeExpr::TName(n.to_string());
-        let forall_s = |inner: crate::ast::TypeExpr| {
-            crate::ast::TypeExpr::TForall(vec!["s".to_string()], Box::new(inner))
-        };
-        out.push((
-            "newSTRef".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "a".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![tv("a")],
-                    Box::new(st(vec![tv("s"), stref(vec![tv("s"), tv("a")])])),
-                )),
-            ),
-        ));
-        out.push((
-            "readSTRef".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "a".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![stref(vec![tv("s"), tv("a")])],
-                    Box::new(st(vec![tv("s"), tv("a")])),
-                )),
-            ),
-        ));
-        out.push((
-            "writeSTRef".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "a".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![stref(vec![tv("s"), tv("a")]), tv("a")],
-                    Box::new(st(vec![tv("s"), tv("()")])),
-                )),
-            ),
-        ));
-        out.push((
-            "modifySTRef".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "a".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![
-                        stref(vec![tv("s"), tv("a")]),
-                        crate::ast::TypeExpr::TFunc(vec![tv("a")], Box::new(tv("a"))),
-                    ],
-                    Box::new(st(vec![tv("s"), tv("()")])),
-                )),
-            ),
-        ));
-        // The STArray primitives. Flat, type-agnostic operations mirroring the
-        // STRef family: every flat size and offset is computed by the LANGUAGE
-        // (the `Ix` class lands in a later task), so there is no `Ix i =>`
-        // constraint and no range math in the interpreter. `s` is quantified in
-        // result position exactly like the STRef signatures, which links each
-        // operation to the enclosing `runST` region's phantom — that is what
-        // makes an escaping `STArray s i e` a compile-time error.
-        //
-        //   newArrayFlat    :: Tuple2 i i -> Int -> e -> ST s (STArray s i e)
-        //   readArrayFlat   :: STArray s i e -> Int -> ST s e
-        //   writeArrayFlat  :: STArray s i e -> Int -> e -> ST s ()
-        //   modifyArrayFlat :: STArray s i e -> Int -> (e -> e) -> ST s ()
-        //   getBounds       :: STArray s i e -> ST s (Tuple2 i i)
-        //   getElems        :: STArray s i e -> ST s (List e)
-        let starray = |args: Vec<crate::ast::TypeExpr>| {
-            crate::ast::TypeExpr::TApp("STArray".to_string(), args)
-        };
-        let pair_of = |args: Vec<crate::ast::TypeExpr>| {
-            crate::ast::TypeExpr::TApp("Tuple2".to_string(), args)
-        };
-        let list_of = |arg: crate::ast::TypeExpr| {
-            crate::ast::TypeExpr::TApp(crate::types::ty::LIST_TY.to_string(), vec![arg])
-        };
-        let arr_ie = || crate::ast::TypeExpr::TApp("Array".to_string(), vec![tv("i"), tv("e")]);
-        let sa_ie = || starray(vec![tv("s"), tv("i"), tv("e")]);
-        out.push((
-            "newArrayFlat".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "e".to_string(), "i".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![pair_of(vec![tv("i"), tv("i")]), tv("Int"), tv("e")],
-                    Box::new(st(vec![tv("s"), sa_ie()])),
-                )),
-            ),
-        ));
-        out.push((
-            "readArrayFlat".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "e".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![sa_ie(), tv("Int")],
-                    Box::new(st(vec![tv("s"), tv("e")])),
-                )),
-            ),
-        ));
-        out.push((
-            "writeArrayFlat".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "e".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![sa_ie(), tv("Int"), tv("e")],
-                    Box::new(st(vec![tv("s"), tv("()")])),
-                )),
-            ),
-        ));
-        out.push((
-            "modifyArrayFlat".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "e".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![
-                        sa_ie(),
-                        tv("Int"),
-                        crate::ast::TypeExpr::TFunc(vec![tv("e")], Box::new(tv("e"))),
-                    ],
-                    Box::new(st(vec![tv("s"), tv("()")])),
-                )),
-            ),
-        ));
-        out.push((
-            "getBounds".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "i".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![sa_ie()],
-                    Box::new(st(vec![tv("s"), pair_of(vec![tv("i"), tv("i")])])),
-                )),
-            ),
-        ));
-        out.push((
-            "getElems".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "e".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![sa_ie()],
-                    Box::new(st(vec![tv("s"), list_of(tv("e"))])),
-                )),
-            ),
-        ));
-        // `newArrayFromListFlat` — the strict `newListArray` allocation:
-        //
-        //   newArrayFromListFlat :: Tuple2 i i -> Int -> List e -> ST s (STArray s i e)
-        //
-        // The `Int` is the language-computed `rangeSize`; the interpreter
-        // compares it with the list length and faults on a mismatch.
-        out.push((
-            "newArrayFromListFlat".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "e".to_string(), "i".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![pair_of(vec![tv("i"), tv("i")]), tv("Int"), list_of(tv("e"))],
-                    Box::new(st(vec![tv("s"), sa_ie()])),
-                )),
-            ),
-        ));
-        // `runSTArray` — the freeze. Its signature is the GHC shape: `i` and
-        // `e` are outer/implicit signature variables, and `forall s.` binds the
-        // region variable INSIDE the argument, so the body's `s` cannot escape
-        // into `Array i e`:
-        //
-        //   runSTArray :: forall i e. (forall s. ST s (STArray s i e)) -> Array i e
-        //
-        // The nested `forall s.` converts to a `ValueTy::Forall`; the expected-
-        // type hook skolemizes it like any other rank-N argument.
-        out.push((
-            "runSTArray".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["i".to_string(), "e".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![crate::ast::TypeExpr::TForall(
-                        vec!["s".to_string()],
-                        Box::new(st(vec![tv("s"), sa_ie()])),
-                    )],
-                    Box::new(arr_ie()),
-                )),
-            ),
-        ));
-        // ---- STBuffer: a mutable BLOCK in an ST region ----
-        //
-        //   newBuffer         :: Int -> e -> ST s (STBuffer s e)
-        //   bufferFillInPlace :: e -> STBuffer s e -> ST s (STBuffer s e)
-        // The result names the SAME `STBuffer` these operations mutate: the
-        // block is the operand's own page, so `f a b` updates `a` and hands it
-        // back — the in-place rule the whole design rests on.
-        let sbuf = |args: Vec<crate::ast::TypeExpr>| {
-            crate::ast::TypeExpr::TApp("STBuffer".to_string(), args)
-        };
-        let sb_e = || sbuf(vec![tv("s"), tv("e")]);
-        out.push((
-            "newBuffer".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "e".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![tv("Int"), tv("e")],
-                    Box::new(st(vec![tv("s"), sb_e()])),
-                )),
-            ),
-        ));
-        out.push((
-            "bufferFillInPlace".to_string(),
-            crate::ast::TypeExpr::TForall(
-                vec!["s".to_string(), "e".to_string()],
-                Box::new(crate::ast::TypeExpr::TFunc(
-                    vec![tv("e"), sb_e()],
-                    Box::new(st(vec![tv("s"), sb_e()])),
-                )),
-            ),
-        ));
-        // IO / io-streams primitives. `IO` is the state-threading monad
-        // declared in `PRELUDE` (`IO a = { unIO: World -> Tuple2 World a }`);
-        // `()` is `Con("()", [])` (`TName "()"` resolves to it in
-        // `type_expr_to_vty`). The element type of a memory stream is generic,
-        // so each polymorphic signature is a `TForall`: the ordinary
-        // builtin-sig path instantiates the binder once per call site (Task 1),
-        // keeping the input/output element types linked.
-        //
-        //   fromList        :: List a -> IO (InputStream a)
-        //   toList          :: InputStream a -> IO (List a)
-        //   write           :: Maybe a -> OutputStream a -> IO ()
-        //   read            :: InputStream a -> IO (Maybe a)
-        //   atEnd           :: InputStream a -> IO Bool
-        //   unread          :: a -> InputStream a -> IO ()
-        //   connect         :: InputStream a -> OutputStream a -> IO ()
-        //   makeInputStream :: IO (Maybe a) -> IO (InputStream a)
-        //   makeOutputStream:: (Maybe a -> IO ()) -> IO (OutputStream a)
-        //   stdout          :: OutputStream String
-        //   stderr          :: OutputStream String
-        //   stdin           :: InputStream String
-        //   show_double      :: Double -> String
-        //   show_int        :: Int -> String
-        //   show_integer    :: Integer -> String
-        //   show_bool       :: Bool -> String
-        let forall_a = |inner: crate::ast::TypeExpr| {
-            crate::ast::TypeExpr::TForall(vec!["a".to_string()], Box::new(inner))
-        };
-        let forall_i = |inner: crate::ast::TypeExpr| {
-            crate::ast::TypeExpr::TForall(vec!["i".to_string()], Box::new(inner))
-        };
-        let io =
-            |inner: crate::ast::TypeExpr| crate::ast::TypeExpr::TApp("IO".to_string(), vec![inner]);
-        let stream = |name: &str, arg: crate::ast::TypeExpr| {
-            crate::ast::TypeExpr::TApp(name.to_string(), vec![arg])
-        };
-        out.push((
-            "fromList".to_string(),
-            forall_a(crate::ast::TypeExpr::TFunc(
-                vec![crate::ast::TypeExpr::TApp(
-                    crate::types::ty::LIST_TY.to_string(),
-                    vec![tv("a")],
-                )],
-                Box::new(io(stream("InputStream", tv("a")))),
-            )),
-        ));
-        // `readAll`, NOT `toList` — see `ir::effect_op_of` for the measurement.
-        out.push((
-            "readAll".to_string(),
-            forall_a(crate::ast::TypeExpr::TFunc(
-                vec![stream("InputStream", tv("a"))],
-                Box::new(io(crate::ast::TypeExpr::TApp(
-                    crate::types::ty::LIST_TY.to_string(),
-                    vec![tv("a")],
-                ))),
-            )),
-        ));
-        out.push((
-            "write".to_string(),
-            forall_a(crate::ast::TypeExpr::TFunc(
-                vec![
-                    crate::ast::TypeExpr::TApp("Maybe".to_string(), vec![tv("a")]),
-                    stream("OutputStream", tv("a")),
-                ],
-                Box::new(io(tv("()"))),
-            )),
-        ));
-        out.push((
-            "stdout".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![], Box::new(stream("OutputStream", tv("String")))),
-        ));
-        out.push((
-            "stderr".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![], Box::new(stream("OutputStream", tv("String")))),
-        ));
-        // The console input: line-oriented `String` text (rill has no
-        // `ByteString`), realized against the runner's injected console lines.
-        out.push((
-            "stdin".to_string(),
-            crate::ast::TypeExpr::TFunc(vec![], Box::new(stream("InputStream", tv("String")))),
-        ));
-        out.push((
-            "read".to_string(),
-            forall_a(crate::ast::TypeExpr::TFunc(
-                vec![stream("InputStream", tv("a"))],
-                Box::new(io(crate::ast::TypeExpr::TApp(
-                    "Maybe".to_string(),
-                    vec![tv("a")],
-                ))),
-            )),
-        ));
-        out.push((
-            "atEnd".to_string(),
-            forall_a(crate::ast::TypeExpr::TFunc(
-                vec![stream("InputStream", tv("a"))],
-                Box::new(io(tv("Bool"))),
-            )),
-        ));
-        out.push((
-            "unread".to_string(),
-            forall_a(crate::ast::TypeExpr::TFunc(
-                vec![tv("a"), stream("InputStream", tv("a"))],
-                Box::new(io(tv("()"))),
-            )),
-        ));
-        out.push((
-            "connect".to_string(),
-            forall_a(crate::ast::TypeExpr::TFunc(
-                vec![
-                    stream("InputStream", tv("a")),
-                    stream("OutputStream", tv("a")),
-                ],
-                Box::new(io(tv("()"))),
-            )),
-        ));
-        out.push((
-            "makeInputStream".to_string(),
-            forall_a(crate::ast::TypeExpr::TFunc(
-                vec![io(crate::ast::TypeExpr::TApp(
-                    "Maybe".to_string(),
-                    vec![tv("a")],
-                ))],
-                Box::new(io(stream("InputStream", tv("a")))),
-            )),
-        ));
-        out.push((
-            "makeOutputStream".to_string(),
-            forall_a(crate::ast::TypeExpr::TFunc(
-                vec![crate::ast::TypeExpr::TFunc(
-                    vec![crate::ast::TypeExpr::TApp(
-                        "Maybe".to_string(),
-                        vec![tv("a")],
-                    )],
-                    Box::new(io(tv("()"))),
-                )],
-                Box::new(io(stream("OutputStream", tv("a")))),
-            )),
-        ));
-        // `%` and `gcd` are NOT builtin_sigs entries: both are ordinary,
-        // SHADOWABLE Haskell 2010 Prelude bindings, so each is a PRELUDE
-        // DEFINITION over a reserved kernel (`__ratio_percent`, `__gcd`). A
-        // `builtin_sigs` entry would have reserved the spelling, which H2010
-        // does not allow (`(%)` and `gcd` are functions, not keywords).
-        // `__ratio_percent` is deliberately NOT a `builtin_sigs` entry. Its
-        // signature is the same `Integer -> Integer -> Ratio Integer`, but its
-        // resolution must be by RESERVED SPELLING ahead of every
-        // definition-site arm (see `ir::RATIO_PERCENT_PRIMITIVE`), which is
-        // what makes the `Ratio` arithmetic un-interceptable. A `builtin_sigs`
-        // entry resolves AFTER the definition-site arms, so a program's own
-        // `__ratio_percent` would have answered an instance body's
-        // normalisation — MEASURED: `a / b` gave `7/1`.
-        // Immutable array storage primitives: the flat, type-agnostic surface
-        // (design §Storage primitives, immutable list). Every INDEX computation
-        // lives in the interpreter for the two prelude shapes (`Int`,
-        // `Tuple2 Int Int`), resolved against the STORED bounds of the array; the
-        // language's `Ix` instances stay for READS (`checkedOffset`, `index`)
-        // and for user-defined index types over the read surface. These
-        // signatures are deliberately UNCONSTRAINED — no `Ix i =>` context and
-        // no range math in the interpreter. They are polymorphic over the index
-        // type `i` and the element type `e`, bound with an explicit `TForall` so
-        // the ordinary builtin-sig path instantiates one fresh variable per
-        // call site (keeping the argument and result types linked).
-        //
-        //   arrayFromList  :: Tuple2 i i -> List e -> Array i e
-        //   arrayBounds    :: Array i e -> Tuple2 i i
-        //   arrayElems     :: Array i e -> List e
-        //   arrayIndexFlat :: Array i e -> Int -> e
-        //   arrayUpdate    :: Array i e -> List (Tuple2 i e) -> Array i e
-        //   arrayAccum     :: Array i e -> (e -> e -> e) -> List (Tuple2 i e)
-        //                     -> Array i e
-        //
-        //   arrayFromAssocs :: Tuple2 i i -> List (Tuple2 i e) -> Array i e
-        //   arraySeed       :: Tuple2 i i -> e -> Array i e
-        //
-        // The tuple is spelled `Tuple2`, the name the registry knows: `Tuple2` is
-        // not a type in this language (Haskell 2010 §6.3 declares no `Tuple2`),
-        // and `pair` below builds `Tuple2`. These lines used the old spelling
-        // and disagreed with the code they document.
-        //
-        // `arrayBounds` deliberately does NOT mention the element type in its
-        // result: bounds carry no element, so `Array i e -> Tuple2 i i` is the
-        // whole truth.
-        // Construction and update associations (`arrayFromAssocs`,
-        // `arrayUpdate`, `arrayAccum`) carry FLAT `Int` offsets computed in the
-        // language by `checkedOffset` (`Ix.index`), exactly like
-        // `Data.Array.Base`'s `unsafeArray`/`unsafeReplace`; the bounds travel
-        // only so the array can store them. Reads stay language-side too:
-        // `checkedOffset`/`index` go through `arrayIndexFlat` with a flat
-        // offset computed by the `Ix` instances.
-        // The accumulator of `arrayAccum` is written CURRIED (`e -> e -> e`
-        // right-associates to `e -> (e -> e)`), matching the language's
-        // representation of a binary closure as a nest of unary lambdas.
         let forall_ie = |inner: crate::ast::TypeExpr| {
             crate::ast::TypeExpr::TForall(vec!["i".to_string(), "e".to_string()], Box::new(inner))
         };
@@ -1371,7 +848,7 @@ impl Compiler {
         // Turn the vocabulary into KINDS, once, here.
         let scalars = scalar_kinds(names);
         let mut kinds: Vec<(String, NameKind)> =
-            Vec::with_capacity(BUILTIN_CTOR_KINDS.len() + out.len() + scalars.len());
+            Vec::with_capacity(BUILTIN_CTOR_KINDS.len() + scalars.len());
         for (name, kind) in scalars {
             kinds.push((name, kind));
         }
@@ -1434,9 +911,6 @@ impl Compiler {
                 }
             }
         }
-        for (name, sig) in out {
-            kinds.push((name, NameKind::Signature(sig)));
-        }
         // ---- The `ST` family's FORMS ------------------------------------
         //
         // `newtype ST s a = ST (State# s -> Tuple2 (State# s) a)`, and the two
@@ -1464,15 +938,12 @@ impl Compiler {
                         "State#".to_string(),
                         vec![crate::ast::TypeExpr::TName("s".to_string())],
                     )],
-                    Box::new(crate::ast::TypeExpr::TApp(
-                        "Tuple2".to_string(),
-                        vec![
-                            crate::ast::TypeExpr::TApp(
-                                "State#".to_string(),
-                                vec![crate::ast::TypeExpr::TName("s".to_string())],
-                            ),
-                            crate::ast::TypeExpr::TName("a".to_string()),
-                        ],
+                    Box::new(crate::ast::TypeExpr::TUnboxedTuple2(
+                        Box::new(crate::ast::TypeExpr::TApp(
+                            "State#".to_string(),
+                            vec![crate::ast::TypeExpr::TName("s".to_string())],
+                        )),
+                        Box::new(crate::ast::TypeExpr::TName("a".to_string())),
                     )),
                 ),
                 field: None,
@@ -1493,15 +964,12 @@ impl Compiler {
                             "State#".to_string(),
                             vec![crate::ast::TypeExpr::TName("World".to_string())],
                         )],
-                        Box::new(crate::ast::TypeExpr::TApp(
-                            "Tuple2".to_string(),
-                            vec![
-                                crate::ast::TypeExpr::TApp(
-                                    "State#".to_string(),
-                                    vec![crate::ast::TypeExpr::TName("World".to_string())],
-                                ),
-                                crate::ast::TypeExpr::TName("a".to_string()),
-                            ],
+                        Box::new(crate::ast::TypeExpr::TUnboxedTuple2(
+                            Box::new(crate::ast::TypeExpr::TApp(
+                                "State#".to_string(),
+                                vec![crate::ast::TypeExpr::TName("World".to_string())],
+                            )),
+                            Box::new(crate::ast::TypeExpr::TName("a".to_string())),
                         )),
                     ),
                     field: None,
@@ -1944,6 +1412,320 @@ impl Compiler {
             },
             span: crate::error::Span::new(0, 0),
         });
+        for (name, params, ret) in [
+            (
+                "__mk_unboxed_tuple2",
+                vec![
+                    crate::ast::TypeExpr::TName("a".to_string()),
+                    crate::ast::TypeExpr::TName("b".to_string()),
+                ],
+                crate::ast::TypeExpr::TUnboxedTuple2(
+                    Box::new(crate::ast::TypeExpr::TName("a".to_string())),
+                    Box::new(crate::ast::TypeExpr::TName("b".to_string())),
+                ),
+            ),
+            (
+                "__unbox2_first",
+                vec![crate::ast::TypeExpr::TUnboxedTuple2(
+                    Box::new(crate::ast::TypeExpr::TName("a".to_string())),
+                    Box::new(crate::ast::TypeExpr::TName("b".to_string())),
+                )],
+                crate::ast::TypeExpr::TName("a".to_string()),
+            ),
+            (
+                "__unbox2_second",
+                vec![crate::ast::TypeExpr::TUnboxedTuple2(
+                    Box::new(crate::ast::TypeExpr::TName("a".to_string())),
+                    Box::new(crate::ast::TypeExpr::TName("b".to_string())),
+                )],
+                crate::ast::TypeExpr::TName("b".to_string()),
+            ),
+        ] {
+            show_builtins.push(crate::ast::Decl::Foreign {
+                module: 0,
+                name: name.to_string(),
+                sig: forall(
+                    &["a", "b"],
+                    crate::ast::TypeExpr::TFunc(params, Box::new(ret)),
+                ),
+                body: crate::ast::ForeignBody::Host {
+                    symbol: name.to_string(),
+                },
+                span: crate::error::Span::new(0, 0),
+            });
+        }
+        // Hidden state-taking leaf builtins. Their signatures name `State#`
+        // and unboxed pairs, which no source text can spell (`#` is a symbol
+        // character in Haskell 2010 §2.2), so they live in the compiler-built
+        // module like every other representation primitive. Public operations
+        // (`runST`, `newSTRef`, streams, STM) are Prelude definitions over them.
+        {
+            use crate::ast::{Decl, ForeignBody, TypeExpr};
+            let tn = |n: &str| TypeExpr::TName(n.to_string());
+            let ta = |n: &str, args: Vec<TypeExpr>| TypeExpr::TApp(n.to_string(), args);
+            let st = |v: &str| ta("State#", vec![tn(v)]);
+            let ut2 = |a: TypeExpr, b: TypeExpr| TypeExpr::TUnboxedTuple2(Box::new(a), Box::new(b));
+            let fun = |args: Vec<TypeExpr>, ret: TypeExpr| TypeExpr::TFunc(args, Box::new(ret));
+            let list = |a: TypeExpr| ta(crate::types::ty::LIST_TY, vec![a]);
+            let maybe = |a: TypeExpr| ta("Maybe", vec![a]);
+            let io = |a: TypeExpr| ta("IO", vec![a]);
+            let stref = |s: &str, a: TypeExpr| ta("STRef", vec![tn(s), a]);
+            let starray = |s: &str, i: TypeExpr, e: TypeExpr| ta("STArray", vec![tn(s), i, e]);
+            let stbuf = |s: &str, e: TypeExpr| ta("STBuffer", vec![tn(s), e]);
+            let tvar = |a: TypeExpr| ta("TVar", vec![a]);
+            let ins = |a: TypeExpr| ta("InputStream", vec![a]);
+            let outs = |a: TypeExpr| ta("OutputStream", vec![a]);
+            let pair_ty = |a: TypeExpr, b: TypeExpr| ta("Tuple2", vec![a, b]);
+            let unit = || tn("()");
+            let mut add = |name: &str, vars: &[&str], params: Vec<TypeExpr>, ret: TypeExpr| {
+                show_builtins.push(Decl::Foreign {
+                    module: 0,
+                    name: name.to_string(),
+                    sig: forall(vars, fun(params, ret)),
+                    body: ForeignBody::Host {
+                        symbol: name.to_string(),
+                    },
+                    span: crate::error::Span::new(0, 0),
+                });
+            };
+            add("stdout", &[], vec![], outs(tn("String")));
+            add("stderr", &[], vec![], outs(tn("String")));
+            add("stdin", &[], vec![], ins(tn("String")));
+            add("__array_hole", &["a"], vec![], tn("a"));
+            add("__io_enter", &["s"], vec![st("s")], st("s"));
+            add(
+                "__io_exit",
+                &["s", "a"],
+                vec![st("s"), tn("a")],
+                ut2(st("s"), tn("a")),
+            );
+            add("__new_state", &["s"], vec![unit()], st("s"));
+            add(
+                "__close_state",
+                &["s", "a"],
+                vec![st("s"), tn("a")],
+                tn("a"),
+            );
+            add(
+                "__close_starray",
+                &["s", "i", "e"],
+                vec![st("s"), starray("s", tn("i"), tn("e"))],
+                ta("Array", vec![tn("i"), tn("e")]),
+            );
+            add(
+                "__new_st_ref",
+                &["s", "a"],
+                vec![tn("a"), st("s")],
+                ut2(st("s"), stref("s", tn("a"))),
+            );
+            add(
+                "__read_st_ref",
+                &["s", "a"],
+                vec![stref("s", tn("a")), st("s")],
+                ut2(st("s"), tn("a")),
+            );
+            add(
+                "__write_st_ref",
+                &["s", "a"],
+                vec![stref("s", tn("a")), tn("a"), st("s")],
+                ut2(st("s"), unit()),
+            );
+            add(
+                "__new_array_flat",
+                &["s", "i", "e"],
+                vec![pair_ty(tn("i"), tn("i")), tn("Int"), tn("e"), st("s")],
+                ut2(st("s"), starray("s", tn("i"), tn("e"))),
+            );
+            add(
+                "__read_array_flat",
+                &["s", "i", "e"],
+                vec![starray("s", tn("i"), tn("e")), tn("Int"), st("s")],
+                ut2(st("s"), tn("e")),
+            );
+            add(
+                "__write_array_flat",
+                &["s", "i", "e"],
+                vec![starray("s", tn("i"), tn("e")), tn("Int"), tn("e"), st("s")],
+                ut2(st("s"), unit()),
+            );
+            add(
+                "__get_array_bounds",
+                &["s", "i", "e"],
+                vec![starray("s", tn("i"), tn("e")), st("s")],
+                ut2(st("s"), pair_ty(tn("i"), tn("i"))),
+            );
+            add(
+                "__get_array_elems",
+                &["s", "i", "e"],
+                vec![starray("s", tn("i"), tn("e")), st("s")],
+                ut2(st("s"), list(tn("e"))),
+            );
+            add(
+                "__new_st_buffer",
+                &["s", "e"],
+                vec![tn("Int"), tn("e"), st("s")],
+                ut2(st("s"), stbuf("s", tn("e"))),
+            );
+            add(
+                "__buffer_fill_in_place",
+                &["s", "e"],
+                vec![tn("e"), stbuf("s", tn("e")), st("s")],
+                ut2(st("s"), stbuf("s", tn("e"))),
+            );
+            add(
+                "__new_tvar",
+                &["s", "a"],
+                vec![tn("a"), st("s")],
+                ut2(st("s"), tvar(tn("a"))),
+            );
+            add(
+                "__read_tvar",
+                &["s", "a"],
+                vec![tvar(tn("a")), st("s")],
+                ut2(st("s"), tn("a")),
+            );
+            add(
+                "__write_tvar",
+                &["s", "a"],
+                vec![tvar(tn("a")), tn("a"), st("s")],
+                ut2(st("s"), unit()),
+            );
+            add(
+                "__stm_retry",
+                &["s", "a"],
+                vec![st("s")],
+                ut2(st("s"), tn("a")),
+            );
+            add("__stm_retry_flag", &["s"], vec![st("s")], tn("Bool"));
+            add("__stm_write_mark", &["s"], vec![st("s")], tn("Int"));
+            add(
+                "__stm_clear_retry",
+                &["s"],
+                vec![tn("Int"), st("s")],
+                st("s"),
+            );
+            add("__stm_begin_attempt", &["s"], vec![st("s")], st("s"));
+            add(
+                "__stm_end_attempt",
+                &["s", "a"],
+                vec![st("s"), tn("a")],
+                maybe(tn("a")),
+            );
+            add(
+                "__fork_io",
+                &["s"],
+                vec![io(unit()), st("s")],
+                ut2(st("s"), unit()),
+            );
+            add(
+                "__stream_new_input",
+                &["s", "a"],
+                vec![st("s")],
+                ut2(st("s"), ins(tn("a"))),
+            );
+            add(
+                "__stream_append",
+                &["s", "a"],
+                vec![tn("a"), ins(tn("a")), st("s")],
+                ut2(st("s"), unit()),
+            );
+            add(
+                "__stream_is_source",
+                &["s", "a"],
+                vec![ins(tn("a")), st("s")],
+                tn("Bool"),
+            );
+            add(
+                "__stream_is_sink",
+                &["s", "a"],
+                vec![outs(tn("a")), st("s")],
+                tn("Bool"),
+            );
+            add(
+                "__stream_has_pushback",
+                &["s", "a"],
+                vec![ins(tn("a")), st("s")],
+                tn("Bool"),
+            );
+            add(
+                "__stream_source_eof",
+                &["s", "a"],
+                vec![ins(tn("a")), st("s")],
+                tn("Bool"),
+            );
+            add(
+                "__stream_source_action",
+                &["s", "a"],
+                vec![ins(tn("a")), st("s")],
+                ut2(st("s"), io(maybe(tn("a")))),
+            );
+            add(
+                "__stream_source_result",
+                &["s", "a"],
+                vec![maybe(tn("a")), ins(tn("a")), st("s")],
+                ut2(st("s"), maybe(tn("a"))),
+            );
+            add(
+                "__stream_pop_pushback",
+                &["s", "a"],
+                vec![ins(tn("a")), st("s")],
+                ut2(st("s"), tn("a")),
+            );
+            add(
+                "__stream_read_direct",
+                &["s", "a"],
+                vec![ins(tn("a")), st("s")],
+                ut2(st("s"), maybe(tn("a"))),
+            );
+            add(
+                "__stream_at_end_direct",
+                &["s", "a"],
+                vec![ins(tn("a")), st("s")],
+                ut2(st("s"), tn("Bool")),
+            );
+            add(
+                "__stream_unread",
+                &["s", "a"],
+                vec![tn("a"), ins(tn("a")), st("s")],
+                ut2(st("s"), unit()),
+            );
+            add(
+                "__stream_write_direct",
+                &["s", "a"],
+                vec![maybe(tn("a")), outs(tn("a")), st("s")],
+                ut2(st("s"), unit()),
+            );
+            add(
+                "__stream_make_input",
+                &["s", "a"],
+                vec![io(maybe(tn("a"))), st("s")],
+                ut2(st("s"), ins(tn("a"))),
+            );
+            add(
+                "__stream_make_output",
+                &["s", "a"],
+                vec![fun(vec![maybe(tn("a"))], io(unit())), st("s")],
+                ut2(st("s"), outs(tn("a"))),
+            );
+            add(
+                "__stream_sink_handler",
+                &["s", "a"],
+                vec![outs(tn("a")), st("s")],
+                ut2(st("s"), fun(vec![maybe(tn("a"))], io(unit()))),
+            );
+            add(
+                "__stream_sink_closed",
+                &["s", "a"],
+                vec![outs(tn("a")), st("s")],
+                tn("Bool"),
+            );
+            add(
+                "__stream_sink_mark",
+                &["s", "a"],
+                vec![maybe(tn("a")), outs(tn("a")), st("s")],
+                ut2(st("s"), unit()),
+            );
+        }
         Compiler {
             kinds,
             defs: Vec::new()

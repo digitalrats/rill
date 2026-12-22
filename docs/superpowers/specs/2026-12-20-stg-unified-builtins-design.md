@@ -374,6 +374,16 @@ The phantom `s` names a state; `State# World` is the world's state.
   `Pattern::UnboxedTuple2` and thread the state explicitly. Ordering comes
   from `(>>=)` — the continuation receives the state returned by the first
   action — not from any token role.
+- **World and Vm are different entities.** `Vm` is the singleton runtime /
+  executor (code, heap/machine execution); a `World` is a separate state value.
+  The world owns its root region and creates child regions on demand for nested
+  IO actions, `runST`, and `atomically` attempts. `State# World` is the typed
+  moniker of a world value (`WORLD_TOKEN` is the moniker of the root/current
+  world), while `State# s` names a `s`-region; world monikers and region ids
+  are distinct, kind-tagged spaces (no `0 == region_id` collision). A world
+  and its regions are destroyed together; a child region is destroyed on its
+  own return with its result escaped to the parent. IO actions may nest
+  arbitrarily deep; the world's region stack is explicit and unbounded.
 - State-taking builtins are hidden `Decl::Foreign` symbols with explicit
   signatures, for example:
   ```haskell
@@ -395,8 +405,12 @@ The phantom `s` names a state; `State# World` is the world's state.
   vocabulary; `STRef`/`STArray`/`Stream` handles are inside the state object
   and carry the same `s`/`World` parameter.)
 - Public library names (`newSTRef`, `readSTRef`, `writeSTRef`, `modifySTRef`,
-  `runST`, `runSTArray`, `write`, `read`, `atEnd`, `unread`, `connect`,
-  `fromList`, `readAll`, `atomically`, `retry`, `orElse`, `forkIO`, TVar
+  `runST`, `runSTArray`, `write`, `read`, `atEOF`, `unRead`, `peek`,
+  `writeTo`, `connect`, `connectTo`, `supply`, `supplyTo`, `fromList`,
+  `toList`, `outputToList`, `writeList`, `chunkList`, `chunkListWith`,
+  `concatLists`, `concatInputStreams`, `appendInputStream`, `listOutputStream`,
+  `nullInput`, `nullOutput`, `lockingInputStream`, `lockingOutputStream`,
+  `atomically`, `retry`, `orElse`, `forkIO`, TVar
   operations, `makeInputStream`/`makeOutputStream`) are text/Rust library
   wrappers over these symbols (ordinary functions of `ST`/`IO`/`STM` records);
   they are not lowering special cases and have no `Op::Effect` path.
@@ -479,21 +493,31 @@ The phantom `s` names a state; `State# World` is the world's state.
 
 ### 6. World copies for child threads
 
-- `forkIO` (and future threads) do not share the parent's mutable `WorldState`
-  by reference. A child gets a **copy** of the world's per-thread part (its
-  stream table, console/view buffers, fork queue, transaction log, arena/state
-  handles) and shares only explicitly shared parts by `Arc`:
-  `StmStore`/`TVar`s (already `Arc`/`Mutex` in `stm.rs`), console sinks if
-  shared, shared `PageSource`/handles, and explicitly shared stream/resource
-  handles.
-- Resource handles that can be shared must be `Arc`-based shared objects
-  (or carry a world/owner identity) rather than raw indices into one world's
-  `Vec<StreamHandle>`; a copied world copies references to shared handles, not
-  duplicate stream state. Per-thread handles remain owned by their thread's
-  world.
-- A forked action runs in its own `Vm`/state copy; the parent world's region
-  is not mutated by the child's allocations. Existing single-threaded `forkIO`
-  tests keep their observable order/semantics.
+- `Vm` is a singleton executor; `forkIO` creates a **child world value**, not a
+  second `Vm`. The child world gets its own moniker (`WORLD_TOKEN` of that
+  world), its own root region/region stack, and a copy of the world's
+  per-thread part (stream table, console/view buffers, fork queue, transaction
+  log, arena/state handles).
+- The only inter-thread communication channel is STM (`TVar`/`atomically`),
+  and later `MVar`/actors supplied by `rill-core-actors`; values crossing a
+  thread boundary are materialized/Send-compatible values (rebuilt in the
+  destination world/ARENA), never raw `ArenaRef`s or `IO` closures referring to
+  the parent arena. The child does not share the parent's mutable streams or
+  console tables by reference.
+- The forked `IO ()` action is materialized into a Send-compatible form (code
+  plus materialized captures/descriptor) before being handed to the child
+  world; the child runs it with `runIO` and its own `WORLD_TOKEN`. The result
+  of a child computation crossing to another thread is likewise materialized
+  (for example through STM/MVar/actor message), not an arena pointer.
+- At this stage there is no full fiber scheduler: a child is executed on a
+  Tokio task (or `spawn_blocking`/`std::thread` where the child world must be
+  `!Send` initially). Parent and child lifetimes are independent: closing a
+  parent region never invalidates child values, and closing the child world
+  releases only its regions/state.
+- Existing program-level `forkIO` tests keep observable semantics; tests that
+  hand one compiled program/Vm to external Rust threads are not part of the
+  contract (a compiled program is `!Send`; threads are created by the program
+  via `forkIO`).
 
 ### 7. Arrays over the registry (consumer requirement)
 
@@ -608,6 +632,25 @@ remain unboxed payloads only.
 - Gate: full release gate and `rill-core` lib; compare failing-name sets with
   `comm -13`; `cargo fmt`.
 
+### 11. Follow-up stage: Cranelift JIT (after this plan)
+
+After the STG/STM migration and legacy-interpreter removal complete, the next
+stage is JIT compilation via Cranelift. This plan does not implement the JIT,
+but its artefacts must remain JIT-ready:
+
+- `CoreProgram` is the sole executable IR: pure function/declaration/fragment
+  tables, explicit unboxed state arguments and small fixed primitive set; no
+  compiler metadata or legacy `Ir` vocabulary leaks into runtime code;
+- every non-intrinsic operation is a symbol-keyed registry leaf call with an
+  explicit capability context (no callbacks, no synchronous machine re-entry,
+  no ambient Vm/world state); closure application is ordinary machine frame
+  transition / language `Blocks` code;
+- code and metadata are split (`CompiledModule { code, meta }`) so the JIT
+  can lower `CoreProgram` while the interpreter/registry consumes `CompileMeta`;
+- compiled functions do not depend on the recursive legacy interpreter or on
+  Rust stack-held continuations; tail calls are jumps, and faults/retries unwind
+  the explicit frame stack.
+
 ## Resolved decisions (user-confirmed)
 
 1. **Symbol registry, no op enums.** All builtins/foreign entries are
@@ -626,8 +669,11 @@ remain unboxed payloads only.
    memory/IO/state/params is an explicit capability context (pure vs env
    entries).
 5. **World copy for child threads.** Forked threads get a per-thread copy of
-   the world; only explicitly shared parts (STM store/TVars, shared handles,
-   shared pages/sinks) are `Arc`-shared.
+   the world inside the same singleton `Vm`; the world owns its own root/child
+   regions. Inter-thread communication is only STM (later MVar/actors from
+   `rill-core-actors`), using materialized values; `forkIO` creates the child
+   world and runs the materialized action there via Tokio/Rust threads, not a
+   second `Vm`.
 6. **Arrays over the registry.** Eight hidden array symbols use `Int#` where
    GHC uses `Int#`; `Array`/`STArray` are Rust-built `Decl::Data` shapes like
    `Int`; text `Data.Array` is written over the symbols; no new machine
@@ -662,3 +708,9 @@ remain unboxed payloads only.
     set; new instructions/`Prim` variants are not added. Every old-engine
     "primitive" not present in STG is implemented as a registry builtin
     function (leaf operation) or as language/`Blocks` code.
+12. **World is not Vm; WORLD_TOKEN is a world moniker.** `Vm` is the singleton
+    executor; a world is a state value with its own moniker and region manager.
+    `State# World` carries the world moniker; `State# s` carries a region id.
+    World monikers and region ids are distinct, typed spaces. The world creates
+    child regions on demand; nested IO actions and ST/STM scopes use the region
+    stack explicitly, with arbitrary nesting depth.

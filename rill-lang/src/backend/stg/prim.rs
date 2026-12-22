@@ -869,6 +869,58 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
     Some(match symbol {
         ":" => alloc_cons_ctor(vm, args),
         "[]" => alloc_nil_ctor(vm),
+        "__mk_unboxed_tuple2" => {
+            let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "__mk_unboxed_tuple2 needs two operands".into(),
+                }));
+            };
+            let ac = match copy_owned(vm, a) {
+                Ok(r) => r,
+                Err(f) => return Some(PrimResult::Fault(f)),
+            };
+            let bc = match copy_owned(vm, b) {
+                Ok(r) => r,
+                Err(f) => {
+                    vm.heap.arena.drop_ref(ac);
+                    return Some(PrimResult::Fault(f));
+                }
+            };
+            match vm.heap.arena.alloc(Value::UnboxedTuple2(ac, bc)) {
+                Ok(r) => PrimResult::Value(r),
+                Err((_, v)) => {
+                    drop_children(vm, &v);
+                    PrimResult::Fault(Fault::Exhausted {
+                        what: "value arena capacity",
+                    })
+                }
+            }
+        }
+        "__unbox2_first" | "__unbox2_second" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "unboxed tuple projection needs one operand".into(),
+                }));
+            };
+            let field = match vm.heap.arena.get(a) {
+                Some(Value::UnboxedTuple2(x, y)) => {
+                    if symbol == "__unbox2_first" {
+                        *x
+                    } else {
+                        *y
+                    }
+                }
+                _ => {
+                    return Some(PrimResult::Fault(Fault::User {
+                        message: "projection needs an unboxed 2-tuple".into(),
+                    }))
+                }
+            };
+            match copy_owned(vm, field) {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
         "__array_hole" => PrimResult::Fault(Fault::ArrayHole),
         "__non_exhaustive" => PrimResult::Fault(Fault::NonExhaustive),
         "__cmp_eq" => {

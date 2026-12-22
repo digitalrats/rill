@@ -208,6 +208,8 @@ mod smooth;
 mod st_array;
 #[path = "st_real.rs"]
 mod st_real;
+#[path = "state_builtins.rs"]
+mod state_builtins;
 #[path = "stg_machine.rs"]
 mod stg_machine;
 #[path = "stg_runtime.rs"]

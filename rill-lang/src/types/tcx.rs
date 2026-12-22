@@ -227,7 +227,7 @@ mod incremental_tests {
             "module A contributes its scheme"
         );
 
-        let b = decls_of("main = do { write (Just \"x\") stdout; return () }\n");
+        let b = decls_of("main = double_it 1.0\n");
         let out_b = ctxt
             .compile_module(&b, Mode::Realtime, &out_a)
             .expect("module B must type with A's schemes seeded");

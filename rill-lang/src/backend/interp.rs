@@ -429,14 +429,6 @@ fn run_blocks<T: Transcendental, const BUF: usize>(
             if let Some(err) = world.machine.value_error.take() {
                 return Err(fault_from_process_error(err));
             }
-            // `retry` abandons the attempt (GHC's `retry#` never returns to its
-            // continuation). It stops the walk HERE, and the flag stays SET: the
-            // transaction driver (`exec_atomically`) is the ONE addressee, and it
-            // reads the flag rather than the return — clearing it here made the
-            // driver see `false` and swallow the signal.
-            if world.machine.retry_pending {
-                return Err(Fault::Retry);
-            }
         }
         cur = match &b.term {
             Term::Jump(n) => *n,
@@ -499,24 +491,10 @@ fn world_token_ref<T: Transcendental, const BUF: usize>(
     ir: &Ir,
     world: &mut Vm<T, BUF>,
 ) -> Option<crate::arena::ArenaRef> {
-    if let Some(t) = world.heap.world_token {
-        return world.heap.arena.copy(t).ok();
-    }
-    // The token belongs to the WORLD, not to the region whose boundary happens
-    // to be open when the first action runs. Allocating it under the region's
-    // tag would let that region destroy it, and every later run would copy a
-    // dangling slot — MEASURED as "`main` is not an executable `IO ()` action"
-    // on the SECOND run of an otherwise fine program.
-    let saved = world.heap.arena.current_region();
-    world
-        .heap
-        .arena
-        .set_region(rill_core::memory::arena::NO_REGION);
-    let t = alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN));
-    world.heap.arena.set_region(saved);
-    let t = t?;
-    world.heap.world_token = Some(t);
-    world.heap.arena.copy(t).ok()
+    // `State# World` carries the world's moniker, not a region id. The world
+    // value owns its root region (and child regions opened on demand); the
+    // token is allocated in the current region for this action's duration.
+    alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN))
 }
 
 /// A program whose `main` is not an executable `IO` value, or whose effects
@@ -541,6 +519,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
         id: io_region,
         ..Default::default()
     });
+    world.heap.world_region_stack.push(io_region);
     world.heap.arena.set_region(io_region);
 
     // Run the entry once: `main`'s value (the IO action) lands in `world.main`.
@@ -595,6 +574,7 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
                     // final effect must be materialized before the pair (and
                     // the closure environment it pins) is released.
                     let payload = match world.heap.arena.get(pair) {
+                        Some(Value::UnboxedTuple2(_, b)) => Some(*b),
                         Some(Value::Sum(_, fields)) => fields.get(1).copied(),
                         _ => None,
                     };
@@ -2175,7 +2155,7 @@ fn write_bottom<T: Transcendental, const BUF: usize>(
     drops: &mut Vec<ArenaRef>,
 ) {
     if let Some(old) = world.machine.value_regs.get_mut(dst).and_then(|r| r.take()) {
-        drops.push(old);
+        world.heap.arena.drop_ref(old);
     }
     world.machine.value_regs[dst] = try_alloc_bottom(ir, world);
 }
@@ -2237,7 +2217,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     .flatten()
                     .and_then(|x| copy_owned(ir, world, x));
                 if let Some(o) = old {
-                    drops.push(o);
+                    world.heap.arena.drop_ref(o);
                 }
                 world.machine.value_regs[d + base] = copied;
             }
@@ -2388,13 +2368,12 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // Otherwise `cell` is a value register holding a cell ref
                         // (main-track reads). `cell` is never a fragment-local register, so
                         // it is NOT offset by `base`.
-                        let capture = if world.machine.frag_cells_base
-                            < world.machine.frag_cells.len()
-                        {
-                            Some(world.machine.frag_cells[world.machine.frag_cells_base + *cell])
-                        } else {
-                            None
-                        };
+                        let capture =
+                            if world.machine.frag_cells_base < world.machine.frag_cells.len() {
+                                world.machine.frag_cells[world.machine.frag_cells_base + *cell]
+                            } else {
+                                None
+                            };
                         match capture
                             .or_else(|| world.machine.value_regs.get(*cell).copied().flatten())
                         {
@@ -2562,7 +2541,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         let out = exec_value_call_builtin(ir, world, *bop, env, drops);
                         world.heap.arena.drop_ref(env);
                         if let Some(old) = world.machine.value_regs[*dst + base].take() {
-                            drops.push(old);
+                            world.heap.arena.drop_ref(old);
                         }
                         world.machine.value_regs[*dst + base] = out;
                     }
@@ -2729,7 +2708,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         // a self-move (`dst == src`) is a no-op, never a clear.
                         if *dst != *src {
                             if let Some(old) = world.machine.value_regs[*dst + base].take() {
-                                drops.push(old);
+                                world.heap.arena.drop_ref(old);
                             }
                             world.machine.value_regs[*dst + base] =
                                 world.machine.value_regs[*src + base].take();
@@ -2741,7 +2720,7 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                     let src = &src_val;
                     {
                         if let Some(r) = world.machine.value_regs[*src + base].take() {
-                            drops.push(r);
+                            world.heap.arena.drop_ref(r);
                         }
                     }
                 }
@@ -6210,7 +6189,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
     // passes none. Either way the REGION id is what the effects use.
     let token = match state.map(|s| world.heap.arena.get(s)) {
         Some(Some(Value::Opaque(id))) => *id,
-        _ => world.heap.region_ids.last().copied().unwrap_or(WORLD_TOKEN),
+        _ => world.heap.region_ids.last().copied().unwrap_or(0),
     };
     // The token IS the region id (no stack-depth arithmetic).
     let region_id = token;
@@ -6740,7 +6719,7 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
         latch_exhaustion(ir, world, "value arena (effect token)");
         return None;
     };
-    let pair = alloc_owned(ir, world, Value::Sum(0, vec![next_state, result]));
+    let pair = alloc_owned(ir, world, Value::UnboxedTuple2(next_state, result));
     if pair.is_none() {
         latch_exhaustion(ir, world, "value arena (effect result)");
     }
@@ -7487,6 +7466,7 @@ fn run_io_action<T: Transcendental, const BUF: usize>(
     };
     let pair = force_owned(ir, world, pair, drops)?;
     let payload = match world.heap.arena.get(pair) {
+        Some(Value::UnboxedTuple2(_, b)) => Some(*b),
         Some(Value::Sum(_, fields)) => fields.get(1).copied(),
         _ => None,
     };
@@ -7640,6 +7620,7 @@ fn run_forked<T: Transcendental, const BUF: usize>(
                 id: region_id,
                 ..Default::default()
             });
+            world.heap.world_region_stack.push(region_id);
             world.heap.arena.set_region(region_id);
             if let Some(token_ref) = world_token_ref(ir, world) {
                 let pair = apply_callable(ir, world, un_io, token_ref, drops);
@@ -7679,13 +7660,14 @@ fn run_stm_value<T: Transcendental, const BUF: usize>(
             None => alloc_owned(
                 ir,
                 world,
-                Value::Opaque(world.heap.region_ids.last().copied().unwrap_or(WORLD_TOKEN)),
+                Value::Opaque(world.heap.region_ids.last().copied().unwrap_or(0)),
             )
             .map(|s| (f, s)),
         })
         .and_then(|(f, s)| apply_callable(ir, world, f, s, drops))
         .and_then(|p| force_owned(ir, world, p, drops));
     let out = pair.and_then(|p| match world.heap.arena.get(p) {
+        Some(Value::UnboxedTuple2(_, b)) => Some(*b),
         Some(Value::Sum(_, fields)) => fields.get(1).copied(),
         _ => None,
     });
@@ -7750,6 +7732,7 @@ fn exec_atomically<T: Transcendental, const BUF: usize>(
         // free the value being read (measured: an `orElse` whose first branch
         // succeeded lost its result — "thunk body produced no result").
         let out = pair.and_then(|p| match world.heap.arena.get(p) {
+            Some(Value::UnboxedTuple2(_, b)) => Some(*b),
             Some(Value::Sum(_, fields)) => fields.get(1).copied(),
             _ => None,
         });
@@ -7830,6 +7813,7 @@ fn exec_runst<T: Transcendental, const BUF: usize>(
                     // boundary, so the payload must be materialized while its
                     // cells are still alive.
                     let forced = match world.heap.arena.get(pair) {
+                        Some(Value::UnboxedTuple2(_, b)) => Some(*b),
                         Some(Value::Sum(_, fields)) => fields.get(1).copied(),
                         _ => None,
                     };
@@ -7915,7 +7899,23 @@ fn escape_region<T: Transcendental, const BUF: usize>(
         .nth(1)
         .map(|region| region.id)
         .unwrap_or(rill_core::memory::arena::NO_REGION);
-    world.heap.arena.retag(r, enclosing);
+    if let Some(from) = world.heap.arena.region_of(r) {
+        let deeper = enclosing == rill_core::memory::arena::NO_REGION
+            || match (
+                world.heap.regions.iter().position(|reg| reg.id == from),
+                world
+                    .heap
+                    .regions
+                    .iter()
+                    .position(|reg| reg.id == enclosing),
+            ) {
+                (Some(inner), Some(outer)) => inner > outer,
+                _ => false,
+            };
+        if deeper {
+            world.heap.arena.retag(r, enclosing);
+        }
+    }
     Some(r)
 }
 
@@ -7924,6 +7924,15 @@ fn finish_region<T: Transcendental, const BUF: usize>(ir: &Ir, world: &mut Vm<T,
         return;
     };
     world.heap.region_ids.pop();
+    if world.heap.world_region_stack.last().copied() == Some(region.id) {
+        world.heap.world_region_stack.pop();
+    }
+    if let Some(handle) = region.state_handle {
+        if let Some(slot) = world.heap.states.get_mut(handle as usize) {
+            *slot = crate::program::StateKind::Closed;
+        }
+    }
+    world.forget_region_refs(region.id);
     // THE REGION BOUNDARY: destroy every arena slot this region allocated,
     // ignoring reference counts. "Nothing may outlive the context it was created
     // in" is the whole reason a region exists, so an escaped ref must not keep
@@ -8119,18 +8128,19 @@ fn run_call<T: Transcendental, const BUF: usize>(
             // call and releases them afterwards. Dropping the forced heads
             // instead would release the cell's claim — measured as refcount
             // corruption (`__lt_integer` receiving a stale `Bool`).
+            let mask = crate::backend::registry::demand_mask(&symbol, owned.len());
             let mut heads: Vec<ArenaRef> = Vec::with_capacity(owned.len());
             let mut any_bottom = false;
-            if symbol != ":" && symbol != "[]" && !symbol.starts_with("__ctor#") {
-                for &f in &owned {
-                    let head = force(ir, world, f, drops);
-                    if matches!(world.heap.arena.get(head), Some(Value::Bottom)) {
-                        any_bottom = true;
-                    }
-                    heads.push(head);
+            for (i, &f) in owned.iter().enumerate() {
+                if !mask.get(i).copied().unwrap_or(true) {
+                    heads.push(f);
+                    continue;
                 }
-            } else {
-                heads.extend_from_slice(&owned);
+                let head = force(ir, world, f, drops);
+                if matches!(world.heap.arena.get(head), Some(Value::Bottom)) {
+                    any_bottom = true;
+                }
+                heads.push(head);
             }
             // A bottom operand propagates as bottom (Haskell 2010 §3.1): the
             // strict builtin never runs on it. This is the same demand rule
@@ -8242,7 +8252,7 @@ fn run_call<T: Transcendental, const BUF: usize>(
                 None => world.heap.arena.alloc(Value::Void).ok(),
             };
             if let Some(c) = cell {
-                world.machine.frag_cells.push(c);
+                world.machine.frag_cells.push(Some(c));
             }
         }
     }
@@ -8306,7 +8316,9 @@ fn run_call<T: Transcendental, const BUF: usize>(
     world.machine.value_regs_top = base;
     world.machine.frag_cells_base = saved_cells_base;
     for c in world.machine.frag_cells.drain(cell_base..) {
-        world.heap.arena.drop_ref(c);
+        if let Some(c) = c {
+            world.heap.arena.drop_ref(c);
+        }
     }
     // A fault is returned as absence PLUS the latch: `run_call`'s signature is
     // `Option<ArenaRef>` because callers treat "no value" uniformly, and the
@@ -8474,7 +8486,24 @@ pub(crate) fn force<T: Transcendental, const BUF: usize>(
                             world.heap.arena.region_of(result),
                         ) {
                             if cell_region != result_region {
-                                world.heap.arena.retag(result, cell_region);
+                                let deeper = match (
+                                    world
+                                        .heap
+                                        .regions
+                                        .iter()
+                                        .position(|reg| reg.id == result_region),
+                                    world
+                                        .heap
+                                        .regions
+                                        .iter()
+                                        .position(|reg| reg.id == cell_region),
+                                ) {
+                                    (Some(inner), Some(outer)) => inner > outer,
+                                    _ => false,
+                                };
+                                if deeper {
+                                    world.heap.arena.retag(result, cell_region);
+                                }
                             }
                         }
                         let _ = world.heap.arena.mutate_slot(cell, |v| {

@@ -102,7 +102,7 @@ import Prelude hiding (from)
 from n = (n + 100.0) : (from (n + 1.0));
 first_two xs = head xs : (head (tail xs) : []);
 main = do { xs <- fromList (first_two (from 10.0));
-    ys <- readAll xs;
+    ys <- toList xs;
     write (Just (foldl (\acc -> \x -> acc ++ (show (x :: Double))) "" ys)) stdout;
     return () };
 "#;
@@ -160,7 +160,7 @@ fn capacity_bound_does_not_count_prelude_definition_bodies() {
     // B3: the arena budget is a static per-program bound over allocation sites,
     // so a recursive Prelude def is charged the same constant as an identical
     // user body and does NOT scale with demand. This pins the property the
-    // benchmark size relies on: the `fromList`/`readAll`/`fold` drain over
+    // benchmark size relies on: the `fromList`/`toList`/`fold` drain over
     // `take n (from 1)` compiles to the SAME capacity for every `n`.
     fn capacity(n: usize) -> (usize, usize) {
         let src = format!(
@@ -170,7 +170,7 @@ fn capacity_bound_does_not_count_prelude_definition_bodies() {
 -- than add to it, putting `take` back and making the redefinition ambiguous
 -- (§5.6.2 requires the hiding).
 take k xs = if k == 0 then [] else head xs : (take (k - 1) (tail xs));
-main = do {{ xs <- fromList (take {n} (from 1.0)); ys <- readAll xs; write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout; return () }};"#
+main = do {{ xs <- fromList (take {n} (from 1.0)); ys <- toList xs; write (Just (show ((foldl (\ a -> \ x -> a + x) 0.0 ys) :: Double))) stdout; return () }};"#
         );
         let ir = crate::compile_eval::<f32, 256>(&src, "main", crate::mode::Mode::Complete)
             .expect("program must compile");

@@ -3755,6 +3755,15 @@ fn field_at_var(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<Valu
         (ValueTy::Thunk(pa, pr), ValueTy::Thunk(ca, cr)) => {
             field_at_var(pa, ca, probe).or_else(|| field_at_var(pr, cr, probe))
         }
+        (ValueTy::UnboxedTuple1(pa), ValueTy::UnboxedTuple1(ca)) => field_at_var(pa, ca, probe),
+        (ValueTy::UnboxedTuple2(pa, pb), ValueTy::UnboxedTuple2(ca, cb)) => {
+            field_at_var(pa, ca, probe).or_else(|| field_at_var(pb, cb, probe))
+        }
+        (ValueTy::UnboxedTuple3(pa, pb, pc), ValueTy::UnboxedTuple3(ca, cb, cc)) => {
+            field_at_var(pa, ca, probe)
+                .or_else(|| field_at_var(pb, cb, probe))
+                .or_else(|| field_at_var(pc, cc, probe))
+        }
         _ => None,
     }
 }
@@ -11561,7 +11570,17 @@ fn infer_expr_expected(
                 // constructors are the only clue (`case v of { H -> … }` for an
                 // unsigned `f v = …`).
                 let known = match scrutinee.as_ref() {
-                    Expr::Ref(name, _, _) => ctx.locals.get(name).map(|a| a.vty.clone()),
+                    Expr::Ref(name, _, _) => ctx.locals.get(name).and_then(|a| {
+                        let ty = ctx.subst.resolve_value(&a.vty);
+                        if matches!(ty, ValueTy::Forall(_)) {
+                            // A polymorphic local used as a match scrutinee is
+                            // a monomorphic use: instantiate its forall rather
+                            // than checking the scrutinee against itself.
+                            None
+                        } else {
+                            Some(ty)
+                        }
+                    }),
                     _ => None,
                 };
                 known.or(pre_newtype).or_else(|| {
@@ -11605,7 +11624,21 @@ fn infer_expr_expected(
                 Expr::NumericLit(crate::ast::NumericLit::Fractional(..), _) => {
                     ArrowTy::value_channel(ValueTy::double_ty(&ctx.env))
                 }
-                _ => infer_expr_expected(ctx, scrutinee, pre_expected)?,
+                _ => {
+                    let st = infer_expr_expected(ctx, scrutinee, pre_expected)?;
+                    // A polymorphic local used as a match scrutinee is a
+                    // monomorphic use: instantiate its forall so the newtype /
+                    // sum dispatch below sees the concrete constructor.
+                    match ctx.subst.resolve_value(&st.vty) {
+                        ValueTy::Forall(p) => {
+                            let inst = instantiate_forall(ctx, &p, scrutinee.span());
+                            let sp = scrutinee.span();
+                            ctx.value_tys.insert((sp.start, sp.end), inst.clone());
+                            ArrowTy::value_channel(inst)
+                        }
+                        _ => st,
+                    }
+                }
             };
             // The scrutinee must be a single value channel (not a signal buffer).
             if st.arity_out() != 1 {
@@ -12668,23 +12701,6 @@ fn infer_ref_inner_owned(
             }
         }
     }
-    // A NULLARY builtin signature (`stdout : () -> OutputStream String`):
-    // a bare reference is a zero-argument call, returning the signature's
-    // result. (`write` takes arguments, so it only appears as Apply.) An outer
-    // `forall` prefix is stripped first, since those binders are the
-    // scheme's.
-    if let Some(sig) = ctx.env.signature(name).cloned() {
-        let mut cur = &sig;
-        while let crate::ast::TypeExpr::TForall(_, inner) = cur {
-            cur = inner;
-        }
-        if let crate::ast::TypeExpr::TFunc(params, ret) = cur {
-            if params.is_empty() {
-                let v = type_expr_to_vty(ctx, ret)?;
-                return Ok(ArrowTy::value_channel(v));
-            }
-        }
-    }
     if let Some(t) = ctx.locals.get(name) {
         return Ok(t.clone());
     }
@@ -12953,8 +12969,8 @@ fn instantiate_builtin_sig_vty(
     te: &crate::ast::TypeExpr,
     vars: &mut HashMap<String, ValueTy>,
 ) -> Result<ValueTy, CompileError> {
-    // The THIRD path: `builtin_sigs` are assembled in Rust, so they never pass
-    // the program-level walk. Guarded with the same single rule.
+    // Compiler declarations are assembled in Rust, so they never pass the
+    // program-level walk. Guarded with the same single rule.
     ctx.env.check_type_kind(te, Span::new(0, 0))?;
     // The signature's OUTERMOST forall is the scheme's quantifier: instantiate
     // it with fresh inference variables (one per binder, shared via `vars`).
@@ -13681,47 +13697,6 @@ fn infer_apply_impl_scoped(
     expected: Option<ValueTy>,
 ) -> Result<ArrowTy, CompileError> {
     let from = owner;
-    // `runST :: (forall s. ST s a) -> a` and `runSTArray ::
-    // forall i e. (forall s. ST s (STArray s i e)) -> Array i e` are ORDINARY
-    // signatures in [`TypeEnv::builtin_sigs`]: their argument is a nested
-    // `ValueTy::Forall`, so the expected-type hook skolemizes the region
-    // variable and checks the argument under its body — no ST-specific
-    // inference branch exists here.
-    // Builtin functions with an ordinary signature registered in
-    // `TypeEnv::builtin_sigs`: `write : Maybe a -> OutputStream a -> IO ()`,
-    // `stdout : OutputStream String`. A leading `forall` quantifies the whole
-    // signature (the polymorphic io-streams operations), so it is stripped here
-    // and its binders instantiated once for the call, sharing the element type
-    // between arguments and result. This runs BEFORE user
-    // definitions/typeclass methods — so every `builtin_sigs` name (the STRef
-    // and STArray effects included: `newSTRef`, `getBounds`, `getElems`, …) is a
-    // PERMANENTLY RESERVED identifier that shadows a user definition of the same
-    // name. Lowering reserves exactly the same set; the two must stay in step.
-    // A LANGUAGE PRIMITIVE with a registered signature. The signature's
-    // outermost `forall` prefix (and any implicit free lowercase variables)
-    // is the call-site instantiation: one fresh meta per name, shared between
-    // every parameter and the result. A `forall` NESTED inside the type (the
-    // argument of `runST`/`runSTArray`) stays a `ValueTy::Forall` polytype and
-    // is checked by the expected-type hook.
-    if let Some(sig) = ctx.env.signature(name).cloned() {
-        let mut sig_vars: HashMap<String, ValueTy> = HashMap::new();
-        let mut cur = &sig;
-        while let crate::ast::TypeExpr::TForall(bound, inner) = cur {
-            for n in bound {
-                sig_vars.entry(n.clone()).or_insert_with(|| ctx.fresh_vty());
-            }
-            cur = inner;
-        }
-        if let crate::ast::TypeExpr::TFunc(params, ret) = cur {
-            let param_tys: Vec<ValueTy> = params
-                .iter()
-                .map(|p| instantiate_builtin_sig_vty_inner(ctx, p, &mut sig_vars))
-                .collect::<Result<_, _>>()?;
-            let ret_ty = instantiate_builtin_sig_vty_inner(ctx, ret, &mut sig_vars)?;
-            let what = format!("`{name}`");
-            return apply_args_curried(ctx, &param_tys, &ret_ty, args, span, &what);
-        }
-    }
     // Binary elementwise buffer ops (`atan2 y x`, `min a b`, `max a b`): each
     // operand may be a Buffer computation or a scalar constant (broadcast), so
     // type them as 2→1 over a fresh value type and let the lowering pin it.

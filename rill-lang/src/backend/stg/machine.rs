@@ -494,7 +494,9 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
         self.vm.machine.value_regs_top = u.value_regs_top;
         let cl = u.frag_cells_len.min(self.vm.machine.frag_cells.len());
         for c in self.vm.machine.frag_cells.drain(cl..) {
-            self.vm.heap.arena.drop_ref(c);
+            if let Some(c) = c {
+                self.vm.heap.arena.drop_ref(c);
+            }
         }
         self.vm.machine.frag_cells_base = u.frag_cells_base;
     }
@@ -537,10 +539,10 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
         };
         for f in fields {
             match self.vm.heap.arena.copy(f) {
-                Ok(c) => self.vm.machine.frag_cells.push(c),
+                Ok(c) => self.vm.machine.frag_cells.push(Some(c)),
                 Err(_) => {
                     // Roll back any cells already pushed.
-                    for c in self.vm.machine.frag_cells.drain(cell_base..) {
+                    for c in self.vm.machine.frag_cells.drain(cell_base..).flatten() {
                         self.vm.heap.arena.drop_ref(c);
                     }
                     return Err(Fault::Exhausted {
@@ -555,7 +557,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
             match self.vm.heap.arena.copy(a) {
                 Ok(c) => self.vm.machine.value_regs[base] = Some(c),
                 Err(_) => {
-                    for c in self.vm.machine.frag_cells.drain(cell_base..) {
+                    for c in self.vm.machine.frag_cells.drain(cell_base..).flatten() {
                         self.vm.heap.arena.drop_ref(c);
                     }
                     self.vm.machine.frag_cells_base = 0;
@@ -917,11 +919,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                 runtime::demand_mask(def)
             }
             PendingSpec::Builtin(symbol) => {
-                if runtime::is_lazy_builtin(symbol) {
-                    vec![false; vals.len()]
-                } else {
-                    vec![true; vals.len()]
-                }
+                crate::backend::registry::demand_mask(symbol, vals.len())
             }
         };
         let mut i = start;
@@ -1368,7 +1366,10 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                     .frag_cells
                     .get(cell_lo..)
                     .unwrap_or(&[])
-                    .to_vec();
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
                 for c in cells {
                     match prim::copy_owned(self.vm, c) {
                         Ok(x) => vals.push(x),
@@ -1584,6 +1585,7 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                         .frag_cells
                         .get(self.vm.machine.frag_cells_base + *cell as usize)
                         .copied()
+                        .flatten()
                 } else {
                     None
                 };
@@ -1933,7 +1935,7 @@ fn cleanup_after_fault<T: Transcendental, const BUF: usize>(vm: &mut Vm<T, BUF>,
             vm.heap.arena.drop_ref(r);
         }
     }
-    for c in vm.machine.frag_cells.drain(..) {
+    for c in vm.machine.frag_cells.drain(..).flatten() {
         vm.heap.arena.drop_ref(c);
     }
     while let Some(frame) = vm.machine.frames.pop() {

@@ -56,8 +56,8 @@ pub(crate) fn is_lazy_builtin(symbol: &str) -> bool {
 pub(crate) fn demand_mask(func: &FuncDef) -> Vec<bool> {
     match &func.kind {
         FuncKind::Closure { .. } => vec![false; func.arity],
-        FuncKind::Builtin { symbol } if is_lazy_builtin(symbol) => vec![false; func.arity],
-        FuncKind::Builtin { .. } | FuncKind::Prim(_) => vec![true; func.arity],
+        FuncKind::Builtin { symbol } => crate::backend::registry::demand_mask(symbol, func.arity),
+        FuncKind::Prim(_) => vec![true; func.arity],
     }
 }
 

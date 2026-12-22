@@ -170,15 +170,35 @@ generic over the element type. `Nothing` means EOF on a read and close on a
 write.
 
 ```
-fromList        :: List a -> IO (InputStream a)
-toList          :: InputStream a -> IO (List a)
-read            :: InputStream a -> IO (Maybe a)
-write           :: Maybe a -> OutputStream a -> IO ()
-atEnd           :: InputStream a -> IO Bool
-unread          :: a -> InputStream a -> IO ()
-connect         :: InputStream a -> OutputStream a -> IO ()
+-- System.IO.Streams (top-level)
 makeInputStream :: IO (Maybe a) -> IO (InputStream a)
 makeOutputStream:: (Maybe a -> IO ()) -> IO (OutputStream a)
+read            :: InputStream a -> IO (Maybe a)
+unRead          :: a -> InputStream a -> IO ()
+peek            :: InputStream a -> IO (Maybe a)
+write           :: Maybe a -> OutputStream a -> IO ()
+writeTo         :: OutputStream a -> Maybe a -> IO ()
+atEOF           :: InputStream a -> IO Bool
+connect         :: InputStream a -> OutputStream a -> IO ()
+connectTo       :: OutputStream a -> InputStream a -> IO ()
+supply          :: InputStream a -> OutputStream a -> IO ()
+supplyTo        :: OutputStream a -> InputStream a -> IO ()
+appendInputStream :: InputStream a -> InputStream a -> IO (InputStream a)
+concatInputStreams:: [InputStream a] -> IO (InputStream a)
+lockingInputStream :: InputStream a -> IO (InputStream a)
+lockingOutputStream:: OutputStream a -> IO (OutputStream a)
+nullInput       :: IO (InputStream a)
+nullOutput      :: IO (OutputStream a)
+
+-- System.IO.Streams.List
+fromList        :: [a] -> IO (InputStream a)
+toList          :: InputStream a -> IO [a]
+outputToList    :: (OutputStream a -> IO b) -> IO [a]
+writeList       :: [a] -> OutputStream a -> IO ()
+chunkList       :: Int -> InputStream a -> IO (InputStream [a])
+chunkListWith   :: (a -> Int -> Bool) -> InputStream a -> IO (InputStream [a])
+concatLists     :: InputStream [a] -> IO (InputStream a)
+listOutputStream:: IO (OutputStream c, IO [c])
 
 stdout, stderr  :: OutputStream String
 stdin           :: InputStream String
@@ -198,9 +218,11 @@ main = do {
 };
 ```
 
-- **Memory streams** — `fromList`/`toList` round-trip, `unread` pushes an
-  element back, `connect` pipes an input into an output, and
-  `makeInputStream`/`makeOutputStream` wrap program closures as sources/sinks.
+- **Memory streams** — `fromList`/`toList` round-trip, `unRead`/`peek` observe
+  and push back elements, `write`/`writeTo` feed outputs, `connect` propagates
+  EOF while `supply` does not, and `makeInputStream`/`makeOutputStream` wrap
+  program closures as sources/sinks. The full standard top-level `io-streams`
+  and `System.IO.Streams.List` surface is available from `Prelude`.
 - **`toList` drains to EOF** — any input stream, not only memory ones: the
   pushed-back prefix first, then the source action, re-run per element until it
   reports `Nothing`.
@@ -1428,7 +1450,7 @@ Deferred:
 The language ships the IO/streams core: `main : (String…) -> IO ()` executed to
 completion by `ProgramRunner`, a Haskell-faithful `ST` with isolated state,
 io-streams-style memory and stdio streams (`fromList`/`toList`/`read`/`write`/
-`atEnd`/`unread`/`connect`/`makeInputStream`/`makeOutputStream`), and a retained
+`atEOF`/`unRead`/`connect`/`makeInputStream`/`makeOutputStream`), and a retained
 pure-value tick. The signal layer keeps its block-arrow model (`Scalar` /
 `Block` / `ArrowTy`) with block-diagram combinators as arrow laws, feedback and
 delay, Hindley-Milner types, Haskell-style definitions with β-reduction, CAF

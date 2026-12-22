@@ -224,6 +224,18 @@ impl<V: ArenaValue> Arena<V> {
     /// Only slots still tagged with a region OTHER than the target move, so an
     /// escaping value cannot pull an enclosing region's values into this one.
     pub fn retag(&mut self, r: ArenaRef, region: u32) {
+        // Move the reachable subtree whose slots belong to the source region or
+        // any deeper open region (region ids grow with nesting while a region is
+        // open), leaving slots already in the target or in an enclosing region
+        // untouched. This keeps an escaped value from stealing outer-owned
+        // storage while ensuring its intermediate-region children move with it.
+        let source = match Self::slot_ref_in(&self.slots, r) {
+            Some(Slot::Occupied { region: sr, .. }) => *sr,
+            _ => return,
+        };
+        if source == region {
+            return;
+        }
         let mut stack = vec![r];
         let mut seen: Vec<ArenaRef> = Vec::new();
         while let Some(cur) = stack.pop() {
@@ -243,13 +255,9 @@ impl<V: ArenaValue> Arena<V> {
                 }
                 _ => continue,
             };
-            // A value is retagged TOGETHER WITH THE SUBTREE THAT BELONGS TO THE
-            // SAME REGION. Descending into a slot that already belongs to the
-            // target region would be harmless, but descending into one that
-            // belongs to an ENCLOSING region would steal it from its owner:
-            // `runST` must not retag the `main` region's values just because the
-            // result happens to point at them.
-            if cur_region == region {
+            let move_slot = cur_region != region
+                && (region == NO_REGION || (cur_region != NO_REGION && cur_region > region));
+            if !move_slot {
                 continue;
             }
             if let Some(Slot::Occupied {

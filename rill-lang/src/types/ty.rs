@@ -282,7 +282,7 @@ impl ValueTy {
     /// `Bool` is an ordinary declared sum type with no type parameters, so this
     /// is nothing but its zero-argument `Data` application. The helper exists so
     /// the compiler's own boolean-producing primitives (`ValueCompare`,
-    /// `member`, `atEnd`, `show_bool`, `not`) do not each re-spell it — there is
+    /// `member`, `atEOF`, `show_bool`, `not`) do not each re-spell it — there is
     /// no `Bool` case in the type system.
     /// The value type of a buffer over `elem`: `FixedBuffer elem`.
     ///
@@ -821,11 +821,6 @@ pub enum NameKind {
         /// tell a constant from a function without reading the declaration.
         arity: usize,
     },
-    /// A compiler-supplied FUNCTION SIGNATURE (`runST`, `smooth`, …).
-    ///
-    /// Belongs to the `Compiler` module like every other seeded name: a
-    /// signature is a declaration the compiler makes, not an ownerless fact.
-    Signature(crate::ast::TypeExpr),
     /// A SCALAR type: `Int`, `Double`, `String`, `()`.
     ///
     /// Its properties are the type's own, not a separate registry's: what the
@@ -2018,6 +2013,15 @@ fn probe_slot(probed: &ValueTy, concrete: &ValueTy, probe: u32) -> Option<ValueT
         (ValueTy::Thunk(pa, pr), ValueTy::Thunk(ca, cr)) => {
             probe_slot(pa, ca, probe).or_else(|| probe_slot(pr, cr, probe))
         }
+        (ValueTy::UnboxedTuple1(pa), ValueTy::UnboxedTuple1(ca)) => probe_slot(pa, ca, probe),
+        (ValueTy::UnboxedTuple2(pa, pb), ValueTy::UnboxedTuple2(ca, cb)) => {
+            probe_slot(pa, ca, probe).or_else(|| probe_slot(pb, cb, probe))
+        }
+        (ValueTy::UnboxedTuple3(pa, pb, pc), ValueTy::UnboxedTuple3(ca, cb, cc)) => {
+            probe_slot(pa, ca, probe)
+                .or_else(|| probe_slot(pb, cb, probe))
+                .or_else(|| probe_slot(pc, cc, probe))
+        }
         _ => None,
     }
 }
@@ -2638,7 +2642,24 @@ module Prelude (
     scanl, scanr, scanl1, scanr1,
     iterate, repeat, replicate, cycle, zip, zip3, zipWith, zipWith3, unzip, unzip3,
     words, unwords, lines, unlines, lookup, maybe, either, curry, uncurry, until,
-    asTypeOf, (.), ($), ($!), print
+    asTypeOf, (.), ($), ($!), print,
+    --  State-threading library (ST/STM/IO and streams): ordinary Prelude
+    --  definitions over the hidden state-taking leaf builtins.
+    runST, runSTArray,
+    newSTRef, readSTRef, writeSTRef, modifySTRef,
+    newArrayFlat, readArrayFlat, writeArrayFlat, modifyArrayFlat,
+    getBounds, getElems, newArrayFromListFlat,
+    newBuffer, bufferFillInPlace,
+    atomically, retry, orElse, forkIO,
+    newTVar, readTVar, writeTVar,
+    fromList, toList, outputToList, writeList, chunkList, chunkListWith,
+    concatLists, listOutputStream,
+    write, read, atEOF, unRead, peek, connect,
+    makeInputStream, makeOutputStream,
+    writeTo, connectTo, supply, supplyTo,
+    appendInputStream, concatInputStreams,
+    nullInput, nullOutput, lockingInputStream, lockingOutputStream,
+    stdout, stderr, stdin
 ) where
 import RLC.base;
 import RLC.Internal.ST;
@@ -3811,10 +3832,10 @@ integerMagnitudeBytes n :: Integer -> Int = __integer_magnitude_bytes n;
 -- GHC keeps `State#` in `ghc-prim:GHC.Prim` and `ST`/`STRef` in
 -- `ghc-internal:GHC.Internal.ST`. `STRef`/`STArray`/`ST` are imported from there.
 instance Functor STM where {
-    fmap g m = STM (\s -> case m of { STM run -> case run s of { p -> case p of { (st, a) -> (st, g a) } } });
+    fmap g m = STM (\s -> case m of { STM run -> case run s of { p -> case __stm_retry_flag (__unbox2_first p) of { r -> if r then __stm_retry (__unbox2_first p) else __mk_unboxed_tuple2 (__unbox2_first p) (g (__unbox2_second p)) } } });
 }
 instance Functor IO where {
-    fmap g m = IO (\w -> case m of { IO run -> case run w of { p -> case p of { (st, a) -> (st, g a) } } });
+    fmap g m = IO (\w -> case runIO m of { IO run -> case run w of { p -> __mk_unboxed_tuple2 (__unbox2_first p) (g (__unbox2_second p)) } });
 }
 
 --  The tower is EXPLICIT, as in GHC 9.10.3: `instance Monad T` REQUIRES
@@ -3861,6 +3882,483 @@ data TVar a;
 data InputStream  a;
 data OutputStream a;
 
+--  `runIO act` opens a child region of the world (the region stack of the
+--  current world), applies the action to the world moniker, escapes the result
+--  to the parent region and closes the child region. IO actions compose by
+--  ordinary application; nesting is unbounded.
+runIO :: forall a. IO a -> IO a;
+runIO act = IO (\w -> case __io_enter w of { s -> case act of { IO run -> case run s of { p -> __io_exit (__unbox2_first p) (__unbox2_second p) } } });
+
+--  --- State, STM and stream operations -----------------------------------------
+--  Every public operation below is ordinary library code over the hidden
+--  state-taking leaf symbols. The phantom state is threaded by the ordinary
+--  rank-N type system: `runST :: (forall s. ST s a) -> a` creates a fresh `s`
+--  at the call site, and `ST s a` has one representation — `State# s ->
+--  (# State# s, a #)` — so the action is just an ordinary unary function.
+runST :: (forall s. ST s a) -> a;
+runST act = case act of { ST run -> case __new_state () of { s -> case run s of { p -> __close_state (__unbox2_first p) (__unbox2_second p) } } };
+
+runSTArray :: forall i e. (forall s. ST s (STArray s i e)) -> Array i e;
+runSTArray act = case act of { ST run -> case __new_state () of { s -> case run s of { p -> __close_starray (__unbox2_first p) (__unbox2_second p) } } };
+
+newSTRef :: forall s a. a -> ST s (STRef s a);
+newSTRef x = ST (\s -> __new_st_ref x s);
+readSTRef :: forall s a. STRef s a -> ST s a;
+readSTRef r = ST (\s -> __read_st_ref r s);
+writeSTRef :: forall s a. STRef s a -> a -> ST s ();
+writeSTRef r x = ST (\s -> __write_st_ref r x s);
+modifySTRef :: forall s a. STRef s a -> (a -> a) -> ST s ();
+modifySTRef r f = ST (\s -> case readSTRef r of { ST run -> case run s of { p -> case writeSTRef r (f (__unbox2_second p)) of { ST run2 -> run2 (__unbox2_first p) } } });
+
+newArrayFlat :: forall s e i. Tuple2 i i -> Int -> e -> ST s (STArray s i e);
+newArrayFlat b n x = ST (\s -> __new_array_flat b n x s);
+readArrayFlat :: forall s e i. STArray s i e -> Int -> ST s e;
+readArrayFlat a i = ST (\s -> __read_array_flat a i s);
+writeArrayFlat :: forall s e i. STArray s i e -> Int -> e -> ST s ();
+writeArrayFlat a i x = ST (\s -> __write_array_flat a i x s);
+modifyArrayFlat :: forall s e i. STArray s i e -> Int -> (e -> e) -> ST s ();
+modifyArrayFlat a i f = ST (\s -> case readArrayFlat a i of { ST run -> case run s of { p -> case writeArrayFlat a i (f (__unbox2_second p)) of { ST run2 -> run2 (__unbox2_first p) } } });
+getBounds :: forall s i e. STArray s i e -> ST s (Tuple2 i i);
+getBounds a = ST (\s -> __get_array_bounds a s);
+getElems :: forall s e i. STArray s i e -> ST s [e];
+getElems a = ST (\s -> __get_array_elems a s);
+
+newArrayFromListFlat :: forall s e i. Tuple2 i i -> Int -> [e] -> ST s (STArray s i e);
+newArrayFromListFlat b n xs = ST (\s -> case __new_array_flat b n (__array_hole) s of {
+    p -> case fillArray (__unbox2_second p) n 0 xs of {
+        ST run -> case run (__unbox2_first p) of {
+            q -> __mk_unboxed_tuple2 (__unbox2_first q) (__unbox2_second p)
+        }
+    }
+});
+fillArray :: forall s e i. STArray s i e -> Int -> Int -> [e] -> ST s ();
+fillArray a n i xs = ST (\s ->
+    if i >= n then __mk_unboxed_tuple2 s () else case xs of {
+        [] -> __mk_unboxed_tuple2 s ();
+        (y : ys) -> case __write_array_flat a i y s of {
+            p -> case fillArray a n (i + 1) ys of {
+                ST run -> run (__unbox2_first p)
+            }
+        }
+    });
+
+newBuffer :: forall s e. Int -> e -> ST s (STBuffer s e);
+newBuffer n x = ST (\s -> __new_st_buffer n x s);
+bufferFillInPlace :: forall s e. e -> STBuffer s e -> ST s (STBuffer s e);
+bufferFillInPlace x b = ST (\s -> __buffer_fill_in_place x b s);
+
+retry :: STM Double;
+retry = STM (\s -> __stm_retry s);
+orElse :: forall a. STM a -> STM a -> STM a;
+orElse a b = STM (\s -> case __stm_write_mark s of {
+    m -> case a of {
+        STM runa -> case runa s of {
+            p -> case __stm_retry_flag (__unbox2_first p) of {
+                True -> case __stm_clear_retry m (__unbox2_first p) of {
+                    s2 -> case b of {
+                        STM runb -> runb s2
+                    }
+                };
+                False -> p
+            }
+        }
+    }
+});
+newTVar :: Double -> STM (TVar Double);
+newTVar x = STM (\s -> __new_tvar x s);
+readTVar :: TVar Double -> STM Double;
+readTVar t = STM (\s -> __read_tvar t s);
+writeTVar :: TVar Double -> Double -> STM ();
+writeTVar t x = STM (\s -> __write_tvar t x s);
+
+atomically :: forall a. STM a -> IO a;
+atomically act = atomically_go 0 act;
+atomically_go :: forall a. Int -> STM a -> IO a;
+atomically_go n act = IO (\w -> case __stm_begin_attempt w of {
+    s -> case act of {
+        STM run -> case run s of {
+            p -> case __stm_end_attempt (__unbox2_first p) (__unbox2_second p) of {
+                m -> case m of {
+                    Just a -> __mk_unboxed_tuple2 w a;
+                    Nothing -> case runIO (atomically_go (n + 1) act) of {
+                        IO run2 -> run2 w
+                    }
+                }
+            }
+        }
+    }
+});
+
+forkIO :: IO () -> IO ();
+forkIO act = IO (\s -> __fork_io act s);
+
+--  io-streams. The memory/console paths are leaf operations over the stream
+--  table; the closure-backed `make*Stream` handles are driven by ordinary
+--  application in the language (their action/handler is handed back by a leaf
+--  and applied here), never by a Rust callback.
+fromList :: forall a. [a] -> IO (InputStream a);
+fromList xs = IO (\s -> case __stream_new_input s of {
+    p -> case runIO (fillInput (__unbox2_second p) xs) of {
+        IO run -> case run (__unbox2_first p) of {
+            q -> __mk_unboxed_tuple2 (__unbox2_first q) (__unbox2_second p)
+        }
+    }
+});
+fillInput :: forall a. InputStream a -> [a] -> IO ();
+fillInput h xs = IO (\s -> case xs of {
+    [] -> __mk_unboxed_tuple2 s ();
+    (y : ys) -> case __stream_append y h s of {
+        p -> case fillInput h ys of {
+            IO run -> run (__unbox2_first p)
+        }
+    }
+});
+
+read :: forall a. InputStream a -> IO (Maybe a);
+read h = IO (\s ->
+    case __stream_is_source h s of {
+        False -> __stream_read_direct h s;
+        True -> case __stream_has_pushback h s of {
+            True -> case __stream_pop_pushback h s of {
+                p -> __mk_unboxed_tuple2 (__unbox2_first p) (Just (__unbox2_second p))
+            };
+            False -> case __stream_source_eof h s of {
+                True -> __mk_unboxed_tuple2 s Nothing;
+                False -> case __stream_source_action h s of {
+                    p -> case runIO (__unbox2_second p) of {
+                        IO run -> case run (__unbox2_first p) of {
+                            q -> __stream_source_result (__unbox2_second q) h (__unbox2_first q)
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+--  Test-support helper: drain an input stream to a list. The public io-streams
+--  name is `toList`.
+readAll :: forall a. InputStream a -> IO [a];
+readAll h = IO (\s -> case runIO (read h) of {
+    IO run -> case run s of {
+        p -> case __unbox2_second p of {
+            mb -> case mb of {
+                Nothing -> __mk_unboxed_tuple2 (__unbox2_first p) [];
+                Just x -> case runIO (readAll h) of {
+                    IO run2 -> case run2 (__unbox2_first p) of {
+                        q -> __mk_unboxed_tuple2 (__unbox2_first q) (x : __unbox2_second q)
+                    }
+                }
+            }
+        }
+    }
+});
+
+toList :: forall a. InputStream a -> IO [a];
+toList h = readAll h;
+
+peek :: forall a. InputStream a -> IO (Maybe a);
+peek h = IO (\s -> case runIO (read h) of {
+    IO run -> case run s of {
+        p -> case __unbox2_second p of {
+            Nothing -> __mk_unboxed_tuple2 (__unbox2_first p) Nothing;
+            Just x -> case runIO (unRead x h) of {
+                IO run2 -> case run2 (__unbox2_first p) of {
+                    q -> __mk_unboxed_tuple2 (__unbox2_first q) (Just x)
+                }
+            }
+        }
+    }
+});
+
+atEOF :: forall a. InputStream a -> IO Bool;
+atEOF h = IO (\s ->
+    case __stream_is_source h s of {
+        False -> __stream_at_end_direct h s;
+        True -> case __stream_has_pushback h s of {
+            True -> __mk_unboxed_tuple2 s False;
+            False -> case __stream_source_eof h s of {
+                True -> __mk_unboxed_tuple2 s True;
+                False -> case __stream_source_action h s of {
+                    p -> case runIO (__unbox2_second p) of {
+                        IO run -> case run (__unbox2_first p) of {
+                            q -> case __stream_source_result (__unbox2_second q) h (__unbox2_first q) of {
+                                r -> case __unbox2_second r of {
+                                    mb -> case mb of {
+                                        Nothing -> __mk_unboxed_tuple2 (__unbox2_first r) True;
+                                        Just x -> case __stream_unread x h (__unbox2_first r) of {
+                                            u -> __mk_unboxed_tuple2 (__unbox2_first u) False
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+unRead :: forall a. a -> InputStream a -> IO ();
+unRead x h = IO (\s -> __stream_unread x h s);
+
+write :: forall a. Maybe a -> OutputStream a -> IO ();
+write mb out = IO (\s ->
+    case __stream_is_sink out s of {
+        False -> __stream_write_direct mb out s;
+        True -> case __stream_sink_closed out s of {
+            True -> __mk_unboxed_tuple2 s ();
+            False -> case __stream_sink_handler out s of {
+                p -> case (__unbox2_second p) mb of {
+                    act -> case runIO act of {
+                        IO run -> case run (__unbox2_first p) of {
+                            q -> __stream_sink_mark mb out (__unbox2_first q)
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+writeTo :: forall a. OutputStream a -> Maybe a -> IO ();
+writeTo out mb = write mb out;
+
+makeInputStream :: forall a. IO (Maybe a) -> IO (InputStream a);
+makeInputStream act = IO (\s -> __stream_make_input act s);
+makeOutputStream :: forall a. (Maybe a -> IO ()) -> IO (OutputStream a);
+makeOutputStream h = IO (\s -> __stream_make_output h s);
+
+connect :: forall a. InputStream a -> OutputStream a -> IO ();
+connect inp out = IO (\s -> case runIO (read inp) of {
+    IO run -> case run s of {
+        p -> case __unbox2_second p of {
+            mb -> case mb of {
+                Nothing -> case runIO (write Nothing out) of {
+                    IO run2 -> run2 (__unbox2_first p)
+                };
+                Just x -> case runIO (write (Just x) out) of {
+                    IO run2 -> case run2 (__unbox2_first p) of {
+                        q -> case runIO (connect inp out) of {
+                            IO run3 -> run3 (__unbox2_first q)
+                        }
+                    }
+                }
+            }
+        }
+    }
+});
+
+connectTo :: forall a. OutputStream a -> InputStream a -> IO ();
+connectTo out inp = connect inp out;
+
+supply :: forall a. InputStream a -> OutputStream a -> IO ();
+supply inp out = IO (\s -> case runIO (read inp) of {
+    IO run -> case run s of {
+        p -> case __unbox2_second p of {
+            mb -> case mb of {
+                Nothing -> __mk_unboxed_tuple2 (__unbox2_first p) ();
+                Just x -> case runIO (write (Just x) out) of {
+                    IO run2 -> case run2 (__unbox2_first p) of {
+                        q -> case runIO (supply inp out) of {
+                            IO run3 -> run3 (__unbox2_first q)
+                        }
+                    }
+                }
+            }
+        }
+    }
+});
+
+supplyTo :: forall a. OutputStream a -> InputStream a -> IO ();
+supplyTo out inp = supply inp out;
+
+appendInputStream :: forall a. InputStream a -> InputStream a -> IO (InputStream a);
+appendInputStream s1 s2 = makeInputStream (IO (\s -> case runIO (read s1) of {
+    IO run -> case run s of {
+        p -> case __unbox2_second p of {
+            mb -> case mb of {
+                Nothing -> case runIO (read s2) of {
+                    IO run2 -> run2 (__unbox2_first p)
+                };
+                Just x -> __mk_unboxed_tuple2 (__unbox2_first p) (Just x)
+            }
+        }
+    }
+}));
+
+concatInputStreams :: forall a. [InputStream a] -> IO (InputStream a);
+concatInputStreams sis = makeInputStream (concatRead sis);
+
+concatRead :: forall a. [InputStream a] -> IO (Maybe a);
+concatRead sis = IO (\s -> case sis of {
+    [] -> __mk_unboxed_tuple2 s Nothing;
+    (h : hs) -> case runIO (read h) of {
+        IO run -> case run s of {
+            p -> case __unbox2_second p of {
+                Nothing -> case runIO (concatRead hs) of {
+                    IO run2 -> run2 (__unbox2_first p)
+                };
+                Just x -> __mk_unboxed_tuple2 (__unbox2_first p) (Just x)
+            }
+        }
+    }
+});
+
+nullInput :: forall a. IO (InputStream a);
+nullInput = makeInputStream (IO (\s -> __mk_unboxed_tuple2 s Nothing));
+
+nullOutput :: forall a. IO (OutputStream a);
+nullOutput = makeOutputStream (\_ -> IO (\s -> __mk_unboxed_tuple2 s ()));
+
+lockingInputStream :: forall a. InputStream a -> IO (InputStream a);
+lockingInputStream h = return h;
+
+lockingOutputStream :: forall a. OutputStream a -> IO (OutputStream a);
+lockingOutputStream o = return o;
+
+--  --- System.IO.Streams.List ------------------------------------------------
+--  The list conversions and utilities of the io-streams standard surface.
+appendStream :: forall a. a -> InputStream a -> IO ();
+appendStream x h = IO (\s -> __stream_append x h s);
+
+writeList :: forall a. [a] -> OutputStream a -> IO ();
+writeList xs out = IO (\s -> case xs of {
+    [] -> __mk_unboxed_tuple2 s ();
+    (y : ys) -> case runIO (write (Just y) out) of {
+        IO run -> case run s of {
+            p -> case runIO (writeList ys out) of {
+                IO run2 -> run2 (__unbox2_first p)
+            }
+        }
+    }
+});
+
+outputToList :: forall a b. (OutputStream a -> IO b) -> IO [a];
+outputToList act = IO (\s -> case runIO (fromList []) of {
+    IO rf -> case rf s of {
+        p -> (\buf -> case runIO (makeOutputStream (\m -> case m of {
+            Nothing -> IO (\s -> __mk_unboxed_tuple2 s ());
+            Just x -> appendStream x buf
+        })) of {
+            IO ro -> case ro (__unbox2_first p) of {
+                q -> case runIO (act (__unbox2_second q)) of {
+                    IO ra -> case ra (__unbox2_first q) of {
+                        r -> case runIO (toList buf) of {
+                            IO rt -> rt (__unbox2_first r)
+                        }
+                    }
+                }
+            }
+        }) (__unbox2_second p)
+    }
+});
+
+listOutputStream :: forall c. IO (OutputStream c, IO [c]);
+listOutputStream = IO (\s -> case runIO (fromList []) of {
+    IO rf -> case rf s of {
+        p -> (\buf -> case runIO (makeOutputStream (\m -> case m of {
+            Nothing -> IO (\s -> __mk_unboxed_tuple2 s ());
+            Just x -> appendStream x buf
+        })) of {
+            IO ro -> case ro (__unbox2_first p) of {
+                q -> __mk_unboxed_tuple2 (__unbox2_first q) (__unbox2_second q, toList buf)
+            }
+        }) (__unbox2_second p)
+    }
+});
+
+concatLists :: forall a. InputStream [a] -> IO (InputStream a);
+concatLists inp = makeInputStream (concatNext inp);
+
+concatNext :: forall a. InputStream [a] -> IO (Maybe a);
+concatNext inp = IO (\s -> case runIO (read inp) of {
+    IO r -> case r s of {
+        p -> case __unbox2_second p of {
+            Nothing -> __mk_unboxed_tuple2 (__unbox2_first p) Nothing;
+            Just xs -> case xs of {
+                [] -> case runIO (concatNext inp) of {
+                    IO r2 -> r2 (__unbox2_first p)
+                };
+                (y : ys) -> case ys of {
+                    [] -> __mk_unboxed_tuple2 (__unbox2_first p) (Just y);
+                    _ -> case runIO (unRead ys inp) of {
+                        IO ru -> case ru (__unbox2_first p) of {
+                            q -> __mk_unboxed_tuple2 (__unbox2_first q) (Just y)
+                        }
+                    }
+                }
+            }
+        }
+    }
+});
+
+chunkList :: forall a. Int -> InputStream a -> IO (InputStream [a]);
+chunkList n inp = makeInputStream (readChunk n inp);
+
+readChunk :: forall a. Int -> InputStream a -> IO (Maybe [a]);
+readChunk n inp = IO (\s -> case runIO (read inp) of {
+    IO r -> case r s of {
+        p -> case __unbox2_second p of {
+            Nothing -> __mk_unboxed_tuple2 (__unbox2_first p) Nothing;
+            Just x -> case runIO (readChunkMore (n - 1) inp) of {
+                IO rm -> case rm (__unbox2_first p) of {
+                    q -> __mk_unboxed_tuple2 (__unbox2_first q) (Just (x : __unbox2_second q))
+                }
+            }
+        }
+    }
+});
+
+readChunkMore :: forall a. Int -> InputStream a -> IO [a];
+readChunkMore n inp = if n <= 0 then IO (\s -> __mk_unboxed_tuple2 s []) else IO (\s -> case runIO (read inp) of {
+    IO r -> case r s of {
+        p -> case __unbox2_second p of {
+            Nothing -> __mk_unboxed_tuple2 (__unbox2_first p) [];
+            Just x -> case runIO (readChunkMore (n - 1) inp) of {
+                IO rm -> case rm (__unbox2_first p) of {
+                    q -> __mk_unboxed_tuple2 (__unbox2_first q) (x : __unbox2_second q)
+                }
+            }
+        }
+    }
+});
+
+chunkListWith :: forall a. (a -> Int -> Bool) -> InputStream a -> IO (InputStream [a]);
+chunkListWith p inp = makeInputStream (readChunkWith p inp);
+
+readChunkWith :: forall a. (a -> Int -> Bool) -> InputStream a -> IO (Maybe [a]);
+readChunkWith p inp = IO (\s -> case runIO (read inp) of {
+    IO r -> case r s of {
+        q -> case __unbox2_second q of {
+            Nothing -> __mk_unboxed_tuple2 (__unbox2_first q) Nothing;
+            Just x -> case p x 1 of {
+                True -> __mk_unboxed_tuple2 (__unbox2_first q) (Just (x : []));
+                False -> case runIO (readChunkWithMore p inp 2) of {
+                    IO rm -> case rm (__unbox2_first q) of {
+                        r2 -> __mk_unboxed_tuple2 (__unbox2_first r2) (Just (x : __unbox2_second r2))
+                    }
+                }
+            }
+        }
+    }
+});
+
+readChunkWithMore :: forall a. (a -> Int -> Bool) -> InputStream a -> Int -> IO [a];
+readChunkWithMore p inp count = IO (\s -> case runIO (read inp) of {
+    IO r -> case r s of {
+        q -> case __unbox2_second q of {
+            Nothing -> __mk_unboxed_tuple2 (__unbox2_first q) [];
+            Just x -> case p x count of {
+                True -> __mk_unboxed_tuple2 (__unbox2_first q) (x : []);
+                False -> case runIO (readChunkWithMore p inp (count + 1)) of {
+                    IO rm -> case rm (__unbox2_first q) of {
+                        r2 -> __mk_unboxed_tuple2 (__unbox2_first r2) (x : __unbox2_second r2)
+                    }
+                }
+            }
+        }
+    }
+});
+
 --  §9.1 `print`: render a value with `show` and write it to `stdout`. Written
 --  in the language; rill's `write`/`stdout` are the stream effect it stands on.
 print x :: Show a => a -> IO () = write (Just (show x)) stdout;
@@ -3886,33 +4384,23 @@ instance Functor Maybe where {
 --  written out because a superclass instance is REQUIRED, not synthesised.
 
 instance Applicative STM where {
-    pure x = STM (\s -> (s, x));
-    (<*>) mf mx = STM (\s -> case mf of { STM runf -> case runf s of { p -> case p of { (st, f) -> case mx of { STM runx -> case runx st of { q -> case q of { (st2, a) -> (st2, f a) } } } } } });
+    pure x = STM (\s -> __mk_unboxed_tuple2 s x);
+    (<*>) mf mx = STM (\s -> case mf of { STM runf -> case runf s of { p -> case __stm_retry_flag (__unbox2_first p) of { r -> if r then __stm_retry (__unbox2_first p) else case mx of { STM runx -> case runx (__unbox2_first p) of { q -> case __stm_retry_flag (__unbox2_first q) of { r2 -> if r2 then __stm_retry (__unbox2_first q) else __mk_unboxed_tuple2 (__unbox2_first q) ((__unbox2_second p) (__unbox2_second q)) } } } } } });
 }
 instance Monad STM where {
-    return x = STM (\s -> (s, x));
-    (>>=) act k = STM (\s -> case act of { STM run -> case run s of { p -> case p of { (st, a) -> case k a of { STM run2 -> run2 st } } } });
+    return x = STM (\s -> __mk_unboxed_tuple2 s x);
+    (>>=) act k = STM (\s -> case act of { STM run -> case run s of { p -> case __stm_retry_flag (__unbox2_first p) of { r -> if r then __stm_retry (__unbox2_first p) else case k (__unbox2_second p) of { STM run2 -> run2 (__unbox2_first p) } } } });
 };
 
 instance Applicative IO where {
-    --  Measured against GHC 9.10.3 (`GHC/Internal/Base.hs`) :: --      pure = returnIO; (*>) = thenIO; (<*>) = ap; liftA2 = liftM2
-    --      returnIO x = IO (\s -> (# s, x #))
-    --      thenIO (IO m) k = IO (\s -> case m s of (# new_s, _ #) -> unIO k new_s)
-    --  Every body below is a STRICT `case` on the action's Tuple2, never a `let`:
-    --  a `let` is lazy, so `let p = case act of { IO run -> run w } in …` binds
-    --  the pair WITHOUT running `act`. `(>>=)` still ran it by projecting
-    --  `p.second`, but `(*>)` discards that component, so its action never ran:
-    --  measured `(*>) a b` printed "b" and `do { a; b }` printed "ba".
-    pure x = IO (\w -> (w, x));
-    (<*>) mf mx = IO (\w -> case mf of { IO runf -> case runf w of { p -> case p of { (st, f) -> case mx of { IO runx -> case runx st of { q -> case q of { (st2, a) -> (st2, f a) } } } } } });
-    (*>) m k = IO (\w -> case m of { IO run -> case run w of { p -> case p of { (st, _) -> case k of { IO run2 -> run2 st } } } });
+    pure x = IO (\w -> __mk_unboxed_tuple2 w x);
+    (<*>) mf mx = IO (\w -> case runIO mf of { IO runf -> case runf w of { p -> case runIO mx of { IO runx -> case runx (__unbox2_first p) of { q -> __mk_unboxed_tuple2 (__unbox2_first q) ((__unbox2_second p) (__unbox2_second q)) } } } });
+    (*>) m k = IO (\w -> case runIO m of { IO run -> case run w of { p -> case runIO k of { IO run2 -> run2 (__unbox2_first p) } } });
 }
 instance Monad IO where {
-    return x = IO (\w -> (w, x));
-    --  As GHC declares it :: `(>>) = (*>)` and `(>>=) = bindIO`, with
-    --  `bindIO (IO m) k = IO (\s -> case m s of (# new_s, a #) -> unIO (k a) new_s)`.
+    return x = IO (\w -> __mk_unboxed_tuple2 w x);
     (>>) m k = (*>) m k;
-    (>>=) act k = IO (\w -> case act of { IO run -> case run w of { p -> case p of { (st, a) -> case k a of { IO run2 -> run2 st } } } });
+    (>>=) act k = IO (\w -> case runIO act of { IO run -> case run w of { p -> case runIO (k (__unbox2_second p)) of { IO run2 -> run2 (__unbox2_first p) } } });
 };
 
 "#;
@@ -6550,7 +7038,6 @@ impl TypeEnv {
         // environment what a name's kind is, so `Tuple2 i i` cannot be validated
         // before `Tuple2` is declared — measured: it reported `too many arguments
         // in (i, i); Tuple2 has kind *`.
-        let signatures: Vec<crate::ast::TypeExpr> = compiler.kind_signatures().cloned().collect();
         // ---- `RLC.prim`: the hidden UNLIFTED primitive types --------------
         //
         // The BOTTOM of the graph: `Int#`, `Double#`, `Char#`, `ByteArray#`,
@@ -6871,16 +7358,7 @@ impl TypeEnv {
         // may name `ST` (`RLC.Internal.ST`) and `Bool` (`RLC.Classes`).
         {
             let c = env.module_named(COMPILER_MODULE).expect("RLC.base exists");
-            let mut to_validate: Vec<Decl> = signatures
-                .iter()
-                .cloned()
-                .map(|sig| Decl::Signature {
-                    module: c,
-                    name: "<builtin-signature>".to_string(),
-                    sig,
-                    span: Span::new(0, 0),
-                })
-                .collect();
+            let mut to_validate: Vec<Decl> = Vec::new();
             if let Some(module) = env.modules.get(&c) {
                 to_validate.extend(
                     module
@@ -9209,18 +9687,12 @@ impl TypeEnv {
     /// used to live in `infer_collection_call` (460 lines of `match name`) and
     /// `__show_int`'s in `infer_kernel`, beside `ValueBuiltinOp::arity()`.
     pub fn builtin_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
-        self.value_decl(name, from).and_then(|(_, d)| match d {
-            Decl::Foreign { sig, .. } => Some(sig),
-            _ => None,
-        })
+        self.foreign_sig(name, from)
     }
 
     pub fn foreign_sig(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
-        // A PROJECTION of `value_decl`, like `constrained_sig`. A `foreign`
-        // declaration is a value binding, so it is found by the SAME resolution
-        // every other value name uses.
         self.value_decl(name, from).and_then(|(_, d)| match d {
-            Decl::Foreign { sig, .. } => Some(sig),
+            Decl::Foreign { .. } => d.sig(),
             _ => None,
         })
     }
@@ -10230,17 +10702,12 @@ impl TypeEnv {
 
     /// The declared SIGNATURE of `name`, as visible from `from`.
     ///
-    /// A seeded signature (`runST`) belongs to the `Compiler` module like every
-    /// other seeded name, so it is found by the same chain a user declaration
-    /// is — not by a second table.
+    /// The ONE signature accessor: the `TypeExpr` attached to the value
+    /// declaration `name` (source `Decl::Eval` or compiler `Decl::Foreign`),
+    /// resolved through the ordinary module scope. Location and body source
+    /// do not create a second signature store.
     pub fn signature_of(&self, name: &str, from: ModuleId) -> Option<&crate::ast::TypeExpr> {
-        match self.resolve(name, NameSpace::TyCon, from) {
-            Resolution::Declared(b) => match &b.kind {
-                NameKind::Signature(sig) => Some(sig),
-                _ => None,
-            },
-            _ => None,
-        }
+        self.value_decl(name, from).and_then(|(_, d)| d.sig())
     }
 
     /// How many modules declare `name`.
@@ -10406,23 +10873,7 @@ impl TypeEnv {
     /// identity between a synonym and its target is recorded ONCE — in the
     /// binding of the module that declares it. Modules are visited in id order,
     /// so the answer never depends on hash order.
-    /// The declared SIGNATURE of `name`, from whichever module declares it.
     ///
-    /// DERIVED from ownership: a seeded signature (`runST`) is a `Compiler`
-    /// declaration carrying [`NameKind::Signature`], so `builtin_sigs` was the
-    /// same fact twice (measured: all 46 entries matched their `NameKind`).
-    pub fn signature<'a>(&'a self, name: &'a str) -> Option<&'a TypeExpr> {
-        self.declarations_of(name).find_map(|b| match &b.kind {
-            NameKind::Signature(sig) => Some(sig),
-            _ => None,
-        })
-    }
-
-    /// Whether `name` declares a signature.
-    pub fn is_signature(&self, name: &str) -> bool {
-        self.signature(name).is_some()
-    }
-
     /// [`Self::alias_target`] as `from` sees the name.
     pub fn alias_target_in<'a>(&'a self, name: &'a str, from: ModuleId) -> Option<&'a TypeExpr> {
         self.declarations_of_graph(name, from)
@@ -15123,8 +15574,8 @@ mod seeded_tier_tests {
         let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let c = compiler(&env);
         assert!(
-            env.signature_of("runST", c).is_some(),
-            "`runST` is a seeded signature and resolves like any declaration"
+            env.signature_of("stdout", c).is_some(),
+            "`stdout` is a seeded signature and resolves like any declaration"
         );
     }
 

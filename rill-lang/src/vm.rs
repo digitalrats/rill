@@ -116,6 +116,9 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
         self.heap.region_ids.clear();
         self.heap.next_region = 0;
         self.heap.st_cells.clear();
+        self.heap.states.clear();
+        self.heap.states.push(crate::program::StateKind::World);
+        self.heap.world_region_stack.clear();
         self.heap.block_len = BUF;
         self.world.params_meta = ir.params.clone();
         self.world.param_names = ir
@@ -372,6 +375,50 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
     }
 
     /// Copy the samples of a whole-buffer value into `dst`.
+    /// Forget every manual-root reference into a region that is being
+    /// destroyed. There is no GC: registers and capture cells are the explicit
+    /// roots, so a reference into a closed region must be invalidated before
+    /// the arena frees and reuses its slots. Any value that is allowed to
+    /// escape has already been retagged to the enclosing region.
+    pub(crate) fn forget_region_refs(&mut self, region_id: u32) {
+        let arena = &self.heap.arena;
+        for slot in self.machine.value_regs.iter_mut() {
+            if let Some(r) = *slot {
+                if arena.region_of(r) == Some(region_id) {
+                    *slot = None;
+                }
+            }
+        }
+        for slot in self.machine.frag_cells.iter_mut() {
+            if let Some(r) = *slot {
+                if arena.region_of(r) == Some(region_id) {
+                    *slot = None;
+                }
+            }
+        }
+        self.machine
+            .drops_scratch
+            .retain(|r| arena.region_of(*r) != Some(region_id));
+        self.machine
+            .forcing_seen
+            .retain(|r| arena.region_of(*r) != Some(region_id));
+        if let Some(r) = self.machine.held {
+            if arena.region_of(r) == Some(region_id) {
+                self.machine.held = None;
+            }
+        }
+        if let Some(r) = self.main {
+            if arena.region_of(r) == Some(region_id) {
+                self.main = None;
+            }
+        }
+        if let Some(r) = self.io_result {
+            if arena.region_of(r) == Some(region_id) {
+                self.io_result = None;
+            }
+        }
+    }
+
     pub(crate) fn copy_buffer(&self, r: ArenaRef, dst: &mut [T]) -> bool {
         self.heap.copy_buffer(r, dst)
     }
@@ -402,7 +449,7 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
             self.heap.arena.drop_ref(r);
         }
         self.machine.value_regs_top = num_value_regs;
-        for c in self.machine.frag_cells.drain(..) {
+        for c in self.machine.frag_cells.drain(..).flatten() {
             self.heap.arena.drop_ref(c);
         }
         self.machine.frag_cells_base = 0;

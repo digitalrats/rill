@@ -161,7 +161,7 @@ fn runst_forces_a_thunk_argument() {
     // answers "Not in scope: 'unST'", so the record spelling this test used was
     // never part of the language.
     let (world, v) = run_world(
-        "{-# MODE complete #-}\nclass Hold a where { hold :: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = ST (\\t -> (t, x)) in act); }\nprobe = hold (5.0 :: Double);",
+        "{-# MODE complete #-}\nclass Hold a where { hold :: a -> Double; }\ninstance Hold Double where { hold x = runST (let act = newSTRef x >>= \\r -> readSTRef r in act); }\nprobe = hold (5.0 :: Double);",
     );
     assert!(matches!(un_double(&world, &v), Some(x) if x == 5.0));
 }

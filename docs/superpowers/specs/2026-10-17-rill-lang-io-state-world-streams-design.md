@@ -128,7 +128,7 @@ one-point rank-2 type check with no runtime isolation. Making them real means:
    region; the rank-2 `forall s` prevents escape; `STRef` provides mutable
    cells (`newSTRef`/`readSTRef`/`writeSTRef`/`modifySTRef`).
 3. **io-streams streams, generic over `a`**: `InputStream a`/`OutputStream a`;
-   `read`/`write` (`Maybe`), `atEnd`, `unread`, `connect`, `fromList`, `toList`,
+   `read`/`write` (`Maybe`), `atEOF`, `unRead`, `connect`, `fromList`, `toList`,
    `makeInputStream`, `makeOutputStream`; `stdin`/`stdout`/`stderr`.
 4. **Memory and stdio backends only**: no audio, no `List Buffer` element, no
    backpressure, no active/passive distinction in this plan.
@@ -309,8 +309,8 @@ data OutputStream a;    -- opaque handle (created by IO effects)
 read            :: InputStream a -> IO (Maybe a)        -- Nothing = EOF/closed
 write           :: Maybe a -> OutputStream a -> IO ()   -- write Nothing closes
                                                         -- PROGRAM-OWNED streams
-atEnd           :: InputStream a -> IO Bool
-unread          :: a -> InputStream a -> IO ()
+atEOF           :: InputStream a -> IO Bool
+unRead          :: a -> InputStream a -> IO ()
 connect         :: InputStream a -> OutputStream a -> IO ()
 fromList        :: List a -> IO (InputStream a)         -- memory
 toList          :: InputStream a -> IO (List a)         -- drains any input
@@ -323,7 +323,7 @@ stderr          :: OutputStream String                  -- stdio
 
 - **Faithful to io-streams.** The operation surface and semantics follow
   Haskell's io-streams exactly: `read` pulls and returns `Nothing` at EOF;
-  `atEnd` reports EOF without consuming; `unread` pushes a value back;
+  `atEOF` reports EOF without consuming; `unRead` pushes a value back;
   `connect` pipes an input into an output.
 - **`write Nothing` scope.** `write Nothing` is the io-streams close signal and
   closes **program-owned** output streams (`makeOutputStream` sinks). The
@@ -443,7 +443,7 @@ stderr          :: OutputStream String                  -- stdio
   interpretation — extend the program/runner struct vs a new runner-level
   executor owning program + runtime separately.
 - **Registration of the polymorphic operation signatures** (`read`, `write`,
-  `atEnd`, `unread`, `connect`, `fromList`, `toList`, `makeInputStream`,
+  `atEOF`, `unRead`, `connect`, `fromList`, `toList`, `makeInputStream`,
   `makeOutputStream`, the `newSTRef` family): extend the rank-2 per-name
   special-case pattern (like `runST`), or generalize `builtin_sigs` to
   forall-quantified signatures, or express the ops as polymorphic `STD_PRELUDE`
@@ -498,7 +498,7 @@ shape is the target: memory streams, STRef inside a `runST`, stdio.)
   data dependency — call-by-need in Complete, eager in Strict, with `!` forcing
   to a boundary at annotated sites.
 - **Streams (memory):** `fromList`→`read` round-trip incl. `Nothing` at EOF;
-  `atEnd`; `unread`; `connect` input→output; `makeInputStream`/`
+  `atEOF`; `unRead`; `connect` input→output; `makeInputStream`/`
   makeOutputStream` sources/sinks; `toList` consumer.
 - **Streams (stdio):** `stdin`/`stdout`/`stderr` round-trips against an injected
   capture console; `write Nothing` on `stdout`/`stderr` is **inert** (the

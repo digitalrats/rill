@@ -6,7 +6,7 @@ use crate::ast::{Decl, Expr, MatchArm, Module, Param, Pattern};
 use crate::error::{CompileError, Span};
 use crate::ir::{
     Alt, Atom, BinArith, BuiltinSpec, FragmentIr, Ir, Lit, Op, ParamDef, Rhs, StateLayout, Stmt,
-    Term, UnOp, ValueBlock, ValueBuiltinOp, ValueEffectOp, ValueLayout,
+    Term, UnOp, ValueBlock, ValueBuiltinOp, ValueLayout,
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedModule;
@@ -554,48 +554,6 @@ fn subst_value_vars(t: &ValueTy, vars: &HashMap<crate::types::TypeVarId, ValueTy
     }
 }
 
-/// The `(i, e)` halves of an `STArray s i e` value type.
-///
-/// The index falls back to the builtin `Int` (the stored bounds are `Int` pairs
-/// on every path the language builds) and the element to the runtime's numeric
-/// value type — the same fallbacks [`array_index_ty`]/[`array_elem_ty`] use for
-/// a frozen `Array i e`.
-fn starray_handle_types(env: &TypeEnv, t: Option<&ValueTy>) -> (ValueTy, ValueTy) {
-    let args = match t {
-        Some(ValueTy::Con(name, _, args)) if name.is(env, "STArray") && args.len() == 3 => {
-            Some(args)
-        }
-        _ => None,
-    };
-    let index = args
-        .and_then(|inner| inner.get(1).cloned())
-        .unwrap_or_else(|| ValueTy::int_ty(env));
-    let elem = args
-        .and_then(|inner| inner.get(2).cloned())
-        .unwrap_or_else(|| ValueTy::double_ty(env));
-    (index, elem)
-}
-
-/// The operand count of an STArray effect op.
-///
-/// `newArrayFlat` takes the bounds, the flat size, and the initial element;
-/// `readArrayFlat` the handle and the flat offset; `writeArrayFlat` /
-/// `modifyArrayFlat` those plus the stored value / modifier. The whole-cell
-/// readers `getBounds` / `getElems` take the handle alone and land in the `_`
-/// fallback (which also absorbs the non-STArray variants — those never reach
-/// here).
-fn starray_op_arity(op: ValueEffectOp) -> usize {
-    match op {
-        ValueEffectOp::NewArrayFlat | ValueEffectOp::NewArrayFromListFlat => 3,
-        ValueEffectOp::ReadArrayFlat => 2,
-        ValueEffectOp::WriteArrayFlat | ValueEffectOp::ModifyArrayFlat => 3,
-        // `newBuffer n init` takes two; `bufferFillInPlace v b` takes two.
-        ValueEffectOp::NewBuffer | ValueEffectOp::BufferFill => 2,
-        ValueEffectOp::BufferFill => 2,
-        _ => 1,
-    }
-}
-
 /// Re-associate a right-nested `ApplyExpr` chain whose innermost callee is a
 /// name into the equivalent `Expr::Apply` argument list.
 ///
@@ -692,8 +650,8 @@ fn uncurry_apply_chain_owned(e: &Expr) -> Option<(String, Vec<Expr>, crate::type
     }
 }
 
-/// The DECLARED parameter types of a builtin, from its `foreign fn` signature
-/// in [`TypeEnv::builtin_sigs`]. An empty list means the name has no declared
+/// The DECLARED parameter types of a value, from its declaration signature in
+/// the one signature store. An empty list means the name has no declared
 /// signature (or its signature is not a function type), in which case the
 /// caller lowers arguments without an expected type.
 ///
@@ -702,12 +660,10 @@ fn uncurry_apply_chain_owned(e: &Expr) -> Option<(String, Vec<Expr>, crate::type
 /// expected type — it would pin an unrelated type at the argument. Concrete
 /// entries are what make a literal take the declared parameter's track.
 fn builtin_param_tys(env: &TypeEnv, name: &str, from: crate::types::ty::ModuleId) -> Vec<ValueTy> {
-    // The DECLARATION is the authority. A `Decl::Builtin`'s type is its `sig`
-    // field (`builtin_sig`), not a `NameKind::Signature` — the two were
-    // separate stores and a primitive could be in either, which is exactly the
-    // duplication `Decl::Builtin` removes. Falling back to `signature` keeps the
-    // seeded `runST`-style entries working.
-    let Some(sig) = env.builtin_sig(name, from).or_else(|| env.signature(name)) else {
+    // The DECLARATION is the authority: its `sig` field, read through the one
+    // signature accessor. A text definition and a Rust-built declaration use
+    // the same store.
+    let Some(sig) = env.signature_of(name, from) else {
         return Vec::new();
     };
     let mut vars: HashMap<String, ValueTy> = HashMap::new();
@@ -2035,234 +1991,6 @@ impl<'a> Lowerer<'a> {
                 lazy,
             },
         });
-    }
-
-    /// Type an already-emitted primitive effect closure as `ST s a`.
-    ///
-    /// A `newtype`'s in-memory representation IS its field's, so there is no
-    /// node to build: GHC 9.10.3 measures `mk = \ds -> ds `cast`` in Core and
-    /// a bare `jmp` in the asm. `ST s a = ST (STState -> Tuple2 STState a)`, so
-    /// the effect closure already IS the `ST s a` value — wrapping it in a
-    /// record would add exactly the level of indirection a newtype must not
-    /// have.
-    ///
-    /// The region phantom `s` has no runtime representation, so it is typed
-    /// `Unit` here; the payload `a` is what `runST` extracts after running the
-    /// region.
-    fn finish_st_effect(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
-        (
-            effect,
-            ValueTy::builtin_ty(&self.env, "ST", vec![ValueTy::unit_ty(&self.env), payload]),
-        )
-    }
-
-    /// Type an STM effect as `STM a`. `STM` is a newtype, so the effect
-    /// register already IS the value. Mirrors [`Self::finish_st_effect`].
-    fn finish_stm(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
-        (
-            effect,
-            ValueTy::Con(
-                self.env.intern("STM"),
-                self.env.builtin_owner("STM"),
-                vec![payload],
-            ),
-        )
-    }
-
-    /// Type an effect as `IO a`. `IO` is a newtype, so — exactly as with `ST`
-    /// — no wrapper node is built and the effect register is the `IO` value.
-    fn finish_io(&mut self, effect: usize, payload: ValueTy) -> (usize, ValueTy) {
-        (
-            effect,
-            ValueTy::Con(
-                self.env.intern("IO"),
-                self.env.builtin_owner("IO"),
-                vec![payload],
-            ),
-        )
-    }
-
-    /// Lower `runSTArray (fn s -> body)` — the freezing sibling of `runST`.
-    ///
-    /// Like `runST`, the phantom-`s` lambda is dropped at lowering: the body is
-    /// the region computation and the emitted `RunSTArray` effect freezes its
-    /// `STArray` result into an immutable `Array i e`. Inference already
-    /// rejected a body that is not an `ST s (STArray s i e)` computation, and
-    /// the frozen `Array i e` is the type it recorded for this application, so
-    /// it is read from `value_ty_at` like any other expression's type.
-    fn lower_runst_array(
-        &mut self,
-        call_args: &[Expr],
-        span: Span,
-    ) -> Result<(usize, ValueTy), CompileError> {
-        if call_args.len() != 1 {
-            return Err(CompileError::Type {
-                msg: "runSTArray expects 1 argument".into(),
-                span,
-            });
-        }
-        // The action is passed directly: `runSTArray :: (forall s. ST s
-        // (STArray s i e)) -> Array i e`, and the phantom has no runtime form.
-        let lam = &call_args[0];
-        let Some(payload) = self.value_ty_at((span.start, span.end)) else {
-            return Err(CompileError::Type {
-                msg: "runSTArray body must be an `ST s (STArray s i e)` computation".into(),
-                span,
-            });
-        };
-        let (body_reg, _) = self.lower_value_expected(lam, None)?;
-        let dst = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(dst),
-            rhs: Rhs::Prim {
-                op: Op::Effect(ValueEffectOp::RunSTArray),
-                args: vec![Atom::Reg(body_reg)],
-            },
-        });
-        // The frozen `Array i e` is returned with its STRUCTURE intact.
-        // The old `Double` fallback collapsed the whole type to `Double` whenever
-        // a COMPONENT was still a variable, so an index the region never pinned
-        // (the common case: `newListArray (Tuple2 0 2) xs` leaves `i` free at the
-        // `runSTArray` site) made the result a bare `Double`. Indexing that with
-        // `!` then had no `Array i e` to read and reported "no instance of `Ix`
-        // for type `Tuple2`". The element half still needs the numeric fallback
-        // (a `Double` element is the value track's scalar), but the ARRAY — and
-        // so its index — must survive.
-        let frozen = match payload {
-            ValueTy::Con(name, _, args) if name.is(self.env, "Array") && args.len() == 2 => {
-                let index = args[0].clone();
-                let elem = args[1].clone();
-                ValueTy::builtin_ty(&self.env, "Array", vec![index, elem])
-            }
-            other => other,
-        };
-        Ok((dst, frozen))
-    }
-
-    /// Lower one STArray primitive (`newArrayFlat` … `getElems`): the operand
-    /// registers go to the effect op and the result is wrapped in the `ST s a`
-    /// record, exactly like the `STRef` family.
-    ///
-    /// The payload type comes from the operands: `newArrayFlat` derives the
-    /// handle's `i` from its bounds operand and `e` from the initial element,
-    /// every other operation reads both off the handle operand.
-    fn lower_starray_effect(
-        &mut self,
-        name: &str,
-        op: ValueEffectOp,
-        call_args: &[Expr],
-        span: Span,
-    ) -> Result<(usize, ValueTy), CompileError> {
-        // `newListArray` pads a short list with the shared hole fragment, so
-        // lowering must emit it (the same flag as `arrayFromAssocs` and
-        // `arrayFromListChecked`).
-        if op == ValueEffectOp::NewArrayFromListFlat {
-            self.uses_array_hole = true;
-        }
-        let arity = starray_op_arity(op);
-        if call_args.len() != arity {
-            return Err(CompileError::Type {
-                msg: format!(
-                    "`{name}` expects {arity} argument(s), got {}",
-                    call_args.len()
-                ),
-                span,
-            });
-        }
-        let mut regs = Vec::with_capacity(arity);
-        let mut arg_tys = Vec::with_capacity(arity);
-        for a in call_args {
-            let (r, ty) = self.lower_value(a)?;
-            regs.push(r);
-            arg_tys.push(ty);
-        }
-        let allocates = matches!(
-            op,
-            ValueEffectOp::NewArrayFlat | ValueEffectOp::NewArrayFromListFlat
-        );
-        let (index, elem) = if allocates {
-            (
-                self.env.pair_index_ty(arg_tys.first()),
-                arg_tys
-                    .get(2)
-                    .cloned()
-                    .unwrap_or(ValueTy::double_ty(&self.env)),
-            )
-        } else {
-            starray_handle_types(&self.env, arg_tys.first())
-        };
-        // ---- STBuffer ----
-        //
-        // Every one of these returns `ST s (STBuffer s e)`: `newBuffer`
-        // allocates the block, and the two in-place operations hand the SAME
-        // block back after mutating it. `e` comes from the sample-position
-        // argument (`init` for `newBuffer`, the value for `bufferFillInPlace`,
-        // and the operand block for `bufferZipInPlace`).
-        let is_buffer_op = matches!(op, ValueEffectOp::NewBuffer | ValueEffectOp::BufferFill);
-        if is_buffer_op {
-            let elem = match op {
-                ValueEffectOp::NewBuffer => arg_tys
-                    .get(1)
-                    .cloned()
-                    .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
-                ValueEffectOp::BufferFill => arg_tys
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
-                _ => arg_tys
-                    .get(1)
-                    .and_then(|t| t.buffer_element_ty(&self.env))
-                    .cloned()
-                    .unwrap_or_else(|| ValueTy::double_ty(&self.env)),
-            };
-            let payload = ValueTy::builtin_ty(
-                &self.env,
-                "STBuffer",
-                vec![ValueTy::unit_ty(&self.env), elem],
-            );
-            let effect = self.fresh_value_reg();
-            self.emit_value(Stmt::Let {
-                dst: Some(effect),
-                rhs: Rhs::Prim {
-                    op: Op::Effect(op),
-                    args: regs.iter().map(|r| Atom::Reg(*r)).collect(),
-                },
-            });
-            return Ok(self.finish_st_effect(effect, payload));
-        }
-        let payload = if allocates {
-            ValueTy::builtin_ty(
-                &self.env,
-                "STArray",
-                vec![ValueTy::unit_ty(&self.env), index.clone(), elem],
-            )
-        } else if matches!(op, ValueEffectOp::ReadArrayFlat) {
-            elem
-        } else if matches!(op, ValueEffectOp::GetArrayBounds) {
-            ValueTy::Con(
-                self.env.intern("Tuple2"),
-                self.env.builtin_owner("Tuple2"),
-                vec![index.clone(), index],
-            )
-        } else if matches!(op, ValueEffectOp::GetArrayElems) {
-            ValueTy::Con(
-                self.env.intern(crate::types::ty::LIST_TY),
-                self.env.builtin_owner(crate::types::ty::LIST_TY),
-                vec![elem],
-            )
-        } else {
-            // `writeArrayFlat` / `modifyArrayFlat`.
-            ValueTy::unit_ty(&self.env)
-        };
-        let effect = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(effect),
-            rhs: Rhs::Prim {
-                op: Op::Effect(op),
-                args: regs.iter().map(|r| Atom::Reg(*r)).collect(),
-            },
-        });
-        Ok(self.finish_st_effect(effect, payload))
     }
 
     /// Lower `error msg` — Haskell 2010 Prelude §9.1's `error :: String -> a`.
@@ -3828,558 +3556,32 @@ impl<'a> Lowerer<'a> {
                 {
                     return out;
                 }
-                // PARTIAL application of a builtin-signature function. A
-                // `builtin_sigs` entry is an ordinary curried function type
-                // (Haskell 2010 §4.3.3), so `w = write (Just "x")` is a
-                // function value — the lowering of each such builtin below is
-                // written for its FULL argument list. Rewriting the under-applied
-                // call into `\ $pK -> … f supplied… $pK` reuses the closure
-                // machinery for arity, partial application and re-application;
-                // `$`-prefixed names cannot collide with a source identifier.
-                if let Some(sig) = self.env.signature(name) {
-                    let declared = sig.arg_types().len();
-                    if !call_args.is_empty() && call_args.len() < declared {
-                        return self.lower_under_applied(name, call_args, declared, *span);
-                    }
-                }
-                // `runST (fn s -> body)`: `runST` is a built-in function whose
-                // signature `(forall s. ST s a) -> a` carries a type-level-only
-                // phantom — inference's general expected-`forall` hook
-                // rejected any body whose result mentions `s`, so the phantom
-                // cannot escape the region. Lower the argument directly (the
-                // phantom has no runtime representation): an `ST s a`
-                // computation becomes a `RunST` effect instruction.
-                if name == "runST" {
-                    if call_args.len() != 1 {
-                        return Err(CompileError::Type {
-                            msg: "runST expects 1 argument".into(),
-                            span: *span,
-                        });
-                    }
-                    // The action is passed DIRECTLY (`(forall s. ST s a) -> a`);
-                    // the phantom has no runtime representation, so the region
-                    // result is that value.
-                    //
-                    // There is no "body that is not `ST`-headed" case: GHC
-                    // 9.10.3 rejects `runST (1.0 :: Double)` ("Couldn't match
-                    // expected type: ST s a0 with actual type: Double", measured
-                    // and pinned by `runst_region_compiles_ok`), and rill's
-                    // inference refuses it at the same place, so a body reaching
-                    // lowering IS an `ST s a` computation. The record below is
-                    // therefore always present — the erasure it used to fall
-                    // back to is unreachable.
-                    let lam = &call_args[0];
-                    let payload = self.value_ty_at((span.start, span.end));
-                    let (body_reg, body_ty) = self.lower_value_expected(lam, expected)?;
-                    let Some(payload) = payload else {
-                        return Ok((body_reg, body_ty));
-                    };
-                    // Real ST: the region body is an `ST s a` value — a record
-                    // whose `unST` field is the region computation. Running it
-                    // allocates a FRESH region, applies `unST` to the new state
-                    // token, discards the final state, and returns the payload.
-                    let dst = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(dst),
-                        rhs: Rhs::Prim {
-                            op: Op::Effect(ValueEffectOp::RunST),
-                            args: vec![Atom::Reg(body_reg)],
-                        },
-                    });
-                    return Ok((dst, payload));
-                }
-                // `runSTArray (fn s -> body)`: the freezing sibling of `runST`.
-                // Its signature `(forall s. ST s (STArray s i e)) -> Array i e`
-                // carries the same type-level-only phantom, so lowering drops
-                // the lambda and emits the region computation with the
-                // `RunSTArray` effect: running it freezes the region's STArray
-                // into an immutable `Array i e`.
-                if name == "runSTArray" {
-                    return self.lower_runst_array(call_args, *span);
-                }
-                // `retry : STM a` — the transaction-abandon signal. It is an
-                // ordinary expression, so it is wrapped in the `STM` record the
-                // way the ST primitives are wrapped in `ST`.
-                if name == "retry" {
-                    if !call_args.is_empty() {
-                        return Err(CompileError::Type {
-                            msg: "`retry` takes no arguments".into(),
-                            span: *span,
-                        });
-                    }
-                    let eff = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(eff),
-                        rhs: Rhs::Prim {
-                            op: Op::Effect(ValueEffectOp::Retry),
-                            args: vec![],
-                        },
-                    });
-                    return Ok(self.finish_stm(eff, ValueTy::unit_ty(&self.env)));
-                }
-                // `newTVar`/`readTVar`/`writeTVar` — STM primitives, wrapped in
-                // the `STM` record like the ST ones are wrapped in `ST`.
-                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
-                    matches!(
-                        op,
-                        ValueEffectOp::NewTVar | ValueEffectOp::ReadTVar | ValueEffectOp::WriteTVar
-                    )
-                }) {
-                    let arity = match op {
-                        ValueEffectOp::WriteTVar => 2,
-                        _ => 1,
-                    };
-                    if call_args.len() != arity {
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "`{name}` expects {arity} argument(s), got {}",
-                                call_args.len()
-                            ),
-                            span: *span,
-                        });
-                    }
-                    let mut arg_regs = Vec::with_capacity(arity);
-                    let mut payload = ValueTy::double_ty(&self.env);
-                    for (i, a) in call_args.iter().enumerate() {
-                        let (r, ty) = self.lower_value(a)?;
-                        if name == "newTVar" || (name == "readTVar" && i == 0) {
-                            payload = ty.clone();
+                // PARTIAL application of a registry-builtin function: its
+                // lowering is written for the FULL argument list. Rewriting
+                // the under-applied call into `\ $pK -> … f supplied… $pK`
+                // reuses the closure machinery for arity, partial application
+                // and re-application; `$`-prefixed names cannot collide with a
+                // source identifier. Source definitions and FFI arrows lower
+                // partial application through their own paths.
+                // Only a registry-builtin declaration has a lowering that is
+                // written for its full argument list (emit_builtin_apply).
+                // Source definitions and FFI arrows lower partial application
+                // through their own paths (a source definition has lambdas, an
+                // FFI arrow builds a callable with open Buffer slots).
+                if self
+                    .env
+                    .value_decl(name, resolve_from)
+                    .is_some_and(|(_, d)| {
+                        matches!(d, Decl::Foreign { body, .. }
+                        if crate::backend::registry::meta(body.symbol()).is_some())
+                    })
+                {
+                    if let Some(sig) = self.env.signature_of(name, resolve_from) {
+                        let declared = sig.arg_types().len();
+                        if !call_args.is_empty() && call_args.len() < declared {
+                            return self.lower_under_applied(name, call_args, declared, *span);
                         }
-                        if name == "readTVar" {
-                            payload = ty.clone();
-                        }
-                        arg_regs.push(r);
                     }
-                    if name == "newTVar" {
-                        payload = ValueTy::Con(
-                            self.env.intern("TVar"),
-                            self.env.builtin_owner("TVar"),
-                            vec![payload],
-                        );
-                    }
-                    if name == "writeTVar" {
-                        payload = ValueTy::unit_ty(&self.env);
-                    }
-                    let eff = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(eff),
-                        rhs: Rhs::Prim {
-                            op: Op::Effect(op),
-                            args: arg_regs.iter().map(|r| Atom::Reg(*r)).collect(),
-                        },
-                    });
-                    return Ok(self.finish_stm(eff, payload));
-                }
-                // `orElse a b : STM a` — try `a`, else `b`.
-                if name == "orElse" {
-                    if call_args.len() != 2 {
-                        return Err(CompileError::Type {
-                            msg: "`orElse` expects 2 arguments".into(),
-                            span: *span,
-                        });
-                    }
-                    let (ra, ta) = self.lower_value(&call_args[0])?;
-                    let (rb, _) = self.lower_value(&call_args[1])?;
-                    let payload = match &ta {
-                        ValueTy::Con(n, _, args) if n.is(&self.env, "STM") && args.len() == 1 => {
-                            args[0].clone()
-                        }
-                        _ => ValueTy::unit_ty(&self.env),
-                    };
-                    let eff = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(eff),
-                        rhs: Rhs::Prim {
-                            op: Op::Effect(ValueEffectOp::OrElse),
-                            args: vec![Atom::Reg(ra), Atom::Reg(rb)],
-                        },
-                    });
-                    return Ok(self.finish_stm(eff, payload));
-                }
-                // `forkIO action : IO ()` — schedule the action as its own region.
-                if name == "forkIO" {
-                    if call_args.len() != 1 {
-                        return Err(CompileError::Type {
-                            msg: "`forkIO` expects 1 argument".into(),
-                            span: *span,
-                        });
-                    }
-                    let (r, _) = self.lower_value(&call_args[0])?;
-                    let eff = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(eff),
-                        rhs: Rhs::Prim {
-                            op: Op::Effect(ValueEffectOp::ForkIO),
-                            args: vec![Atom::Reg(r)],
-                        },
-                    });
-                    return Ok(self.finish_io(eff, ValueTy::unit_ty(&self.env)));
-                }
-                // `atomically st : IO a` — run the transaction. The body is an
-                // `STM a` value; the effect runs it WHOLE per attempt.
-                if name == "atomically" {
-                    if call_args.len() != 1 {
-                        return Err(CompileError::Type {
-                            msg: "`atomically` expects 1 argument".into(),
-                            span: *span,
-                        });
-                    }
-                    let (r, ty) = self.lower_value(&call_args[0])?;
-                    let payload = match &ty {
-                        ValueTy::Con(n, _, args) if n.is(&self.env, "STM") && args.len() == 1 => {
-                            args[0].clone()
-                        }
-                        _ => ValueTy::unit_ty(&self.env),
-                    };
-                    let eff = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(eff),
-                        rhs: Rhs::Prim {
-                            op: Op::Effect(ValueEffectOp::Atomically),
-                            args: vec![Atom::Reg(r)],
-                        },
-                    });
-                    return Ok(self.finish_io(eff, payload));
-                }
-                // ST cell primitives (`STD_PRELUDE`): `newSTRef`/`readSTRef`/
-                // `writeSTRef`/`modifySTRef` lower to a primitive effect
-                // closure wrapped in the `ST s a` record (the `unST` field).
-                // `runST` supplies the region's state token; `Monad (ST s)`'s
-                // `bind` threads the successor token between effects.
-                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
-                    matches!(
-                        op,
-                        ValueEffectOp::NewStRef
-                            | ValueEffectOp::ReadStRef
-                            | ValueEffectOp::WriteStRef
-                            | ValueEffectOp::ModifyStRef
-                    )
-                }) {
-                    let arity = if matches!(op, ValueEffectOp::NewStRef | ValueEffectOp::ReadStRef)
-                    {
-                        1
-                    } else {
-                        2
-                    };
-                    if call_args.len() != arity {
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "`{name}` expects {arity} argument(s), got {}",
-                                call_args.len()
-                            ),
-                            span: *span,
-                        });
-                    }
-                    // The payload `a` of the resulting `ST s a`: the new cell
-                    // for `newSTRef`, the cell's element for `readSTRef`, and
-                    // unit for the writes. Unresolved element types fall back
-                    // to the runtime's numeric value type.
-                    let payload = match op {
-                        ValueEffectOp::NewStRef => {
-                            let (r, ty) = self.lower_value(&call_args[0])?;
-                            let init = self.fresh_value_reg();
-                            self.emit_value(Stmt::Let {
-                                dst: Some(init),
-                                rhs: Rhs::Prim {
-                                    op: Op::Effect(op),
-                                    args: vec![Atom::Reg(r)],
-                                },
-                            });
-                            return Ok(self.finish_st_effect(
-                                init,
-                                ValueTy::builtin_ty(
-                                    &self.env,
-                                    "STRef",
-                                    vec![ValueTy::unit_ty(&self.env), ty],
-                                ),
-                            ));
-                        }
-                        ValueEffectOp::ReadStRef => {
-                            let (r, ty) = self.lower_value(&call_args[0])?;
-                            let elem = match &ty {
-                                ValueTy::Con(n, _, args)
-                                    if n.is(&self.env, "STRef") && args.len() == 2 =>
-                                {
-                                    args[1].clone()
-                                }
-                                _ => ValueTy::double_ty(&self.env),
-                            };
-                            let read = self.fresh_value_reg();
-                            self.emit_value(Stmt::Let {
-                                dst: Some(read),
-                                rhs: Rhs::Prim {
-                                    op: Op::Effect(op),
-                                    args: vec![Atom::Reg(r)],
-                                },
-                            });
-                            return Ok(self.finish_st_effect(read, elem));
-                        }
-                        _ => ValueTy::unit_ty(&self.env),
-                    };
-                    let mut regs = Vec::with_capacity(arity);
-                    for a in call_args {
-                        let (r, _) = self.lower_value(a)?;
-                        regs.push(r);
-                    }
-                    let effect = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(effect),
-                        rhs: Rhs::Prim {
-                            op: Op::Effect(op),
-                            args: regs.iter().map(|r| Atom::Reg(*r)).collect(),
-                        },
-                    });
-                    return Ok(self.finish_st_effect(effect, payload));
-                }
-                // STArray primitives (`builtin_sigs`): the flat mutable-array
-                // operations mirror the STRef family — each lowers to a
-                // primitive effect closure wrapped in the `ST s a` record.
-                // Their INDEX math lives in the language (the `Ix` class lands
-                // in a later task): `newArrayFlat` takes an already-computed
-                // flat size and the offsets are plain `Int`s.
-                //
-                // These six names are PERMANENTLY RESERVED builtins (as are the
-                // `STRef` ones above): a user definition with one of these names
-                // is shadowed at every call site, in inference and here alike,
-                // so it can never be reached. The reservation is deliberately
-                // consistent across both passes — no silent disagreement about
-                // which `getBounds` a call means.
-                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
-                    matches!(
-                        op,
-                        ValueEffectOp::NewArrayFlat
-                            | ValueEffectOp::NewArrayFromListFlat
-                            | ValueEffectOp::ReadArrayFlat
-                            | ValueEffectOp::WriteArrayFlat
-                            | ValueEffectOp::ModifyArrayFlat
-                            | ValueEffectOp::GetArrayBounds
-                            | ValueEffectOp::GetArrayElems
-                            | ValueEffectOp::NewBuffer
-                            | ValueEffectOp::BufferFill
-                    )
-                }) {
-                    return self.lower_starray_effect(name, op, call_args, *span);
-                }
-                // io-streams primitives. Each action lowers to an `IO a`
-                // record whose single `unIO` field is a primitive effect
-                // closure (`Value::BuiltinCallable`). Applying it to the World
-                // token performs the operation and returns `Tuple2 World a`
-                // (the interpreter's `exec_stream_effect`): `fromList` allocates
-                // a memory input stream, `toList` drains one, `write` pushes (or
-                // closes with `Nothing`) into an output stream such as `stdout`.
-                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
-                    matches!(
-                        op,
-                        ValueEffectOp::StreamFromList
-                            | ValueEffectOp::StreamToList
-                            | ValueEffectOp::StreamWrite
-                    )
-                }) {
-                    let arity = if matches!(op, ValueEffectOp::StreamWrite) {
-                        2
-                    } else {
-                        1
-                    };
-                    if call_args.len() != arity {
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "`{name}` expects {arity} argument(s), got {}",
-                                call_args.len()
-                            ),
-                            span: *span,
-                        });
-                    }
-                    let mut arg_regs = Vec::with_capacity(arity);
-                    let mut arg_tys = Vec::with_capacity(arity);
-                    for a in call_args {
-                        let (r, t) = self.lower_value(a)?;
-                        arg_regs.push(r);
-                        arg_tys.push(t);
-                    }
-                    // The action's payload type (the `a` in `IO a`). The
-                    // element type is read off the argument where it is known;
-                    // an unresolved element falls back to the runtime's numeric
-                    // value type.
-                    let payload = match op {
-                        ValueEffectOp::StreamFromList => {
-                            let elem = arg_tys
-                                .first()
-                                .and_then(|t| self.env.list_type_args(t))
-                                .and_then(|inner| inner.first().cloned())
-                                .unwrap_or(ValueTy::double_ty(&self.env));
-                            ValueTy::Con(
-                                self.env.intern("InputStream"),
-                                self.env.builtin_owner("InputStream"),
-                                vec![elem],
-                            )
-                        }
-                        ValueEffectOp::StreamToList => {
-                            let elem = match arg_tys.first() {
-                                Some(ValueTy::Con(n, _, a))
-                                    if n.is(&self.env, "InputStream") && !a.is_empty() =>
-                                {
-                                    a[0].clone()
-                                }
-                                _ => ValueTy::double_ty(&self.env),
-                            };
-                            ValueTy::builtin_ty(&self.env, crate::types::ty::LIST_TY, vec![elem])
-                        }
-                        _ => ValueTy::unit_ty(&self.env),
-                    };
-                    let effect = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(effect),
-                        rhs: Rhs::Prim {
-                            op: Op::Effect(op),
-                            args: arg_regs.iter().map(|r| Atom::Reg(*r)).collect(),
-                        },
-                    });
-                    let rec = effect;
-                    return Ok((
-                        rec,
-                        ValueTy::Con(
-                            self.env.intern("IO"),
-                            self.env.builtin_owner("IO"),
-                            vec![payload],
-                        ),
-                    ));
-                }
-                // The remaining io-streams operations (`read`, `atEnd`,
-                // `unread`, `connect`, `makeInputStream`, `makeOutputStream`).
-                // Same shape as the block above: an `IO a` record whose `unIO`
-                // field is a primitive effect closure applied to the `World`
-                // token by the interpreter. `makeInputStream`/
-                // `makeOutputStream` additionally capture the program's closure
-                // operand in that effect closure's env; the handler applies it.
-                if let Some(op) = crate::ir::effect_op_of(name).filter(|op| {
-                    matches!(
-                        op,
-                        ValueEffectOp::StreamRead
-                            | ValueEffectOp::StreamAtEnd
-                            | ValueEffectOp::StreamUnread
-                            | ValueEffectOp::StreamConnect
-                            | ValueEffectOp::StreamMakeInput
-                            | ValueEffectOp::StreamMakeOutput
-                    )
-                }) {
-                    let arity = if matches!(
-                        op,
-                        ValueEffectOp::StreamUnread | ValueEffectOp::StreamConnect
-                    ) {
-                        2
-                    } else {
-                        1
-                    };
-                    if call_args.len() != arity {
-                        return Err(CompileError::Type {
-                            msg: format!(
-                                "`{name}` expects {arity} argument(s), got {}",
-                                call_args.len()
-                            ),
-                            span: *span,
-                        });
-                    }
-                    // The two `make*Stream` constructors take a program closure.
-                    // Lower it against its real signature so a result-directed
-                    // method inside it (`return`) selects the `IO` instance, and
-                    // link the fresh element variable into the stream payload.
-                    if matches!(
-                        op,
-                        ValueEffectOp::StreamMakeInput | ValueEffectOp::StreamMakeOutput
-                    ) {
-                        let v = self.next_tyvar;
-                        self.next_tyvar += 1;
-                        let elem = ValueTy::Var(v);
-                        let maybe_elem = ValueTy::Con(
-                            self.env.intern("Maybe"),
-                            self.env.builtin_owner("Maybe"),
-                            vec![elem.clone()],
-                        );
-                        let io_void = ValueTy::Con(
-                            self.env.intern("IO"),
-                            self.env.builtin_owner("IO"),
-                            vec![ValueTy::unit_ty(&self.env)],
-                        );
-                        let expected = match op {
-                            ValueEffectOp::StreamMakeInput => ValueTy::Con(
-                                self.env.intern("IO"),
-                                self.env.builtin_owner("IO"),
-                                vec![maybe_elem],
-                            ),
-                            _ => ValueTy::thunk(maybe_elem, io_void),
-                        };
-                        let (r, _) = self.lower_value_expected(&call_args[0], Some(&expected))?;
-                        let effect = self.fresh_value_reg();
-                        self.emit_value(Stmt::Let {
-                            dst: Some(effect),
-                            rhs: Rhs::Prim {
-                                op: Op::Effect(op),
-                                args: vec![Atom::Reg(r)],
-                            },
-                        });
-                        let rec = effect;
-                        let name = match op {
-                            ValueEffectOp::StreamMakeInput => "InputStream",
-                            _ => "OutputStream",
-                        };
-                        let payload = ValueTy::Con(
-                            self.env.intern(&name),
-                            self.env.tycon_owner_in(&name, self.module),
-                            vec![elem],
-                        );
-                        return Ok((
-                            rec,
-                            ValueTy::Con(
-                                self.env.intern("IO"),
-                                self.env.builtin_owner("IO"),
-                                vec![payload],
-                            ),
-                        ));
-                    }
-                    let mut arg_regs = Vec::with_capacity(arity);
-                    let mut arg_tys = Vec::with_capacity(arity);
-                    for a in call_args {
-                        let (r, t) = self.lower_value(a)?;
-                        arg_regs.push(r);
-                        arg_tys.push(t);
-                    }
-                    // The stream element type when the lowered operand reveals
-                    // it; the runtime's numeric value type otherwise.
-                    let elem = arg_tys.first().and_then(|ty| match ty {
-                        ValueTy::Con(n, _, args)
-                            if n.is(&self.env, "InputStream")
-                                || n.is(&self.env, "OutputStream") =>
-                        {
-                            args.first().cloned()
-                        }
-                        _ => None,
-                    });
-                    let payload = match op {
-                        ValueEffectOp::StreamRead => ValueTy::builtin_ty(
-                            &self.env,
-                            "Maybe",
-                            vec![elem.unwrap_or(ValueTy::double_ty(&self.env))],
-                        ),
-                        ValueEffectOp::StreamAtEnd => ValueTy::bool_ty(&self.env),
-                        _ => ValueTy::unit_ty(&self.env),
-                    };
-                    let effect = self.fresh_value_reg();
-                    self.emit_value(Stmt::Let {
-                        dst: Some(effect),
-                        rhs: Rhs::Prim {
-                            op: Op::Effect(op),
-                            args: arg_regs.iter().map(|r| Atom::Reg(*r)).collect(),
-                        },
-                    });
-                    let rec = effect;
-                    return Ok((
-                        rec,
-                        ValueTy::Con(
-                            self.env.intern("IO"),
-                            self.env.builtin_owner("IO"),
-                            vec![payload],
-                        ),
-                    ));
                 }
                 // Unary math over a Buffer (`sin i1`, `sqrt x`). These remain
                 // BY NAME for now: they are `Floating` methods in Haskell 2010
@@ -7076,29 +6278,13 @@ impl<'a> Lowerer<'a> {
         .any(|n| name == s(n));
         collection
             || self.env.foreign_sig(name, from).is_some()
-            // Every EFFECT primitive comes from the ONE table: the list that
-            // used to be spelled out here had to be kept in step with
-            // `ir::effect_op_of` by hand, and a rename in one place silently
-            // changed whether a lambda captured the name.
-            || crate::ir::effect_op_of(name).is_some()
             // Value-track builtins lowered in `Expr::Apply` (one-pole
             // smoothing, buffer elementwise ops): compile-time primitives, never
-            // captured as free variables by a lambda. The io-streams operations
-            // (`fromList`/`toList`/`write`/`read`/`atEnd`/`unread`/`connect`/
-            // `makeInputStream`/`makeOutputStream`) and the stdio handles
+            // captured as free variables by a lambda. The stdio handles
             // (`stdin`/`stdout`/`stderr`) are likewise resolved at lowering.
             || matches!(
                 name,
-                "fromList"
-                    | "toList"
-                    | "write"
-                    | "read"
-                    | "atEnd"
-                    | "unread"
-                    | "connect"
-                    | "makeInputStream"
-                    | "makeOutputStream"
-                    | "stdin"
+                "stdin"
                     | "stdout"
                     | "stderr"
                     | "smooth"
@@ -7909,25 +7095,24 @@ impl<'a> Lowerer<'a> {
     /// of several unary applications into one Rust signature, not an n-ary
     /// language form.
     fn is_builtin_name(&self, name: &str) -> bool {
-        crate::ir::effect_op_of(name).is_some()
-            || matches!(
-                name,
-                "sine"
-                    | "saw"
-                    | "square"
-                    | "triangle"
-                    | "noise"
-                    | "noise_pink"
-                    | "noise_brown"
-                    | "ay38910"
-                    | "sampler"
-                    | "integrator"
-                    | "leaky_integrator"
-                    | "convolver"
-                    | "analog_moog"
-                    | "lofi"
-                    | "eq_parametric"
-            )
+        matches!(
+            name,
+            "sine"
+                | "saw"
+                | "square"
+                | "triangle"
+                | "noise"
+                | "noise_pink"
+                | "noise_brown"
+                | "ay38910"
+                | "sampler"
+                | "integrator"
+                | "leaky_integrator"
+                | "convolver"
+                | "analog_moog"
+                | "lofi"
+                | "eq_parametric"
+        )
     }
 
     /// What a callee POSITION denotes. Lexical bindings shadow every
@@ -12187,19 +11372,6 @@ impl<'a> Lowerer<'a> {
             let dst = self.emit_builtin_apply(name, &[], 0);
             return Ok((dst, ty));
         }
-        // `retry` is a VALUE (`retry :: STM a`), not a call, so a bare
-        // reference must produce the signal itself wrapped in the `STM` record.
-        if name == "retry" {
-            let eff = self.fresh_value_reg();
-            self.emit_value(Stmt::Let {
-                dst: Some(eff),
-                rhs: Rhs::Prim {
-                    op: Op::Effect(ValueEffectOp::Retry),
-                    args: vec![],
-                },
-            });
-            return Ok(self.finish_stm(eff, ValueTy::double_ty(&self.env)));
-        }
         if let Some(idx) = self.fragment_captures.iter().position(|(f, _)| f == name) {
             // A free variable of the enclosing lambda: read it from the call's
             // env frame. `idx` is the name's position in the fragment's capture
@@ -12537,7 +11709,19 @@ impl<'a> Lowerer<'a> {
             {
                 let symbol = body.symbol().to_string();
                 let arity = crate::backend::registry::meta(&symbol).map_or(1, |m| m.arity);
-                let dst = self.emit_builtin_value(&symbol, arity);
+                // A nullary builtin is a computation (the array-hole and
+                // non-exhaustive faults), not an eager function value: emit it
+                // as a LAZY closure so it faults only when demanded. This is
+                // what lets a list shorter than an array's range share one
+                // faulting hole thunk across the unfilled slots.
+                let dst = if arity == 0 {
+                    let fragment = self.intern_builtin_fragment(&symbol, 0);
+                    let dst = self.fresh_value_reg();
+                    self.emit_closure(dst, fragment, Vec::new(), true);
+                    dst
+                } else {
+                    self.emit_builtin_value(&symbol, arity)
+                };
                 let vty = self
                     .env
                     .vty_of_expr(&sig, self.module)
@@ -12877,12 +12061,22 @@ impl<'a> Lowerer<'a> {
                 // makes `f 2` at `Integer -> Integer` an `Integer` constant in
                 // the fragment slot instead of a `Double` one.
                 let arg_tys = self.closure_param_tys(name, decl_params.len());
-                // CURRIED: a declaration's value type is a nest of one-argument
-                // thunks, matching the fragments it compiles to. A flat
-                // `Thunk(args, ret)` is the illegal state this change removes:
-                // it makes the call site apply several arguments in one dispatch,
-                // which the runtime cannot do.
-                Ok((dst, nest_value_thunk(&arg_tys, ret_ty)))
+                // The value's type is its declaration's signature/scheme, not a
+                // reconstruction from this lowered body's temporary type. The
+                // fragment binds the first parameter and its body is the rest
+                // of the curried chain, which is an implementation detail.
+                let reference_ty = match self.scheme_of(name).map(|s| s.ty.vty.clone()) {
+                    Some(ty @ ValueTy::Thunk(..)) => ty,
+                    _ => {
+                        let first_ty = arg_tys
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| ValueTy::double_ty(&self.env));
+                        let _ = ret_ty;
+                        ValueTy::thunk(first_ty, ret_ty)
+                    }
+                };
+                Ok((dst, reference_ty))
             }
             _ => Err(CompileError::Type {
                 msg: format!("`{name}` is not a value expression in v1"),
@@ -19641,50 +18835,65 @@ data Shape = Circle Double | Rect Double Double; s = Circle 1.5; entry = case s 
     }
 
     #[test]
-    fn runst_lowers_to_runst_effect_op() {
-        // A real `ST s a` body lowers to the region-running effect op: the
-        // phantom `s` has no runtime representation, so `runST` consumes the
-        // `ST` value and runs its region.
+    fn runst_lowers_to_state_builtin_wrappers() {
+        // `runST` is ordinary Prelude code over the hidden state-taking leaf
+        // builtins: state creation/close, ordinary Apply/Case, no effect op.
         let ir = ir_of(
-            "{-# MODE complete #-}\nmodule Test where\nentry = runST (ST (\\t -> (t, 1.0)));",
+            "{-# MODE complete #-}\nmodule Test where\nentry = runST (do { r <- newSTRef 1.0; readSTRef r });",
         );
+        for sym in ["__new_state", "__close_state"] {
+            assert!(
+                ir.fragments.iter().any(|f| f.builtin_symbol() == Some(sym)),
+                "expected the `{sym}` leaf builtin in the lowered IR"
+            );
+        }
         assert!(
-            has_instr(&ir, |i| matches!(
+            !has_instr(&ir, |i| matches!(
                 i,
                 Stmt::Let {
                     rhs: Rhs::Prim {
-                        op: Op::Effect(ValueEffectOp::RunST),
+                        op: Op::Effect(_),
                         ..
                     },
                     ..
                 }
             )),
-            "expected a RunST effect instruction"
+            "ST lowering must not emit an effect instruction"
         );
     }
 
     #[test]
-    fn stref_ops_lower_to_effect_closures() {
-        // `newSTRef`/`writeSTRef`/`readSTRef` inside a `runST` region lower to
-        // the STRef effect ops: a `BuiltinCallable` applied to the region's
-        // STState token by the `Monad (ST s)` bind chain.
+    fn stref_ops_lower_to_state_builtin_wrappers() {
+        // `newSTRef`/`writeSTRef`/`readSTRef` inside a `runST` region are
+        // ordinary wrappers over the hidden state-taking leaf builtins.
         let ir = ir_of(
             "{-# MODE complete #-}\nmodule Test where\nentry = runST (do { r <- newSTRef 0.0; writeSTRef r 42.0; readSTRef r });",
         );
-        for op in [
-            ValueEffectOp::NewStRef,
-            ValueEffectOp::WriteStRef,
-            ValueEffectOp::ReadStRef,
-            ValueEffectOp::RunST,
+        for sym in [
+            "__new_state",
+            "__new_st_ref",
+            "__write_st_ref",
+            "__read_st_ref",
+            "__close_state",
         ] {
             assert!(
-                has_instr(&ir, |i| matches!(
-                    i,
-                    Stmt::Let { rhs: Rhs::Prim { op: Op::Effect(o), .. }, .. } if *o == op
-                )),
-                "expected a {op:?} effect instruction"
+                ir.fragments.iter().any(|f| f.builtin_symbol() == Some(sym)),
+                "expected the `{sym}` leaf builtin in the lowered IR"
             );
         }
+        assert!(
+            !has_instr(&ir, |i| matches!(
+                i,
+                Stmt::Let {
+                    rhs: Rhs::Prim {
+                        op: Op::Effect(_),
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "ST lowering must not emit an effect instruction"
+        );
     }
 
     #[test]

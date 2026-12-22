@@ -47,6 +47,7 @@ pub(crate) struct BuiltinMeta {
 
 /// Which program image supplies the metadata an entry may read (parameter
 /// names, fragment/hole tables); built by each backend from its own artifact.
+#[derive(Clone, Copy)]
 pub(crate) enum ProgramView<'a> {
     /// The STG core program (the new backend).
     Core(&'a CoreProgram),
@@ -462,6 +463,236 @@ const BUILTINS: &[BuiltinMeta] = &[
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {
+        symbol: "__mk_unboxed_tuple2",
+        arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__unbox2_first",
+        arity: 1,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__unbox2_second",
+        arity: 1,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__io_enter",
+        arity: 1,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__io_exit",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__new_state",
+        arity: 1,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__close_state",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__close_starray",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__new_st_ref",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__read_st_ref",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__write_st_ref",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__new_array_flat",
+        arity: 4,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__read_array_flat",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__write_array_flat",
+        arity: 4,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__get_array_bounds",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__get_array_elems",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__new_st_buffer",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__buffer_fill_in_place",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__new_tvar",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__read_tvar",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__write_tvar",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stm_retry",
+        arity: 1,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stm_retry_flag",
+        arity: 1,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stm_write_mark",
+        arity: 1,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stm_clear_retry",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stm_begin_attempt",
+        arity: 1,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stm_end_attempt",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__fork_io",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_new_input",
+        arity: 1,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_append",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_is_source",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_is_sink",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_has_pushback",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_source_eof",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_source_action",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_source_result",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_pop_pushback",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_read_direct",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_at_end_direct",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_unread",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_write_direct",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_make_input",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_make_output",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_sink_handler",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_sink_closed",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__stream_sink_mark",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
         symbol: "__array_hole",
         arity: 0,
         capabilities: Capabilities::Pure,
@@ -788,6 +1019,9 @@ pub(crate) fn invoke<T: Transcendental, const BUF: usize>(
     if let Some(out) = crate::backend::stg::buffers::run_symbol(symbol, vm, args) {
         return out;
     }
+    if let Some(out) = crate::backend::stg::state::run_symbol(symbol, prog, vm, args) {
+        return out;
+    }
     if let Some(p) = legacy_prim(symbol) {
         let core = prog.core();
         return prim::run(&core, vm, &p, args);
@@ -816,4 +1050,16 @@ pub(crate) fn legacy_prim(symbol: &str) -> Option<Prim> {
         return None;
     }
     None
+}
+
+/// Argument demand policy for a builtin symbol: `true` forces that argument to
+/// WHNF before the leaf runs, `false` passes the argument value as-is.
+pub(crate) fn demand_mask(symbol: &str, arity: usize) -> Vec<bool> {
+    if let Some(m) = crate::backend::stg::state::demand_mask(symbol, arity) {
+        return m;
+    }
+    if symbol == ":" || symbol == "[]" || symbol.starts_with("__ctor#") {
+        return vec![false; arity];
+    }
+    vec![true; arity]
 }

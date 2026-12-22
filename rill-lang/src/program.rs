@@ -24,10 +24,21 @@ use crate::ir::{BuiltinSpec, Ir, ParamDef, ValueBlock};
 /// half; region ids and `STRef` cell ids stay below it.
 pub(crate) const STREAM_HANDLE_TAG: u32 = 1 << 31;
 
-/// The realized `World` token (`realWorld`, the GHC `State# RealWorld` analog).
-/// Only ordering matters: the mutable state it stands for lives in
-/// [`WorldState`].
+/// The moniker of the root/current world in the state-handle table. A world
+/// value is identified by this moniker; region ids live in their own namespace.
 pub(crate) const WORLD_TOKEN: u32 = 0;
+
+/// What a `State#` handle names. World monikers and region ids are distinct
+/// kinds: a handle is an index into `Heap::states`, never a raw region id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateKind {
+    /// The world value's moniker (root/current world).
+    World,
+    /// A scoped region state, carrying its arena region id.
+    Region(u32),
+    /// A handle whose region/world has already been destroyed.
+    Closed,
+}
 
 /// The realized standard-output handle (`stdout`). Stream-table slot 0.
 pub(crate) const STDOUT_HANDLE: u32 = STREAM_HANDLE_TAG;
@@ -42,7 +53,7 @@ pub(crate) const STDIN_HANDLE: u32 = STREAM_HANDLE_TAG | 2;
 /// resolves to inside the interpreter.
 pub(crate) enum StreamHandle {
     /// A memory input stream: element refs (arena-owned), a read cursor, and a
-    /// pushback stack (`unread`/`atEnd`).
+    /// pushback stack (`unRead`/`atEOF`).
     Input {
         /// Element arena refs the stream owns.
         elems: Vec<crate::arena::ArenaRef>,
@@ -297,12 +308,17 @@ pub(crate) struct Heap<T: Transcendental, const BUF: usize> {
     pub(crate) regions: Vec<RegionState>,
     /// The id of each open region, parallel to [`Self::regions`].
     pub(crate) region_ids: Vec<u32>,
-    /// The ONE `World` token this world owns, allocated on first use.
-    pub(crate) world_token: Option<crate::arena::ArenaRef>,
     /// The next region id to hand out. Only grows.
     pub(crate) next_region: u32,
     /// The ST cell table.
     pub(crate) st_cells: Vec<Option<StCell>>,
+    /// State-handle table: `State#` payloads index this table, which records
+    /// whether a handle names a world or a region. `WORLD_TOKEN` is the root
+    /// world's moniker at index 0.
+    pub(crate) states: Vec<StateKind>,
+    /// The current world's region stack: index 0 is the world's root region,
+    /// later entries are child regions opened on demand by nested IO actions.
+    pub(crate) world_region_stack: Vec<u32>,
 }
 
 impl<T: Transcendental, const BUF: usize> Heap<T, BUF> {
@@ -321,9 +337,10 @@ impl<T: Transcendental, const BUF: usize> Heap<T, BUF> {
             block_len: 0,
             regions: Vec::new(),
             region_ids: Vec::new(),
-            world_token: None,
             next_region: 0,
             st_cells: Vec::new(),
+            states: vec![StateKind::World],
+            world_region_stack: Vec::new(),
         }
     }
 
@@ -380,7 +397,7 @@ pub(crate) struct Machine {
     /// Watermark for the pre-allocated call scratch.
     pub(crate) value_regs_top: usize,
     /// Shared capture-cell store for function fragments.
-    pub(crate) frag_cells: Vec<crate::arena::ArenaRef>,
+    pub(crate) frag_cells: Vec<Option<crate::arena::ArenaRef>>,
     /// Base index of the currently-executing fragment's capture cells.
     pub(crate) frag_cells_base: usize,
     /// Shared deferred-drop scratch.
@@ -602,6 +619,9 @@ pub(crate) struct RegionState {
     /// those tables learn to store materialized Rust values instead of arena
     /// refs.
     pub(crate) id: u32,
+    /// The `State#` handle allocated for this region, if it is a region state
+    /// (ST/STM). Root IO regions are owned by a world moniker instead.
+    pub(crate) state_handle: Option<u32>,
     /// Ids of the `STRef`/`STArray` cells this region allocated.
     pub(crate) cells: Vec<u32>,
     /// Stream-table slots this region created (`fromList`, `makeInputStream`,
@@ -615,7 +635,7 @@ pub(crate) struct RegionState {
     /// Elements this region pushed back onto a stream it does NOT own.
     ///
     /// `stdin` is the world's (it is created at seat and outlives every run), so
-    /// a region cannot own it. But `unread` puts an ARENA REF into that stream's
+    /// a region cannot own it. But `unRead` puts an ARENA REF into that stream's
     /// pushback, and an arena ref belongs to the region that allocated it. Without
     /// this list the ref outlives its region: measured, `pushback` grew 1,2,3,4,5
     /// across five runs of one world, and the arena's live count grew with it.
