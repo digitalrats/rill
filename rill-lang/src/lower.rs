@@ -3486,15 +3486,10 @@ impl<'a> Lowerer<'a> {
                 let out = self.fresh_value_reg();
                 let join = self.new_value_block();
                 let fail = self.new_value_block();
-                // fail block: latch the error, then halt the value track.
+                // fail block: apply the `__non_exhaustive` fault builtin, then
+                // halt the value track.
                 self.cur_value_block = fail;
-                self.emit_value(Stmt::Let {
-                    dst: None,
-                    rhs: Rhs::Prim {
-                        op: Op::SetError,
-                        args: vec![],
-                    },
-                });
+                let _ = self.emit_builtin_apply("__non_exhaustive", &[], 0);
                 self.set_value_term(fail, Term::Halt);
                 let n = arms.len();
                 // All arm-entry blocks are created up front so the `else`
@@ -13526,19 +13521,9 @@ impl<'a> Lowerer<'a> {
     /// pasting the body in, and the paste recursion guard refused the program.
     fn reserve_fragment(&mut self) -> u32 {
         let id = self.fragments.len() as u32;
-        let mut block = ValueBlock::default();
-        block.instrs.push(Stmt::Let {
-            dst: None,
-            rhs: Rhs::Prim {
-                op: Op::ArrayHoleFault,
-                args: vec![],
-            },
-        });
-        self.fragments.push(std::sync::Arc::new(FragmentIr::blocks(
-            vec![block],
+        self.fragments.push(std::sync::Arc::new(FragmentIr::builtin(
+            "__array_hole",
             crate::types::ty::ValueTy::Bottom,
-            1,
-            0,
         )));
         id
     }
@@ -18720,20 +18705,9 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
     // array position runs a real fragment frame.
     if lw.uses_array_hole {
         let hole_id = lw.fragments.len() as u32;
-        lw.fragments.push(std::sync::Arc::new(FragmentIr::blocks(
-            vec![ValueBlock {
-                instrs: vec![Stmt::Let {
-                    dst: None,
-                    rhs: Rhs::Prim {
-                        op: Op::ArrayHoleFault,
-                        args: vec![],
-                    },
-                }],
-                term: Term::Halt,
-            }],
+        lw.fragments.push(std::sync::Arc::new(FragmentIr::builtin(
+            "__array_hole",
             crate::types::ty::ValueTy::Bottom,
-            1,
-            0,
         )));
         lw.array_hole_frag = Some(hole_id);
     }

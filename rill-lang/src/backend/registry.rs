@@ -462,6 +462,16 @@ const BUILTINS: &[BuiltinMeta] = &[
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {
+        symbol: "__array_hole",
+        arity: 0,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__non_exhaustive",
+        arity: 0,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
         symbol: "__cmp_eq",
         arity: 2,
         capabilities: Capabilities::Pure,

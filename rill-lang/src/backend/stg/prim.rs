@@ -869,6 +869,8 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
     Some(match symbol {
         ":" => alloc_cons_ctor(vm, args),
         "[]" => alloc_nil_ctor(vm),
+        "__array_hole" => PrimResult::Fault(Fault::ArrayHole),
+        "__non_exhaustive" => PrimResult::Fault(Fault::NonExhaustive),
         "__cmp_eq" => {
             let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
                 return Some(PrimResult::Fault(Fault::User {
