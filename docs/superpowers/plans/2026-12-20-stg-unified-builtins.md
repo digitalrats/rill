@@ -4,7 +4,7 @@
 
 **Goal:** Collapse the parallel operation tables (`ValueBuiltinOp`, `ValueEffectOp`, `PrimOp`, `Prim`, `Op::{Builtin, Effect, CreateBuiltinCallable, CallForeign, CreateBuiltin}`) into one symbol-keyed builtin/foreign registry, with state (`State#`) passed as an ordinary value and env exposed through the builtin/foreign API, so AST/IR/machine keep only control and representation intrinsics. **The final state is full removal of the legacy recursive interpreter (`backend/interp.rs`), the translation bridge `stg::translate::from_ir` and the mixed `Ir`, with the STG explicit-frame machine as the only executor and no loss of observable functionality** — every program, test and public entry point that runs today must run identically through the STG machine.
 
-**Architecture:** A static registry (`backend/registry.rs`) maps symbols to `BuiltinMeta { symbol, arity, capabilities }` and one invoke function with a uniform `OpOutcome` result. Compiler primitives become `Decl::Foreign { body: ForeignBody::Host { symbol } }` with declared signatures; host entries live in `ForeignRegistry<T>` under the same contract. `Ir::builtin_table` and `FuncKind::Builtin { symbol }` replace op enums; calls are `Op::Apply`. State-taking builtins take `State#` arguments and return it in unboxed tuples; ST/IO/STM are newtypes over state-passing functions; `runST`/`run_io` create and close states. Env (memory/pages, I/O, params, state) is an explicit capability context per entry class. The compiler output separates the **executable program** (`CoreProgram`: function table, declarations, fragments, machine-derived flags) from the **compilation context** (`CompileMeta`: module identity, name table, exports, params, layout/sizing, and compiler-only dictionary descriptors/gaps); `compile()` returns both, and nothing compiler-only is part of the runtime image.
+**Architecture:** A static registry (`backend/registry.rs`) maps symbols to `BuiltinMeta { symbol, capabilities }` and one invoke function returning a uniform `PrimResult::{Value, Fault}` (leaf operations over evaluated values; no callback/resume protocol of any kind). Compiler primitives become `Decl::Foreign { body: ForeignBody::Host { symbol } }` with declared signatures; host entries live in `ForeignRegistry<T>` under the same contract. A builtin reference is an ordinary closure over a builtin fragment (`FragmentBody::Builtin { symbol }` / `CoreBody::Builtin { symbol }`, arity from the declared signature/fragment type); `FuncKind::Builtin { symbol }` replaces op enums and calls are `Op::Apply`. Operations that apply a language closure are language/`Blocks` definitions over leaf builtins, or a machine transition that pushes a continuation frame and jumps into the closure (GHC STG model: return convention jumps to the frame's continuation, never back into a suspended Rust call; `retry`/faults unwind the frame stack). No new STG instructions are introduced; old-engine primitives absent from STG are implemented as registry builtin functions or language/`Blocks` code. State-taking builtins take `State#` arguments and return it in unboxed tuples; ST/IO/STM are newtypes over state-passing functions; `runST`/`run_io` create and close states via leaf builtins and ordinary `Apply`/`Case`. Env (memory/pages, I/O, params, state) is an explicit capability context per entry class. The compiler output separates the **executable program** (`CoreProgram`: function table, declarations, fragments, machine-derived flags) from the **compilation context** (`CompileMeta`: module identity, name table, exports, params, layout/sizing, and compiler-only dictionary descriptors/gaps); `compile()` returns both, and nothing compiler-only is part of the runtime image.
 
 **Tech Stack:** Rust (`rill-lang`, `rill-core`), existing AST/inference/lowering, legacy interpreter (`backend/interp.rs`) and STG backend (`backend/stg/*`), tests under `rill-lang/src/tests/`.
 
@@ -13,7 +13,8 @@
 ## Global Constraints
 
 - Haskell 2010 Report normative; GHC 9.10.3 measurement only. `#` stays rejected in source text; no `#` names in text modules (`RLC.prim`/`RLC.base`/`RLC.Internal.ST` are Rust-built).
-- Preserve minimal machine: no specialized array/buffer/state instruction; only control/representation intrinsics stay (`Apply`, `Force`, `Case`/`Jump`/`Halt`, `Project`, `UpdateField`, `Unwrap`, `Move`/`Copy`/`Drop`, `BindCell`/`ReadCell`/`WriteCell`, `SetError`, `ArrayHoleFault`).
+- Preserve minimal machine: no specialized array/buffer/state instruction; only control/representation intrinsics stay (`Apply`, `Force`, `Case`/`Jump`/`Halt`, `Project`, `UpdateField`, `Unwrap`, `Move`/`Copy`/`Drop`, `BindCell`/`ReadCell`/`WriteCell`, `SetError`, `ArrayHoleFault`). **No new STG instructions or `Prim` variants are added**: existing STG primitives are already at or above the minimal set; every old-engine "primitive" absent from STG is implemented as a registry builtin function (leaf operation) or as language/`Blocks` code.
+- **No callbacks.** `Callback`, `CallbackState`, `resume_callback`, `PrimResult::{Callback, Force}`, `Cont::Prim` and any equivalent resume protocol do not exist in any form. Registry entries are leaf operations returning `Value` or `Fault`. As in GHC STG, primops do not call Haskell closures; closure-applying operations are ordinary library/`Blocks` code over leaf primops, or a machine transition that pushes a continuation frame on the explicit stack and jumps into the closure (the return convention jumps to the frame's continuation; `retry`/faults unwind the same stack). Never synchronously re-enter the STG machine from a Rust builtin.
 - No `unsafe`; no blanket `#[allow(...)]`; comments/docs English. AST size ceilings (`Expr <= 80`, `Pattern <= 72`, `Value <= 48`) preserved.
 - `State# s` is captured hidden state, not a marker or ordering token; ordering comes from `(>>=)`. ST region, World and STM stay distinct entities; share only the calling convention. No ambient state (no `region_ids.last()`/`WORLD_TOKEN` fallback).
 - Unified state representation uses unboxed tuples: `ST s a = ST (State# s -> (# State# s, a #))`, `IO a = IO (State# World -> (# State# World, a #))`; hidden array primitives use `Int#` where GHC uses `Int#`, never `Int`.
@@ -29,11 +30,11 @@
 
 - Calling a state-taking builtin without the right `State#` (or with a handle from a different region) fails as a type error at compile time and as a clean runtime ownership error if forged; no implicit "current region" pick-up.
 - `runST` returns its payload after retagging/escaping it; the region's slots, cells, streams, instances and pages are released exactly once; nested `runST` regions are independent and a second run sees a fresh region.
-- Builtins that call language closures (`map`/`filter`/`concatMap`/`modifySTRef`/`runST`/`atomically`/`orElse`/`makeInputStream`) resume through frames on both backends with no native recursion, including the deep-fold and wide-array tests.
+- Closure-applying operations (`map`/`filter`/`concatMap`/`modifySTRef`/`runST`/`atomically`/`orElse`/`makeInputStream`/stream handlers) are language/`Blocks` definitions over leaf builtins or run through machine frames — never Rust callbacks and never synchronous machine re-entry — with no native recursion, including the deep-fold and wide-array tests.
 - Host entries and compiler builtins share one lookup/thunk/arity/force path: unknown symbols fault cleanly, partial application curries, pure entries cannot touch I/O/state, host constructors returning `Builtin` apply to buffers as ordinary values.
 - Replacing the legacy flat array layer with the eight registry symbols keeps public `Data.Array` semantics (lenient list construction, out-of-range cell faults, `Eq`/`Ord` over `assocs`, `runSTArray` freeze, buffer bridge).
 - The executable program carries no compiler-only table: `CoreProgram` has no `dicts`/`dict_gaps`/`names`/`exports`/`params`/layout; `compile()` returns code plus metadata; `dicts`/`dict_gaps` are inspectable on the metadata for diagnostics/tests only, and `DictSlot`/`DictDesc` are not part of the runtime value vocabulary or `prelude` re-exports.
-- STG-only parity: after removing `backend/interp.rs`/`translate::from_ir`/`Ir`, the complete release gate plus `rill-core` pass through the STG machine alone, including the callbacks/continuations, deep-fold/wide-array (O(1) native stack), forkIO world-copy, ST/IO/STM, arrays/buffers, FFI and dictionary suites; any suite that only passed on the legacy interpreter is a blocker, not a waiver.
+- STG-only parity: after removing `backend/interp.rs`/`translate::from_ir`/`Ir`, the complete release gate plus `rill-core` pass through the STG machine alone, including closure-applying operations (through frames and language/`Blocks` definitions, no callbacks), deep-fold/wide-array (O(1) native stack), forkIO world-copy, ST/IO/STM, arrays/buffers, FFI and dictionary suites; any suite that only passed on the legacy interpreter is a blocker, not a waiver.
 
 ---
 
@@ -42,11 +43,11 @@
 **Files:**
 - Create: `rill-lang/src/backend/registry.rs`
 - Modify: `rill-lang/src/backend/mod.rs`
-- Modify: `rill-lang/src/backend/stg/runtime.rs` (`OpOutcome`/`PrimResult` unification point)
+- Modify: `rill-lang/src/backend/stg/runtime.rs` (`PrimResult` result type)
 - Test: `rill-lang/src/tests/builtin_registry.rs` (new; register in `rill-lang/src/tests/mod.rs`)
 
 **Interfaces:**
-- Consumes: existing `PrimResult`, `Prim::CallbackState`, `Vm`, `ArenaRef`, `Fault`.
+- Consumes: existing `PrimResult` (`Value`/`Fault`), `Vm`, `ArenaRef`, `Fault`.
 - Produces:
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +153,8 @@ git commit -m 'refactor(rill-lang): make foreign declarations symbol-only and ty
 
 ### Task 3: IR and STG function table — `BuiltinValue` + `FuncKind::Builtin { symbol }`
 
+> **Superseded (Task 4 model step, commit `ff314fe`):** `Op::BuiltinValue`/`Ir::builtin_table`/`BuiltinDesc` were replaced by ordinary closures over builtin fragments: `Rhs::Closure { fragment: builtin_fragment, captures: [] }` where the fragment's body is `FragmentBody::Builtin { symbol }`; arity is read from the declared signature and the fragment's type (remaining arrows), never stored in the fragment, registry meta, or function table. `FuncKind::Ctor`/`CtorKind` were also removed (`:`/`[]` are ordinary builtin-function fragments; `__ctor#<tag>` is an ordinary builtin). The tests below were adjusted accordingly (`tests::builtin_registry::ir_call_uses_builtin_table` now asserts the closure over the builtin fragment). What remains for Task 4+ is migrating the remaining families, deleting `Prim`/`ValueBuiltinOp`/`ValueEffectOp`/`PrimOp` and the legacy op arms, with no callback protocol.
+
 **Files:**
 - Modify: `rill-lang/src/ir.rs` (`Ir::builtin_table`, `BuiltinDesc`, `Op::BuiltinValue(u32)`, remove `Op::{Builtin, Effect, CreateBuiltinCallable}` usage; temporary `ValueBuiltinOp`/`ValueEffectOp` kept only for lowering bridge until Task 6)
 - Modify: `rill-lang/src/backend/stg/ir.rs` (`FuncKind` collapses `Prim`/`Host` to `Builtin { symbol }`, `CoreBody::Builtin { symbol, arity }`, remove `Prim` enum usage; it may remain only as the bridge type inside `legacy_prim` and be deleted in Task 6)
@@ -161,7 +164,7 @@ git commit -m 'refactor(rill-lang): make foreign declarations symbol-only and ty
 - Modify: `rill-lang/src/backend/interp.rs` (execute `Op::BuiltinValue` by looking up `ir.builtin_table[id]` symbol and calling the registry; replace `BuiltinCallable`'s `PrimOp` payload with a builtin id/symbol)
 - Test: `rill-lang/src/tests/builtin_registry.rs`, `tests/stg_runtime.rs`, `tests/stg_machine.rs`
 
-**Interfaces:**
+**Interfaces:** *(historical; superseded by the note above — the implemented model uses closures over builtin fragments (`Rhs::Closure { fragment, captures: [] }`), `FragmentBody::Builtin { symbol }`/`CoreBody::Builtin { symbol }`, arity from the signature/fragment type, and no `Ir::builtin_table`/`Op::BuiltinValue`.)*
 - Consumes: Task 1 `registry::{meta, invoke}`.
 - Produces:
   ```rust
@@ -211,19 +214,20 @@ git commit -m 'refactor(rill-lang): route IR and STG calls through the builtin s
 - Modify: `rill-lang/src/backend/stg/ir.rs` (delete `Prim` enum, `from_builtin`/`from_effect`/`symbol`/`arity`)
 - Modify: `rill-lang/src/ir.rs` (delete `ValueBuiltinOp`, `ValueEffectOp`, `of_name`, `arity`, `operand_arity`, `effect_op_of`, `all_for_test`; delete `ValueTyTag` when `FromInteger*` ops are gone)
 - Modify: `rill-lang/src/arena.rs` (delete `PrimOp`; `Value::BuiltinCallable` uses a builtin id; update `shared_value.rs`/`materialize.rs` arms)
-- Modify: `rill-lang/src/lower.rs` (remove `legacy_symbol_op`/`value_builtin_from`/`value_builtin_ty_from`/`is_collection_op`/`apply_partial_builtin`; `FromInteger*` literal lowering uses `fromInteger`-like calls or `BuiltinValue` symbol with declared type; emit `Op::BuiltinValue` for all calls)
+- Modify: `rill-lang/src/lower.rs` (remove `legacy_symbol_op`/`value_builtin_from`/`value_builtin_ty_from`/`is_collection_op`/`apply_partial_builtin`; `FromInteger*` literal lowering uses the declared `__from_integer_*` symbol call; emit closures over builtin fragments + `Op::Apply` for all calls)
 - Modify: `rill-lang/src/backend/stg/materialize.rs` / `machine.rs` / `backend/interp.rs` (no op enum)
 - Test: `rill-lang/src/tests/builtin_registry.rs`, `tests/stg_runtime.rs`, `tests/collections_list.rs`, `tests/array_immutable.rs`, `tests/ffi.rs`, `tests/st_real.rs`
 
 **Interfaces:**
-- Consumes: Task 1–3 registry/IR/STG.
-- Produces: no `ValueBuiltinOp`, `ValueEffectOp`, `PrimOp`, `Prim`; `registry::all_meta()` lists all compiler builtins with `Capabilities::{Pure, Env}`; every `Decl::Foreign` symbol resolves through `meta`; `registry::invoke` is the one executor on both backends.
+- Consumes: Task 1–3 registry/IR/STG (settled model: builtin reference = closure over builtin fragment, arity from signature/type; `PrimResult` is `Value`/`Fault` only).
+- Produces: no `ValueBuiltinOp`, `ValueEffectOp`, `PrimOp`, `Prim`; `registry::all_meta()` lists all compiler builtins with `Capabilities::{Pure, Env}`; every `Decl::Foreign` symbol resolves through `meta`; `registry::invoke` is the one executor on both backends and returns only `Value`/`Fault`; no new STG instruction or `Prim` variant exists.
 
 - [ ] **Step 1: Write failing tests**:
   - `every_compiler_primitive_has_registry_meta` (no `legacy_prim` fallback: a test-only assertion `legacy_prim` is absent / all symbols in `all_meta` are invoked successfully for a representative input).
   - `native_int_show_and_collections_via_stg`: `TestRunner::from_source` over `length [1,2,3]`, `map (\x -> x * 2.0) [1.0,2.0]`, `concatMap`, `filter`, `(++)`, `show (1::Int)`, `(1::Int) + 2`, `fromInteger`/`fromRational` produce the expected `MaterializedValue`s (these exercise the registry without old enum paths).
   - `legacy_interp_and_stg_agree_on_registry_families`: same small source through `eval` (legacy) and `TestRunner` (STG) for one arithmetic, one list, one buffer expression; assert equal host-visible results.
-  - `deep_fold_and_wide_array_on_small_stack`: run a 1000-element fold and the source of `array_from_assocs_wide_range_with_few_assocs_builds_cheaply` through `TestRunner::from_source` on a 256 KiB thread; no stack overflow and materialized result is correct (HOF callbacks resumed through frames, not native recursion).
+  - `deep_fold_and_wide_array_on_small_stack`: run a 1000-element fold and the source of `array_from_assocs_wide_range_with_few_assocs_builds_cheaply` through `TestRunner::from_source` on a 256 KiB thread; no stack overflow and materialized result is correct (higher-order operations evaluated through language/`Blocks` definitions and frames, not native recursion or callbacks).
+  - `no_callback_protocol_in_stg`: compile-time/rg check that `Callback`, `CallbackState`, `resume_callback`, `Cont::Prim` do not exist; a closure-applying operation (`map`/`modifySTRef` equivalent once migrated) completes on a small native stack without synchronous machine re-entry.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
@@ -232,7 +236,7 @@ Expected: FAIL until remaining families are registry-backed.
 
 - [ ] **Step 3: Move each family into the registry and delete the enums**
 
-For each family (numeric already done in Task 1; collections/HOF; arrays/buffers; ST/IO/STM/streams; faults/literals/compare), move the implementation into registry functions taking `(prog, vm, args)` (plain values or a small helper module per family under `backend/stg/`); STG `prim::run` disappears; legacy `interp.rs` calls `registry::invoke`. Delete the op enums and every exhaustive match; rewrite lowerings that emitted `Op::Builtin`/`Op::Effect` to `Op::BuiltinValue(id)` (or `Op::Apply` of a `BuiltinValue` value for curried primitives). Remove `ValueTyTag`/`Op::Builtin(FromInteger*)` direct emission by emitting the declared `__from_integer_*` symbol call (the literal's already-resolved target type selects the symbol, as the existing instance body does).
+For each family (numeric already done in Task 1; collections/HOF; arrays/buffers; ST/IO/STM/streams; faults/literals/compare), move the implementation into registry leaf functions taking `(prog, vm, args)` over evaluated values (a small helper module per family under `backend/stg/` is fine); STG `prim::run` disappears; legacy `interp.rs` calls `registry::invoke`. Delete the op enums and every exhaustive match; rewrite lowerings that emitted `Op::Builtin`/`Op::Effect` to emit closures over builtin fragments + `Op::Apply` (arity from the declared signature/fragment type; no `BuiltinValue`/`builtin_table`). **Closure-applying operations** (`map`/`filter`/`concatMap`/`arrayAccum` over a user function/`modifySTRef`/`atomically`/`orElse`/stream handlers) must NOT become Rust builtins that call closures and must NOT introduce a callback protocol: express them as language/`Blocks` definitions over leaf builtins (or a machine frame transition where bracketing is required), per the GHC STG model in spec §1a. Remove `ValueTyTag`/`Op::Builtin(FromInteger*)` direct emission by emitting the declared `__from_integer_*` symbol call (the literal's already-resolved target type selects the symbol, as the existing instance body does). No new `Prim` variant or STG instruction is allowed; old-engine primitives missing from STG are registry builtin functions or language/`Blocks` code.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -254,35 +258,35 @@ git commit -m 'refactor(rill-lang): migrate all builtin families to the registry
 **Files:**
 - Modify: `rill-lang/src/types/compiler.rs` (`RLC.prim`/`RLC.base`/`RLC.Internal.ST`: `State#` kind; `ST`/`IO`/`STM` newtypes over unboxed pair; hidden state primitive declarations with `State#` signatures; `st_family_instances` bodies threading the unboxed pair)
 - Modify: `rill-lang/src/types/ty.rs` (if `State#` error/unlifted spelling tests need update; `ST` field shape)
-- Modify: `rill-lang/src/lower.rs` (remove `finish_st_effect`/`finish_stm`/`finish_io`, `RunST`/`RunSTArray` special arms, `effect_op_of`-driven arms; public names lower as library wrappers; `Op::BuiltinValue` for `__run_st`/state builtins)
-- Modify: `rill-lang/src/backend/registry.rs` (implement `__run_st`, `__new_st_ref`, `__read_st_ref`, `__write_st_ref`, `__modify_st_ref`, world/stream/TVar/atomically/retry/orElse/forkIO entries; create/close state; ownership check; callback protocol for closures)
-- Modify: `rill-lang/src/backend/interp.rs` + `backend/stg/prim.rs`/`machine.rs` (state object access from the `State#` argument; remove `exec_effect` state fallback/`WORLD_TOKEN` fallback; region finish/escape as registry helpers)
+- Modify: `rill-lang/src/lower.rs` (remove `finish_st_effect`/`finish_stm`/`finish_io`, `RunST`/`RunSTArray` special arms, `effect_op_of`-driven arms; public names lower as library wrappers; state builtins emitted as ordinary builtin symbol applications / closures over builtin fragments)
+- Modify: `rill-lang/src/backend/registry.rs` (implement leaf state builtins `__new_state`/`__close_state`, `__new_st_ref`, `__read_st_ref`, `__write_st_ref`, world/stream/TVar leaf entries; ownership check; **no callback protocol** — closure-applying operations are language/`Blocks` wrappers or machine frames)
+- Modify: `rill-lang/src/backend/interp.rs` + `backend/stg/prim.rs`/`machine.rs` (state object access from the `State#` argument; remove `exec_effect` state fallback/`WORLD_TOKEN` fallback; region finish/escape as leaf registry helpers or a machine continuation frame; never synchronously re-enter the STG machine from Rust)
 - Modify: `rill-lang/src/program.rs` (state ownership: region cells/streams/instances/pages; world state; handle-with-owner representation)
 - Test: `rill-lang/src/tests/builtin_registry.rs`, `tests/st_real.rs`, `tests/st_array.rs`, `tests/io_is_a_region.rs`, `tests/stg_runtime.rs`
 
 **Interfaces:**
-- Consumes: Task 1–4 registry with `Capabilities::Env`.
+- Consumes: Task 1–4 registry with `Capabilities::Env` (`PrimResult::{Value, Fault}` only).
 - Produces:
   - `ST s a = ST (State# s -> (# State# s, a #))`, `IO a = IO (State# World -> (# State# World, a #))`, `STM a` over the same world/transaction state; monad instances use `Pattern::UnboxedTuple2`.
-  - Registry symbols `__run_st`, `__new_st_ref`, `__read_st_ref`, `__write_st_ref`, `__modify_st_ref`, stream/TVar/`__atomically`/`__retry`/`__or_else`/`__fork_io` with `State#` in signatures; public wrappers in `RLC.Internal.ST`/Prelude text (`newSTRef x = ST (\s -> __new_st_ref x s)`, …).
+  - Registry leaf symbols `__new_state`/`__close_state` (or equivalent state factory/finish), `__new_st_ref`, `__read_st_ref`, `__write_st_ref`, stream/TVar leaf entries with `State#` in signatures; public wrappers in `RLC.Internal.ST`/Prelude text/Rust-built AST (`newSTRef x = ST (\s -> __new_st_ref x s)`, `modifySTRef r f = readSTRef r >>= \x -> writeSTRef r (f x)`, …). No `__modify_st_ref`/`__or_else`/`__atomically` Rust builtin that calls a closure; those are wrappers/`Blocks` over leaf primitives and ordinary `Apply`/`Case`, with `retry` as a signal unwound through machine frames if needed.
   - `StateState`/ownership check: a handle (`STRef`/`STArray`/stream/TVar) records its owner state id; operations compare to the passed `State#` state and fault on mismatch.
-  - `runST`/`runSTArray` create a fresh region; `run_io` applies the action to the world state; a payload leaving a region is retagged/escaped before the region's slots/cells/streams/instances/pages are released.
+  - `runST`/`runSTArray` create a fresh region via leaf state creation, apply the action with ordinary `Apply`, project the unboxed pair with `Case`, and close/escape with a leaf helper or continuation frame; `run_io` applies the action to the world state; a payload leaving a region is retagged/escaped before the region's slots/cells/streams/instances/pages are released.
 
 - [ ] **Step 1: Write failing tests**:
-  - `state_builtin_signatures_use_state_hash`: `newSTRef`/`readSTRef`/`writeSTRef` are text/Rust wrappers over symbols whose declared signature contains `State#`; no `Op::Effect` exists; IR for `runST (do { r <- newSTRef 0.0; readSTRef r })` contains `__run_st`/`__new_st_ref`/`__read_st_ref` builtin values and ordinary `Apply`s.
+  - `state_builtin_signatures_use_state_hash`: `newSTRef`/`readSTRef`/`writeSTRef` are text/Rust wrappers over symbols whose declared signature contains `State#`; no `Op::Effect` exists; IR for `runST (do { r <- newSTRef 0.0; readSTRef r })` contains `__new_state`/`__new_st_ref`/`__read_st_ref` builtin-fragment references and ordinary `Apply`/`Case`s (no callback).
   - `st_effect_without_state_rejected_or_forged_faults`: a forged `ST` computation applied to a handle from another region faults cleanly ("state handle does not belong to this region"); calling an ST builtin without passing the `State#` is a type error.
   - `run_st_region_isolation_and_escape`: `runST (do { r <- newSTRef 1.0; readSTRef r })` yields `1.0`; nested `runST` and two sequential runs work; `runST (do { r <- newSTRef 0.0; return r })` is a compile error (type escape); region counters `(next, open)` match existing `io_is_a_region` expectations.
-  - `stg_state_callbacks_use_frames`: `modifySTRef`/`atomically`/`orElse`/`makeInputStream` run through `PrimResult::Callback` in the STG machine and produce expected materialized values.
+  - `stg_state_operations_use_frames_no_callbacks`: `modifySTRef`/`atomically`/`orElse`/`makeInputStream` run through ordinary language/`Blocks` wrappers and machine frames on the STG machine (no `PrimResult::Callback`/`CallbackState`, no synchronous machine re-entry) and produce expected materialized values on a small native stack.
   - `io_stream_stm_via_statetaking_builtins`: `write (Just "hi") stdout`, `fromList`/`readAll`, TVar transaction (`atomically` read/write), `retry`/`orElse`, and `forkIO` produce the same observable stdout/payload as before on both backends.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
 Run: `cargo test -p rill-lang --features dsp --lib tests::builtin_registry tests::st_real tests::io_is_a_region`
-Expected: FAIL (`State#` signature / unboxed pair / `__run_st` not implemented).
+Expected: FAIL (`State#` signature / unboxed pair / state builtins not implemented).
 
 - [ ] **Step 3: Implement state values and registry state builtins**
 
-Change the text/Rust `ST` family declarations and `st_family_instances()` (bodies use unboxed tuple patterns and thread `unboxed pair`; `IO`/`STM` likewise). Before using `Pattern::UnboxedTuple1/2/3` in Rust-built bodies, ensure every pattern walker handles it (`reduce::pattern_vars`, `reduce::pattern_binds`, `desugar::collect_bound_vars`, inference `bind_pattern`/`check_scalar_pattern`, lowering `Pattern::UnboxedTupleN` projection) — the in-progress unboxed-tuple AST work must be complete in those helpers. Add the hidden state symbol declarations to `Compiler` and implement them in registry modules (`__run_st` opens a region state, builds `Value::Opaque(region_id)` as `State# s`, invokes the action via `Callback`, reads `(# st, a #)`/pair, escapes payload, closes region). Replace the ST/IO/STM/stream lowering special cases with ordinary symbol calls / wrappers. Store owner state id on cells/streams and check in operations. Remove `exec_effect`'s `state: Option<ArenaRef>` fallback and `WORLD_TOKEN` fallback; state comes only from the passed argument (world state from `Vm` world owner for `__run_io`/`main`).
+Change the text/Rust `ST` family declarations and `st_family_instances()` (bodies use unboxed tuple patterns and thread `unboxed pair`; `IO`/`STM` likewise). Before using `Pattern::UnboxedTuple1/2/3` in Rust-built bodies, ensure every pattern walker handles it (`reduce::pattern_vars`, `reduce::pattern_binds`, `desugar::collect_bound_vars`, inference `bind_pattern`/`check_scalar_pattern`, lowering `Pattern::UnboxedTupleN` projection) — the in-progress unboxed-tuple AST work must be complete in those helpers. Add the hidden state symbol declarations to `Compiler` and implement the leaf entries in registry modules: a leaf state factory returns `Value::Opaque(region_id)` as `State# s`; a leaf finish helper retags/escapes the payload and closes the region; `newSTRef`/`readSTRef`/`writeSTRef`/array/stream/TVar ops take their `State#` argument explicitly and return `(# State# s, result #)`. `runST` is a library wrapper: apply the `ST` action to the state value with ordinary `Apply`, project the unboxed pair with ordinary `Case`, then close/escape (leaf helper or machine continuation frame) — **never** a Rust builtin invoking the action via a callback and **never** synchronous re-entry of the machine. Closure-applying operations (`modifySTRef`, `modifyArray`, `atomically`, `orElse`, stream handlers) are language/Rust-built `Blocks` wrappers over leaf builtins and ordinary application; `retry`/faults unwind through the machine's frame stack. Replace the ST/IO/STM/stream lowering special cases with ordinary symbol calls / wrappers. Store owner state id on cells/streams and check in operations. Remove `exec_effect`'s `state: Option<ArenaRef>` fallback and `WORLD_TOKEN` fallback; state comes only from the passed argument (world state from `Vm` world owner for `__run_io`/`main`). Verify `rg 'Callback|CallbackState|resume_callback|Cont::Prim' rill-lang/src` is empty.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -304,7 +308,7 @@ git commit -m 'feat(rill-lang): make State# a value, run state builtins through 
 **Files:**
 - Modify: `rill-lang/src/ffi.rs` (unified `register_fn`/constructor entry, `HostCall`/`HostResult`, capability metadata; `run_host` implemented by lookup)
 - Modify: `rill-lang/src/backend/registry.rs` (host lookup + capability checks; pure entries get no env; env entries get memory/io/params/state; `HostResult::Builtin` becomes a first-class `Value::Builtin`; block-buffer algorithm application through the registry)
-- Modify: `rill-lang/src/lower.rs` (host `ForeignBody::Host { symbol }` calls as `Op::BuiltinValue`/`Apply`; remove block-FFI special lowering or keep `register_block` as a capability-declared env entry; `Op::CallForeign`/`Op::CreateBuiltin`/`BuiltinSpec` gone)
+- Modify: `rill-lang/src/lower.rs` (host `ForeignBody::Host { symbol }` calls as closure over builtin fragment + `Op::Apply`; remove block-FFI special lowering or keep `register_block` as a capability-declared env entry; `Op::CallForeign`/`Op::CreateBuiltin`/`BuiltinSpec` gone)
 - Modify: `rill-lang/src/backend/interp.rs`/`stg/*` (host `FuncKind::Builtin` dispatch; world-copy `forkIO`: per-thread world copy + `Arc` shared `StmStore`/handles/sinks; remove legacy `world.forked` arena-ref queue)
 - Modify: `rill-lang/src/program.rs`/`program_runner.rs`/`vm.rs` (world state ownership; shared `Arc` parts; per-run world copy for threads)
 - Modify: `rill-lang/src/types/ty.rs` (if `Rill` catalog uses `Host { symbol }` — already does)
@@ -325,7 +329,7 @@ git commit -m 'feat(rill-lang): make State# a value, run state builtins through 
   pub enum HostResult<T: Transcendental> { Scalar(f64), Buffer(RegionHandle<T>), Builtin(Box<dyn Builtin<T>>), Opaque(Arc<dyn Any + Send + Sync>) }
   impl<T: Transcendental> ForeignRegistry<T> { pub fn register_fn(...); pub fn register_ctor(...); }
   ```
-  `Capabilities::Pure` entries get `params` only; `Capabilities::Env` entries get `io`/`memory`/state as declared. `forkIO` executes in a child `Vm` with a copied per-thread world (`Arc` shared `StmStore`/handles/sinks), not in a parent `ArenaRef` queue.
+  `Capabilities::Pure` entries get `params` only; `Capabilities::Env` entries get `io`/`memory`/state as declared. Host entries are leaf functions over evaluated arguments (returning values or a first-class `Builtin` value); they never invoke a language closure and there is no callback protocol — applying a returned `Builtin` to a buffer is ordinary `Apply`/machine application. `forkIO` executes in a child `Vm` with a copied per-thread world (`Arc` shared `StmStore`/handles/sinks), not in a parent `ArenaRef` queue.
 
 - [ ] **Step 1: Write failing tests** in `builtin_registry.rs`/`ffi.rs`/`stg_io.rs`:
   - `host_fn_receives_capability_context_and_returns_values`: register a host fn reading `?level` (`params`) and returning a scalar; compile a `foreign` declaration, call with `set_param`; assert result reflects the param and the call is `FuncKind::Builtin { symbol }`.
@@ -342,7 +346,7 @@ Expected: FAIL (host API/registry capabilities absent).
 
 - [ ] **Step 3: Implement host registry/capabilities and world copies; delete the bridge and superseded plumbing**
 
-Implement `HostCall`/`HostResult`/`register_fn`/`register_ctor`; implement `run_host`/`FuncKind::Builtin` dispatch through the registry; convert `register.rs` factories and the `Rill` catalog calls accordingly. Replace `forkIO`'s parent `Vm` queue with child-world execution. Delete `legacy_prim`/`legacy_symbol_op`, `BuiltinSpec`/`Op::CallForeign`/`Op::CreateBuiltin`, `Op::Builtin`/`Op::Effect` remnants, `exec_value_call_builtin` enum dispatch, and any `ValueBuiltinOp`/`ValueEffectOp`/`PrimOp`/`Prim` references. Update docs and register doc status.
+Implement `HostCall`/`HostResult`/`register_fn`/`register_ctor`; implement `run_host`/`FuncKind::Builtin` dispatch through the registry; convert `register.rs` factories and the `Rill` catalog calls accordingly. Host entries are leaf operations over evaluated arguments; they never call language closures and no callback/resume protocol exists. Replace `forkIO`'s parent `Vm` queue with child-world execution. Delete `legacy_prim`/`legacy_symbol_op`, `BuiltinSpec`/`Op::CallForeign`/`Op::CreateBuiltin`, `Op::Builtin`/`Op::Effect` remnants, `exec_value_call_builtin` enum dispatch, and any `ValueBuiltinOp`/`ValueEffectOp`/`PrimOp`/`Prim` references. No new STG instruction or `Prim` variant is added; verify `rg 'Callback|CallbackState|resume_callback' rill-lang/src` is empty. Update docs and register doc status.
 
 - [ ] **Step 4: Run tests + full gate**
 
@@ -370,7 +374,7 @@ git commit -m 'feat(rill-lang): add capability-based host FFI, world copies for 
 - Modify: `rill-lang/src/lower.rs`/tests (remove legacy flat array ops; migrate `array_storage.rs`, `array_immutable.rs`, `ix.rs`, `array_buffer.rs`, `st_array.rs`; buffer bridge over the symbols)
 - Test: existing array suites + `tests/array_hash.rs`
 
-**Interfaces:** Consumes Tasks 1–6 registry/STG/state/host and the array design in `docs/superpowers/plans/2026-12-19-ghc-array-representation.md` Tasks 2–4; produces the eight hidden array registry symbols and Rust-built `Array`/`STArray` shapes. Every hidden array primitive is a registry symbol (no `Prim`/`ValueBuiltinOp`/`ValueEffectOp` additions), `Int#` where GHC uses `Int#`, and `runSTArray` a library wrapper over `runST` + freeze.
+**Interfaces:** Consumes Tasks 1–6 registry/STG/state/host and the array design in `docs/superpowers/plans/2026-12-19-ghc-array-representation.md` Tasks 2–4; produces the eight hidden array registry symbols and Rust-built `Array`/`STArray` shapes. Every hidden array primitive is a registry leaf symbol returning `Value`/`Fault` (no `Prim`/`ValueBuiltinOp`/`ValueEffectOp` additions, no new STG instructions, no callbacks), `Int#` where GHC uses `Int#`, and `runSTArray` a library wrapper over `runST` + freeze. Higher-level array operations that take a user function (`accumArray`/`accum`/`arrayAccum`) are `Data.Array` text over the leaf symbols, not Rust builtins calling closures.
 
 - [ ] **Step 1: Write/adjust RED tests** for array constructor shapes, out-of-range faults, freeze/thaw, buffer bridge, and "no flat array op reachable" as in the array plan.
 - [ ] **Step 2: Implement** the eight registry entries and declarations; rewrite text `Data.Array`/`STArray`; remove flat ops; migrate tests.
@@ -451,9 +455,9 @@ Compare failing-name sets with `comm -13` against the last green gate artifact (
 
 Before deleting `backend/interp.rs`, run every suite that currently exercises it through the STG machine (`eval`/`test_eval`/`ProgramRunner`/`TestRunner`) and fix any missing STG feature — no test may be dropped, ignored or left on the legacy path. Concretely, assert/verify:
   - `ProgramRunner` (`main :: IO t`, captured stdout/stderr, repeated runs/seating, `run_on_stack`), `test_eval`/`compile_eval`, `TestRunner` and `WorldState`/`Vm` keep their observable behavior;
-  - callbacks/continuations (`map`/`filter`/`concatMap`/`modifySTRef`/`atomically`/`orElse`/`runST`/streams), deep folds and wide arrays run on constant native stack;
+  - closure-applying operations (`map`/`filter`/`concatMap`/`modifySTRef`/`atomically`/`orElse`/`runST`/streams) run through frames and language/`Blocks` definitions on constant native stack, with no callback protocol and no synchronous machine re-entry from Rust;
   - `forkIO` child-world copy with shared STM, ST region isolation/escape, arrays/buffers, host FFI and dictionary/typeclass behavior match the old executor on the same fixtures (compare results, not just pass counts);
-  - then delete `rill-lang/src/backend/interp.rs`, `rill-lang/src/backend/stg/translate.rs` (`from_ir`) and the mixed `Ir` (and any legacy-only helpers), run `cargo fmt`, the full release gate + `rill-core`, and confirm `rg 'backend::interp|from_ir|struct Ir\b' rill-lang/src` is empty.
+  - then delete `rill-lang/src/backend/interp.rs`, `rill-lang/src/backend/stg/translate.rs` (`from_ir`) and the mixed `Ir` (and any legacy-only helpers), run `cargo fmt`, the full release gate + `rill-core`, and confirm `rg 'backend::interp|from_ir|struct Ir\b' rill-lang/src` and `rg 'Callback|CallbackState|resume_callback' rill-lang/src` are empty.
 
 - [ ] **Step 6: Commit**
 

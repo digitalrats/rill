@@ -123,10 +123,12 @@ is freed by Rust `Drop` when the handle dies.
   explicit-frame machine as the only executor. Removal is allowed only at
   **full functional parity**: every current operation — `ProgramRunner`
   (`main :: IO t`, console capture, repeated runs), value evaluation
-  (`compile_eval`/`test_eval`, test support), `TestRunner`, callbacks and
-  continuations, deep folds and wide arrays on O(1) native stack, `forkIO`
-  world-copy with shared STM, ST region isolation/escape, arrays/buffers, host
-  FFI and dictionaries/typeclasses — must behave identically on the STG machine.
+  (`compile_eval`/`test_eval`, test support), `TestRunner`, closure-applying
+  operations (`map`/`filter`/`concatMap`/`modifySTRef`/`atomically`/`orElse`/
+  streams) through frames and language definitions, deep folds and wide arrays
+  on O(1) native stack, `forkIO` world-copy with shared STM, ST region
+  isolation/escape, arrays/buffers, host FFI and dictionaries/typeclasses —
+  must behave identically on the STG machine.
   No suite, test or capability may be dropped or left on a legacy-only path.
 
 ## Non-goals
@@ -158,24 +160,23 @@ function):
 ```rust
 pub(crate) struct BuiltinMeta {
     pub symbol: &'static str,
-    pub arity: usize,
     /// Capability class: pure entries receive no env/state access; env entries
-    /// receive the explicit capability context (memory/io/params).
+    /// receive the explicit capability context (memory/io/params/state).
     pub capabilities: Capabilities, // Pure | Env
 }
 
-pub(crate) enum OpOutcome {
+pub(crate) enum OpOutcome { // implemented as `PrimResult`
     Value(ArenaRef),
-    Callback { callee: ArenaRef, arg: Option<ArenaRef>, state: Option<CallbackState> },
-    Force { value: ArenaRef, state: Option<CallbackState> },
     Fault(Fault),
 }
 ```
 
 - Compiler builtins are registered by a single declarative list
   (`builtins! { ... }` or equivalent) that generates both metadata lookup and
-  the generic `invoke(symbol, vm, args) -> Option<OpOutcome>` dispatch. One
-  entry, one place for arity and capabilities; no name enum.
+  the generic `invoke(symbol, vm, args) -> OpOutcome` dispatch. One entry, one
+  place for capabilities; no name enum. Arity is a property of the declared
+  signature (`Decl::Foreign.sig`) and of the fragment's type (`FragmentIr.ty`
+  remaining arrows), never stored in `BuiltinMeta` or in a fragment body.
 - Host entries live in `ForeignRegistry<T>` (`src/ffi.rs`) under the same
   metadata shape and call convention. The unified lookup is:
   1. static compiler builtin table (symbols defined by rill itself);
@@ -184,13 +185,56 @@ pub(crate) enum OpOutcome {
      values or `Builtin` instances.
   There is one `OpOutcome` protocol for both; `FuncKind::Host` and
   `FuncKind::Prim` collapse into one `FuncKind::Builtin { symbol }`.
-- Entries that need to call a language closure return `Callback`; the machine
-  (STG explicit frames or the legacy interpreter's `apply_callable` shim)
-  applies it and resumes the continuation. Entries that need an argument
-  forced return `Force`. `CallbackState` is a runtime-internal continuation
-  value (an enum is fine there; it is never part of AST/IR).
-- The registry is the single source of `arity` and `capabilities`; `demand_mask`
-  and lowering's callable arity read `BuiltinMeta` rather than variant tables.
+- **A registry entry is a leaf operation** over already-evaluated values: it
+  returns a value (possibly a thunk/closure value or a primitive handle) or a
+  fault. It never invokes a language closure synchronously and never resumes a
+  Rust frame later. `OpOutcome`/`PrimResult` therefore has exactly two
+  variants, `Value` and `Fault`; `PrimResult::Callback`/`Force`,
+  `CallbackState`, `resume_callback` and `Cont::Prim` are deleted and must not
+  be reintroduced in any form.
+
+### 1a. How STG enters closures without callbacks
+
+GHC STG has no host callback protocol. Closure-entering operations work in one
+of three ways, and rill's STG machine follows the same model:
+
+1. **Leaf primops.** Primops (`+#`, `newMutVar#`, `readMutVar#`, `writeMutVar#`,
+   `indexArray#`, `writeArray#`, …) operate on unlifted / already-evaluated
+   values and never call a Haskell closure. Everything that applies a user
+   function (`map`, `filter`, `>>=`, `foldr`, `modifySTRef`) is ordinary
+   library code compiled into the program, not an RTS function calling a
+   closure.
+2. **Frame-pushing primops jump instead of calling.** The few primops that must
+   enter a closure (`catch#`, `mask#`, `atomically#`, `runRW#`) do not call it
+   like a C function. They push a continuation frame on the STG stack (an info
+   table / return point), tail-jump into the closure, and the STG return
+   convention pops the top frame and jumps to its continuation code. No host
+   stack frame waits for a result; the RTS state lives in the machine, not on
+   the C stack.
+3. **Unwind signals return to a frame.** `raise#`/`retry#`-style operations
+   propagate through the frame stack to a handler frame (`Fault::Retry`,
+   `Fault::NonExhaustive` are rill's analog).
+
+The rill STG equivalent, with no new STG instruction and no callback:
+
+- A closure-applying operation is expressed either as **language text** (Prelude
+  / `RLC.Internal.ST` / `Data.Array` definitions, which compile to `Blocks`
+  fragments over leaf builtins and ordinary `Apply`/`Case`/`Jump`) or as a
+  **`Blocks` fragment / function-table entry** composed over existing
+  fragments. Examples: `modifySTRef r f = readSTRef r >>= \x -> writeSTRef r (f x)`;
+  `runST` applies the `ST` action with ordinary `Apply` and projects the
+  unboxed pair with ordinary `Case`.
+- If an operation must bracket a closure application (open/close a region,
+  commit a transaction), the continuation lives in the machine's explicit
+  frame stack — a `Cont`/`Frame` whose return target is a fragment or
+  function-table entry — and the transition into the closure is a jump. There
+  is never a Rust builtin holding a host frame while the machine runs.
+- Old-engine "primitives" that are absent from STG are implemented as registry
+  builtin **functions** (leaf ops over evaluated values) or as language/`Blocks`
+  definitions — never as new STG instructions. The machine intrinsic set stays
+  fixed and minimal (see §3).
+- The registry is the single source of `capabilities`; `demand_mask` reads
+  `BuiltinMeta` rather than variant tables.
 
 ### 2. AST: `Decl::Foreign` carries only a symbol
 
@@ -223,42 +267,51 @@ pub enum ForeignBody {
 
 ### 3. IR and STG core: one call, one function table
 
-- `Ir` (legacy) gains a per-program symbol table:
-  `pub struct BuiltinDesc { pub symbol: String, pub arity: usize, pub capabilities: Capabilities }`
-  and `Ir::builtin_table: Vec<BuiltinDesc>` (the old host recipe table
-  `Ir::builtins: Vec<BuiltinSpec>` is renamed/migrated to the host registry in
-  the host-FFI task and removed). A reference to a builtin is
-  `Op::BuiltinValue(u32)` (index into `builtin_table`); invocation is the
-  existing unary `Op::Apply` chain, exactly like any function. The old
-  `Op::Builtin`, `Op::Effect`, `Op::CreateBuiltinCallable` disappear.
+- A BINDING to a builtin is an ordinary closure over a builtin fragment:
+  `FragmentBody::Builtin { symbol }` and its STG counterpart
+  `CoreBody::Builtin { symbol }`. The arity/saturation is read from the
+  declaration (`Decl::Foreign.sig`) and the fragment's own type
+  (`FragmentIr.ty`, remaining arrows) — never stored in the fragment, the
+  registry metadata, or a function table. There is no `Ir::builtin_table`,
+  `BuiltinDesc`, or `Op::BuiltinValue`: lowering emits `Rhs::Closure {
+  fragment: builtin_fragment, captures: [] }` and applies it with the same
+  unary `Op::Apply` chain as any other function. `Op::Builtin`, `Op::Effect`
+  and `Op::CreateBuiltinCallable` disappear. (The old host recipe table
+  `Ir::builtins: Vec<BuiltinSpec>` is migrated to the host registry in the
+  host-FFI task and removed.)
 - `CoreProgram`'s function table is the single operation table:
-  `FuncKind::{ Ctor(CtorKind), Closure { fragment, lazy }, Builtin { symbol } }`
-  (host and compiler entries share `Builtin`; the registry decides where the
-  symbol is found), with `FuncDef { name, arity, kind }`. `CoreBody::Prim` is
-  replaced by `CoreBody::Builtin { symbol, arity }`.
-- Translation maps `Op::BuiltinValue(id)` to a `FuncDef` whose
-  `FuncKind::Builtin { symbol }` and whose arity/meta come from the registry;
-  `Op::Apply` stays an `Apply` intrinsic; constructors are `Ctor` entries;
-  closures are `Closure` entries.
-- First-class builtin values are callables carrying a symbol/id and a partial
-  application environment. The legacy backend's `Value::BuiltinCallable`
-  stores the program builtin id (symbol resolved through `Ir::builtin_table`)
-  instead of `PrimOp`; the STG backend's `Value::StgPrim { func: FuncId, .. }`
-  already points at the function table. Both resolve through the same registry.
-  (Merging the two callable value variants is a follow-up when the legacy
-  interpreter is removed; no op enum exists in either.)
+  `FuncKind::{ Closure { fragment, lazy }, Builtin { symbol } }` (host and
+  compiler entries share `Builtin`; the registry decides where the symbol is
+  found), with `FuncDef { name, arity, kind }`. `CoreBody::Prim` is replaced by
+  `CoreBody::Builtin { symbol }`. The temporary `FuncKind::Prim(Prim)` bridge
+  is deleted with the `Prim` enum.
+- Translation maps `Rhs::Closure` over a builtin fragment to a `FuncDef` whose
+  `FuncKind` is `Closure` (the fragment's body is `CoreBody::Builtin { symbol }`);
+  `Op::Apply` stays an `Apply` intrinsic; closures are `Closure` entries.
+  Saturation in the machine calls `registry::invoke(symbol, ProgramView::Core(prog),
+  vm, args)` when the closure's accumulated argument count reaches the
+  fragment's arrow count.
+- First-class builtin values are ordinary callables carrying a builtin fragment
+  and an accumulated argument record. The legacy backend's
+  `Value::BuiltinCallable` stores the symbol (resolved through the registry)
+  instead of `PrimOp`; the STG backend's `Value::StgPrim` likewise carries the
+  function-table entry. Merging the two callable value variants is a follow-up
+  when the legacy interpreter is removed; no op enum exists in either.
 - Value constructors and literals stay representation-level:
   * `Atom::Lit` carries only unboxed payloads (`Int#`, `Double#`, `Char#`,
     `ByteArray#`); `StringLit`/`IntegerLit` ops are lowered to constructor
     applications over char/bytes literals (a `[Char]` chain or `IS`/`IP`/`IN`).
-  * `LazyCons`/`:` is a `Ctor(CtorKind::LazyCons)`; `Nil` is `Ctor(Nil)`.
+  * `:` and `[]` are ordinary builtin-function fragments whose bodies build
+    `Value::Cons` / `Value::Nil` (no `CtorKind::LazyCons` / dedicated list
+    constructor form); an ADT constructor is a function whose body builds the
+    representation (`Sum`), and newtype construction is identity.
   * Comparison/fault/buffer operations that were `Op` variants are registry
     symbols (`__cmp_eq`, … `__fault`, `__buffer_*`), or machine fault
     intrinsics for non-exhaustive match (`SetError`) and array hole
     (`ArrayHoleFault`), which produce no value.
   * Parameters: `?name` lowers to a registry symbol `__read_param` with the
-    parameter index in the builtin table/key (or an intrinsic read; one of the
-    two, never both).
+    parameter name/index encoded in the symbol or passed as an argument (no
+    intrinsic read).
 - The final machine intrinsic set is:
   `Apply`, `Force`/`Demand`, `Case`/`Jump`/`Halt`, `Project`, `UpdateField`,
   `Unwrap`, `Move`/`Copy`/`Drop`, `BindCell`/`ReadCell`/`WriteCell`, and the two
@@ -347,16 +400,29 @@ The phantom `s` names a state; `State# World` is the world's state.
   operations, `makeInputStream`/`makeOutputStream`) are text/Rust library
   wrappers over these symbols (ordinary functions of `ST`/`IO`/`STM` records);
   they are not lowering special cases and have no `Op::Effect` path.
-- `runST` is a registry builtin with callback support: allocate a fresh region
-  state, build a `State# s` value pointing to it, apply the `ST` body closure
-  to that value through the machine's callback protocol, expect the unboxed
-  pair, take the payload, retag/escape the payload to the enclosing state,
-  release the region state (arena-tagged slots, cells, streams, instances,
-  pages), and return the payload. `runSTArray` is a library wrapper over
-  `runST` + freeze (array plan). `run_io`/`main` is the same for `State#
-  World`: create/obtain the world state, apply the `IO` action, read the pair,
-  discard the final state; the world state is owned by the world/runner and
-  persists across runs.
+- `runST` is a library wrapper over leaf state builtins and ordinary
+  application/case — never a callback:
+  1. a leaf builtin creates a fresh region state and returns its `State# s`
+     value (an opaque region handle); the state is a value, not ambient
+     runtime state;
+  2. applying the `ST` action (which is `State# s -> (# State# s, a #)` after
+     newtype erasure) to that value is ordinary `Apply`;
+  3. reading `(# State# s, a #)` is ordinary `Case`/projection;
+  4. a leaf builtin (or a machine continuation frame at the region boundary)
+     retags/escapes the payload to the enclosing state and releases the region
+     state (arena-tagged slots, cells, streams, instances, pages).
+  This is the GHC `runRW#` shape: entering the closure is a jump/`Apply` with a
+  continuation on the machine's explicit frame stack, not a Rust function
+  waiting for the closure's result. No `PrimResult::Callback`/`CallbackState`
+  exists. `runSTArray` is a library wrapper over `runST` + freeze (array plan).
+  `run_io`/`main` is the same for `State# World`: create/obtain the world state
+  value, apply the `IO` action via ordinary application, project the pair; the
+  world state is owned by the world/runner and persists across runs.
+- Every closure-applying ST/IO/STM/stream operation (`modifySTRef`,
+  `modifyArray`, `atomically`, `orElse`, stream `read`/`write`/`connect`,
+  `makeInputStream`/`makeOutputStream`) is written as language/Rust-built
+  library code over the leaf state builtins and ordinary `Apply`/`Case`/`Jump`
+  (or a `Blocks` fragment), not as a Rust builtin that calls a closure.
 - **No ambient state.** `exec_effect`'s fallback to `heap.region_ids.last()`
   or `WORLD_TOKEN` and `state: Option<ArenaRef>` are removed. A state-taking
   builtin receives its state from its `State#` argument (or, for `__run_st` /
@@ -455,13 +521,14 @@ design plugs in:
 |---|---|
 | `ValueBuiltinOp` (85), `ValueEffectOp` (31) | registry symbols + declared signatures |
 | `ValueBuiltinOp::of_name/arity/all_for_test`, `ValueEffectOp::operand_arity/all_for_test`, `effect_op_of` | `BuiltinMeta` lookup in registry |
-| `PrimOp::{Value, Effect}` and `PrimOp::arity` | builtin id/symbol in callable/function table |
-| `Prim` (131) + `from_builtin`/`from_effect`/`symbol`/`arity` | `FuncKind::Builtin { symbol }` via registry |
-| `Op::{Builtin, Effect, CreateBuiltinCallable, CallForeign, CreateBuiltin}` | `Op::BuiltinValue(id)` + `Op::Apply` (host FFI via registry) |
+| `PrimOp::{Value, Effect}` and `PrimOp::arity` | builtin symbol on the callable / function-table entry |
+| `Prim` (131) + `from_builtin`/`from_effect`/`symbol`/`arity` | `FuncKind::Builtin { symbol }` via registry (no new STG instruction) |
+| `Op::{Builtin, Effect, CreateBuiltinCallable, CallForeign, CreateBuiltin}` | `Op::Apply` over a closure over `FragmentBody::Builtin { symbol }` (host FFI via registry) |
+| `PrimResult::{Callback, Force}`, `CallbackState`, `resume_callback`, `Cont::Prim` | deleted: registry entries are leaves returning `Value`/`Fault`; closure-applying work is language/`Blocks` or machine frames |
 | `ForeignBody::Primitive` | `ForeignBody::Host { symbol }` |
-| `FragmentBody::Builtin { op, .. }` / `CoreBody::Prim { prim, .. }` | `FragmentBody::Builtin { symbol, arity }` / `CoreBody::Builtin { symbol, arity }` |
-| `Prim::RunST/NewStRef/…`, `ValueEffectOp::*` | state-taking registry symbols (`__run_st`, `__new_st_ref`, …) |
-| `exec_effect` state fallback, `finish_st_effect`/`finish_stm`/`finish_io` | unboxed state-passing signatures + library wrappers |
+| `FragmentBody::Builtin { op, .. }` / `CoreBody::Prim { prim, .. }` | `FragmentBody::Builtin { symbol }` / `CoreBody::Builtin { symbol }` |
+| `Prim::RunST/NewStRef/…`, `ValueEffectOp::*` | state-taking leaf registry symbols (`__new_st_ref`, …) + library wrappers |
+| `exec_effect` state fallback, `finish_st_effect`/`finish_stm`/`finish_io` | unboxed state-passing signatures + library wrappers / frames |
 | `value_builtin_from`/`value_builtin_ty_from`/`is_collection_op` | declared `Decl::Foreign` signatures |
 | `Ir::builtins: Vec<BuiltinSpec>` recipes, `Op::CreateBuiltin`, `Op::CallForeign` | host registry entries / `HostResult::Builtin` |
 | legacy flat array ops and `Data.Array` exports of them | eight hidden array symbols + text `Data.Array` |
@@ -479,8 +546,14 @@ remain unboxed payloads only.
 
 - The legacy interpreter (`backend/interp.rs`) and the STG backend both stay
   runnable; every family is migrated to the registry behind the same
-  `BuiltinMeta`/`OpOutcome` contract, and tests run on both paths where they
-  already exist (`test_eval`/`ProgramRunner` and `TestRunner`/STG).
+  `BuiltinMeta`/`PrimResult` contract (`Value`/`Fault` only — no callback
+  protocol), and tests run on both paths where they already exist
+  (`test_eval`/`ProgramRunner` and `TestRunner`/STG).
+- No new STG instructions are added at any point. Existing STG primitives are
+  the fixed minimal set of control/representation intrinsics (§3); an
+  old-engine primitive absent from STG is implemented as a registry builtin
+  function (leaf op) or as a language/`Blocks` definition, never as a new STG
+  instruction or `Prim` variant.
 - During migration a temporary lowering bridge maps an unmigrated primitive
   symbol to its old enum variant (or old STG `Prim`). It is deleted family by
   family; the final state has none.
@@ -504,15 +577,21 @@ remain unboxed payloads only.
 ### 10. Tests
 
 - Registry: metadata lookup for every `Decl::Foreign` primitive symbol in
-  `Compiler`; no duplicate symbol; `invoke` returns `Value`/`Callback`/`Fault`
-  as specified; unknown symbol faults.
+  `Compiler`; no duplicate symbol; `invoke` returns only `Value`/`Fault`;
+  unknown symbol faults; a compile-time/rg check that `Callback`,
+  `CallbackState`, `resume_callback`, `Cont::Prim` do not exist anywhere.
 - AST/IR: a primitive declaration is `ForeignBody::Host { symbol }`; no
   `ValueBuiltinOp`/`ValueEffectOp`/`PrimOp`/`Prim` symbols exist (a compile-time
-  check via removal; targeted tests assert symbol tables contain the expected
-  names and calls go through `BuiltinValue`/`FuncKind::Builtin`).
+  check via removal; targeted tests assert builtin references are closures
+  over `FragmentBody::Builtin { symbol }` and calls go through
+  `FuncKind::Builtin`/`FuncKind::Closure`).
 - Every migrated family has a test running through both the legacy value
   surface and the STG `TestRunner` (arithmetic/show/comparison/conversion,
   collections, arrays/buffers, host FFI/builtin result, ST, IO/streams/STM).
+  Closure-applying operations (`map`/`filter`/`concatMap`/`modifySTRef`/
+  `atomically`/`orElse`/streams/`runST`) are covered on the STG machine and
+  must complete on a small native stack (frames/language definitions, no
+  callback protocol, no synchronous machine re-entry from Rust).
 - State: nesting/escape/region isolation tests modified intentionally where
   representation (`State#`/unboxed pair) changes diagnostics; runtime behavior
   unchanged; a test asserts there is no ambient fallback (an effect builtin
@@ -569,3 +648,17 @@ remain unboxed payloads only.
    becomes the sole executor, and this is accepted only once all existing
    functionality and tests run identically through it (no dropped tests, no
    legacy-only paths, no functionality regression).
+10. **No callbacks; STG enters closures by jumps and frames.** `Callback`,
+    `CallbackState` and any resume protocol are consequences of a wrong
+    architecture and do not exist in any form. As in GHC STG, registry entries
+    are leaf operations over evaluated values (`Value`/`Fault`); operations
+    that apply a language closure are ordinary language/`Blocks` definitions
+    over leaf builtins, or a machine transition that pushes a continuation
+    frame and jumps into the closure (return convention jumps to the frame's
+    continuation, never back into a suspended Rust call). `retry`/faults
+    unwind through the same frame stack.
+11. **No new STG primitives; missing old-engine primitives are builtin
+    functions.** Existing STG intrinsics are already at or above the minimal
+    set; new instructions/`Prim` variants are not added. Every old-engine
+    "primitive" not present in STG is implemented as a registry builtin
+    function (leaf operation) or as language/`Blocks` code.
