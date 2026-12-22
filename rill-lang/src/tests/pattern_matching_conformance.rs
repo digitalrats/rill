@@ -95,9 +95,8 @@ fn equations_keep_source_order_and_do_not_force_earlier_variables() {
 #[test]
 fn case_var_and_wild_do_not_force_the_scrutinee() {
     // §3.17.2: var and wildcard match without evaluating their scrutinee.
-    assert_float(r#"case (error "boom") of { x -> 1.0 }"#, "", 1.0);
-    assert_float(r#"case (error "boom") of { _ -> 1.0 }"#, "", 1.0);
-    assert_float(r#"case (error "boom") of { x -> 1.0 }"#, "", 1.0);
+    assert_float("", r#"case (error "boom") of { x -> 1.0 }"#, 1.0);
+    assert_float("", r#"case (error "boom") of { _ -> 1.0 }"#, 1.0);
 }
 
 #[test]
@@ -105,19 +104,19 @@ fn newtype_patterns_are_a_coercion_not_a_tag_test() {
     // §3.17.2: matching `N pat` against `N v` matches `pat` against `v`; it
     // adds no strictness of its own.
     assert_float(
-        r#"newtype N = N Double; case (error "boom") of { N x -> 5.0 }"#,
-        "",
+        r#"newtype N = N Double;"#,
+        r#"case (error "boom") of { N x -> 5.0 }"#,
         5.0,
     );
     assert_float(
-        r#"newtype N = N (Maybe Double); case (N (Just 3.0)) of { N (Just x) -> x; _ -> 0.0 }"#,
-        "",
+        r#"newtype N = N (Maybe Double);"#,
+        r#"case (N (Just 3.0)) of { N (Just x) -> x; _ -> 0.0 }"#,
         3.0,
     );
     // The inner refutable pattern still forces to WHNF.
     assert_faults(
-        r#"newtype N = N (Maybe Double); case (error "boom") of { N (Just x) -> 1.0; _ -> 0.0 }"#,
-        "",
+        r#"newtype N = N (Maybe Double);"#,
+        r#"case (error "boom") of { N (Just x) -> 1.0; _ -> 0.0 }"#,
     );
 }
 
@@ -151,7 +150,7 @@ fn nested_literal_patterns_work_inside_constructors() {
     assert_float(decls, "f (Just 2.0)", 1.0);
     assert_float(decls, "f (Just 3.0)", 0.0);
     assert_float(decls, "f Nothing", 0.0);
-    assert_float("case (Just 2.0) of { Just 2.0 -> 1.0; _ -> 0.0 }", "", 1.0);
+    assert_float("", "case (Just 2.0) of { Just 2.0 -> 1.0; _ -> 0.0 }", 1.0);
 }
 
 #[test]
@@ -164,8 +163,8 @@ fn char_and_string_literal_patterns_match_through_eq() {
     assert_float(st, r#"f "ac""#, 0.0);
     assert_float(st, r#"f "a""#, 0.0);
     assert_float(
-        r#"case (Just "ab") of { Just "ab" -> 1.0; _ -> 0.0 }"#,
         "",
+        r#"case (Just "ab") of { Just "ab" -> 1.0; _ -> 0.0 }"#,
         1.0,
     );
 }
@@ -179,7 +178,7 @@ fn negative_literal_patterns_are_literals() {
     let frac = "g (-1.5) = 1.0; g _ = 0.0;";
     assert_float(frac, "g (-1.5)", 1.0);
     assert_float(frac, "g 1.5", 0.0);
-    assert_float("case (-2) of { -2 -> 1.0; _ -> 0.0 }", "", 1.0);
+    assert_float("", "case (-2) of { -2 -> 1.0; _ -> 0.0 }", 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -188,31 +187,17 @@ fn negative_literal_patterns_are_literals() {
 
 #[test]
 fn as_pattern_binds_the_whole_value() {
+    // GHC 9.10.3: `dupHead [1,2]` is `[1,1,2]` (`x : all` where `all` is the
+    // whole list), so `head (tail ...)` is `1`, not `2`.
     let decls = "dupHead [] = []; dupHead all@(x : _) = x : all;";
     assert_float(decls, "head (dupHead [1.0, 2.0])", 1.0);
-    assert_float(decls, "head (tail (dupHead [1.0, 2.0]))", 2.0);
+    assert_float(decls, "head (tail (dupHead [1.0, 2.0]))", 1.0);
     // `x@y` where both are variables: both bind the same value.
     assert_float("f a@b = a + b;", "f 3.0", 6.0);
-    // Nested as-patterns at several levels.
-    let nested = "f pair@(xs@(x : _), ys) = x + head ys;";
-    assert_float(
-        "data Pair2 = P2 (Tuple2 [Double] [Double]);\n\
-         "
-        .replace("", "")
-        .as_str(),
-        "",
-        0.0,
-    );
-    let nested_pair = "f (Pair2 pair@(xs@(x : _), ys)) = x + head ys;\n\
-                       data Pair2 = Pair2 (Tuple2 [Double] [Double]);";
-    // Use the tuple directly as a function argument pattern.
-    let _ = nested_pair;
-    assert_float(
-        "id2 p = p; f (xs@(x : _), ys) = x + head ys;",
-        "f ((xs, ys)) where",
-        0.0,
-    );
-    let _ = (decls, nested);
+    // Nested as-patterns at several levels (the tuple's own pattern).
+    let nested = "f pair@(xs@(x : _), ys) = x + head ys + head (fst pair);";
+    assert_float(nested, "f ([1.0, 2.0], [3.0, 4.0])", 5.0);
+    let _ = decls;
 }
 
 #[test]
@@ -226,15 +211,18 @@ fn as_pattern_nested_example() {
 #[test]
 fn as_pattern_strictness_is_the_inner_patterns() {
     // `all@(x:_)` forces like `(x:_)`.
-    assert_faults(r#"f all@(x : _) = x; f [] = 0.0; f (error "boom")"#, "");
+    assert_faults(r#"f all@(x : _) = x; f [] = 0.0;"#, r#"f (error "boom")"#);
     // `all@(~(x:_))` is irrefutable like its inner pattern.
     assert_float(
-        r#"f all@(~(x : _)) = 1.0; f [] = 0.0; f (error "boom")"#,
-        "",
+        r#"f all@(~(x : _)) = 1.0; f [] = 0.0;"#,
+        r#"f (error "boom")"#,
         1.0,
     );
     // Using x inside the irrefutable inner pattern forces the deferred match.
-    assert_faults(r#"f all@(~(x : _)) = x; f [] = 0.0; f (error "boom")"#, "");
+    assert_faults(
+        r#"f all@(~(x : _)) = x; f [] = 0.0;"#,
+        r#"f (error "boom")"#,
+    );
 }
 
 #[test]
@@ -255,12 +243,12 @@ fn as_pattern_requires_no_whitespace_around_at() {
 
 #[test]
 fn irrefutable_patterns_are_lazy_until_a_bound_variable_is_used() {
-    assert_float(r#"case (error "boom") of { ~(Just x) -> 1.0 }"#, "", 1.0);
-    assert_float("case Nothing of { ~(Just x) -> 1.0 }", "", 1.0);
-    assert_faults("case Nothing of { ~(Just x) -> x }", "");
-    assert_float(r#"(\(~(x, y) -> 5.0)) (error "boom")"#, "", 5.0);
-    assert_float(r#"f ~(x, y) = 5.0; f (error "boom")"#, "", 5.0);
-    assert_float("case Just (1.0, 2.0) of { ~(Just (x, y)) -> x }", "", 1.0);
+    assert_float("", r#"case (error "boom") of { ~(Just x) -> 1.0 }"#, 1.0);
+    assert_float("", "case Nothing of { ~(Just x) -> 1.0 }", 1.0);
+    assert_faults("", "case Nothing of { ~(Just x) -> x }");
+    assert_float("", r#"(\(~(x, y) -> 5.0)) (error "boom")"#, 5.0);
+    assert_float(r#"f ~(x, y) = 5.0;"#, r#"f (error "boom")"#, 5.0);
+    assert_float("", "case Just (1.0, 2.0) of { ~(Just (x, y)) -> x }", 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -424,25 +412,25 @@ fn where_on_case_alternatives_and_guarded_equations() {
 #[test]
 fn do_pattern_binds_translate_through_fail() {
     let ok = "case (do { Just x <- Just 3.0; return x }) of { Just v -> v; Nothing -> 0.0 }";
-    assert_float(ok, "", 3.0);
+    assert_float("", ok, 3.0);
     let fail = "case (do { Just x <- (Nothing :: Maybe Double); return x }) of { Just v -> v; Nothing -> 9.0 }";
-    assert_float(fail, "", 9.0);
+    assert_float("", fail, 9.0);
     let tup = "case (do { (a, b) <- Just (1.0, 2.0); return (a + b) }) of { Just v -> v; Nothing -> 0.0 }";
-    assert_float(tup, "", 3.0);
+    assert_float("", tup, 3.0);
     let list = "do { Just x <- [Just 1.0, Nothing, Just 2.0]; return x }";
     assert_float_list("", list, &[1.0, 2.0]);
 }
 
 #[test]
 fn pattern_bindings_are_lazy_and_see_the_enclosing_scope() {
-    assert_float("let (a, b) = (1.0, error \"boom\") in a", "", 1.0);
-    assert_float("let (a, b) = (error \"boom\", 1.0) in b", "", 1.0);
-    assert_float("let (a, b) = error \"boom\" in 5.0", "", 5.0);
+    assert_float("", "let (a, b) = (1.0, error \"boom\") in a", 1.0);
+    assert_float("", "let (a, b) = (error \"boom\", 1.0) in b", 1.0);
+    assert_float("", "let (a, b) = error \"boom\" in 5.0", 5.0);
     assert_float("f x = a + b where (a, b) = (x, 1.0);", "f 3.0", 4.0);
     assert_float("f x = let (a, b) = (x, 1.0) in a + b;", "f 3.0", 4.0);
     assert_float("(a, b) = (1.0, 2.0); probe = a + b;", "probe", 3.0);
-    assert_float("let Just x = Just 3.0 in x", "", 3.0);
-    assert_faults("let Just x = Nothing in x", "");
+    assert_float("", "let Just x = Just 3.0 in x", 3.0);
+    assert_faults("", "let Just x = Nothing in x");
 }
 
 #[test]
@@ -463,7 +451,7 @@ fn list_comprehensions_translate_per_the_report() {
 
 #[test]
 fn undefined_is_the_prelude_bottom() {
-    assert_float("case undefined of { x -> 1.0 }", "", 1.0);
+    assert_float("", "case undefined of { x -> 1.0 }", 1.0);
     assert_faults("", "(undefined :: Double)");
 }
 

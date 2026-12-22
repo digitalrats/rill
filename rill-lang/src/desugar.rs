@@ -756,8 +756,10 @@ fn is_variable_pattern(p: &Pattern) -> bool {
     match p {
         Pattern::Wild | Pattern::Var(_) => true,
         Pattern::Bang(inner) => is_variable_pattern(inner),
-        Pattern::As(_, inner) => is_variable_pattern(inner),
-        Pattern::Irrefutable(inner) => is_variable_pattern(inner),
+        // An as-pattern `a@b` binds `a` IN ADDITION to the inner pattern, and
+        // an irrefutable pattern `~p` still needs the match machinery to defer
+        // its bindings — neither is the "binds nothing but the position" case
+        // the fast path handles.
         _ => false,
     }
 }
