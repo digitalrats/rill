@@ -419,12 +419,68 @@ fn desugar_equations(
         }
     }
 
-    // The formal parameters. A variable-only argument keeps the user's own name
-    // (a guard reads it: `f x | x > 0.0 = …`); any other argument gets a fresh
-    // `$`-prefixed name, which no source identifier can spell, and the arm's
-    // own pattern binds whatever the user wrote.
-    let params = variable_params_or_fresh(&equations[0].patterns, arity, span)?;
-    let body = equation_chain(equations, &params, 0, module)?;
+    // Haskell 2010 §4.4.3.1's Translation: the group becomes ONE `case` over
+    // the argument tuple, with one arm per equation in SOURCE ORDER. A
+    // variable pattern in an arm matches whatever is in its position, so the
+    // arm order is what makes `f x = 1; f 0 = 2` answer 1 for every input —
+    // reordering the arms (as the old pattern-position chain did) changed the
+    // meaning.
+    //
+    // The formal parameters are fresh `$`-prefixed names (no source identifier
+    // can spell them); each arm's own pattern binds the names the user wrote.
+    let params: Vec<Param> = (0..arity)
+        .map(|i| Param {
+            name: format!("$arg{i}"),
+            span,
+            bang: false,
+        })
+        .collect();
+    let scrutinee = match params.len() {
+        0 => Expr::Void(span),
+        1 => Expr::Ref(params[0].name.clone(), module, span),
+        k => Expr::Ctor {
+            ctor: crate::types::ty::tuple_ctor_name(k),
+            fields: params
+                .iter()
+                .map(|p| (None, Expr::Ref(p.name.clone(), module, span)))
+                .collect(),
+            owner: module,
+            span,
+        },
+    };
+    let mut arms: Vec<MatchArm> = Vec::with_capacity(equations.len());
+    for eq in equations {
+        let pattern = match eq.patterns.len() {
+            0 => Pattern::Wild,
+            1 => eq.patterns[0].clone(),
+            k => Pattern::Ctor(crate::types::ty::tuple_ctor_name(k), 0, eq.patterns.clone()),
+        };
+        let mut guards: Vec<(Option<Expr>, Expr)> = Vec::with_capacity(eq.guards.len());
+        for (g, body) in &eq.guards {
+            // The equation's `where` scopes over its whole match — its guards
+            // AND its bodies (Haskell 2010 §4.4.3.1).
+            let guard = match g {
+                Some(g) => Some(wrap_equation_where(
+                    eq,
+                    desugar_expr(g.clone(), module)?,
+                    module,
+                )?),
+                None => None,
+            };
+            let body = wrap_equation_where(eq, desugar_expr(body.clone(), module)?, module)?;
+            guards.push((guard, body));
+        }
+        arms.push(MatchArm {
+            pattern,
+            guards,
+            span: eq.span,
+        });
+    }
+    let body = Expr::Match {
+        scrutinee: Box::new(scrutinee),
+        arms,
+        span,
+    };
     Ok(curried_eval_def(name, params, body, sig, span, module))
 }
 

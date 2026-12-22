@@ -9660,10 +9660,34 @@ fn bind_pattern(
             }
             Ok(())
         }
-        Pattern::IntegerLit(_) | Pattern::FractionalLit(..) => Err(CompileError::Type {
-            msg: "literal pattern requires a scalar scrutinee".into(),
-            span: arm_span,
-        }),
+        Pattern::IntegerLit(_) => {
+            // A literal pattern nested inside a tuple/constructor: its type is
+            // the `Num` scalar the component already carries, or `Int` when
+            // still open (Haskell 2010 §3.17/§6.4.1). Do not force a conflict
+            // with a concrete component.
+            let resolved = ctx.subst.resolve_value(vty);
+            if ctx.env.is_int_ty(&resolved)
+                || ctx.env.is_double_ty(&resolved)
+                || ctx.env.is_integer_ty(&resolved)
+            {
+                Ok(())
+            } else {
+                unify_value(
+                    &ctx.env,
+                    vty,
+                    &ValueTy::int_ty(&ctx.env),
+                    &mut ctx.subst,
+                    arm_span,
+                )
+            }
+        }
+        Pattern::FractionalLit(..) => unify_value(
+            &ctx.env,
+            vty,
+            &ValueTy::double_ty(&ctx.env),
+            &mut ctx.subst,
+            arm_span,
+        ),
         Pattern::Lit(lit) => {
             // A primitive-literal pattern (`'a'` is `C# 'a'#`, so the inner
             // pattern sits against the unlifted payload `Char#`): the scrutinee

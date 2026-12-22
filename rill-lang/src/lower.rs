@@ -3344,10 +3344,37 @@ impl<'a> Lowerer<'a> {
                     }
                     None => None,
                 });
-                let (scrutinee_reg, scrutinee_vty) = match &scrutinee_expected {
+                let (scrutinee_reg, mut scrutinee_vty) = match &scrutinee_expected {
                     Some(se) => self.lower_lazy_arg_with_ty(scrutinee, Some(se))?,
                     None => self.lower_lazy_arg_with_ty(scrutinee, None)?,
                 };
+                // THE SCRUTINEE'S TYPE ARGUMENTS COME FROM INFERENCE when the
+                // lowered value carries none.
+                //
+                // A nullary constructor (`Nothing`) lowers as `Maybe` with NO
+                // arguments, while inference recorded `Maybe Double` for the
+                // very same span (it unified the arm's `Just x` payload with
+                // the guard's `x > 2.0` and defaulted the variable). Binding
+                // the arm's payload from the argument-less lowered type left
+                // `x` as the declaration's placeholder `Var(1)`, so the guard
+                // reported "cannot resolve method `>` of `Ord`" even though
+                // the recorded type was concrete. The record is the checker's
+                // answer for this expression and outranks a reconstruction.
+                if let Some(recorded) =
+                    self.value_ty_at((scrutinee.span().start, scrutinee.span().end))
+                {
+                    let same_head = match (&scrutinee_vty, &recorded) {
+                        (ValueTy::Con(a, _, _), ValueTy::Con(b, _, _)) => a == b,
+                        _ => false,
+                    };
+                    let lowered_has_args =
+                        matches!(&scrutinee_vty, ValueTy::Con(_, _, a) if !a.is_empty());
+                    let recorded_has_args =
+                        matches!(&recorded, ValueTy::Con(_, _, a) if !a.is_empty());
+                    if same_head && !lowered_has_args && recorded_has_args {
+                        scrutinee_vty = recorded;
+                    }
+                }
                 // A NEWTYPE match is IRREFUTABLE: the type has exactly one
                 // constructor and that constructor has NO runtime node (GHC
                 // 9.10.3 compiles `case b of { B x -> e }` to `let x = b in e`,
