@@ -361,7 +361,31 @@ git commit -m 'feat(rill-lang): add capability-based host FFI, world copies for 
 
 ---
 
-### Task 7: Separate the executable program from the compilation context; retire the legacy `Ir`
+### Task 7: Arrays over the registry
+
+**Files:**
+- Modify: `rill-lang/src/types/compiler.rs` (`Decl::Data` shapes for `Array`/`STArray` with `Array#`/`MutableArray#` fields; eight hidden array primitive declarations with `Int#`/`State#`/`Array#`/`(# ... #)` signatures)
+- Modify: `rill-lang/src/types/ty.rs` (`Data.Array`/`RLC.Internal.ST` text over the symbols; remove flat array exports)
+- Modify: `rill-lang/src/backend/registry.rs` (eight array entries: `__new_array`, `__read_array`, `__write_array`, `__index_array`, `__unsafe_freeze_array`, `__unsafe_thaw_array`, `__sizeof_array`, `__sizeof_mutable_array`)
+- Modify: `rill-lang/src/lower.rs`/tests (remove legacy flat array ops; migrate `array_storage.rs`, `array_immutable.rs`, `ix.rs`, `array_buffer.rs`, `st_array.rs`; buffer bridge over the symbols)
+- Test: existing array suites + `tests/array_hash.rs`
+
+**Interfaces:** Consumes Tasks 1–6 registry/STG/state/host and the array design in `docs/superpowers/plans/2026-12-19-ghc-array-representation.md` Tasks 2–4; produces the eight hidden array registry symbols and Rust-built `Array`/`STArray` shapes. Every hidden array primitive is a registry symbol (no `Prim`/`ValueBuiltinOp`/`ValueEffectOp` additions), `Int#` where GHC uses `Int#`, and `runSTArray` a library wrapper over `runST` + freeze.
+
+- [ ] **Step 1: Write/adjust RED tests** for array constructor shapes, out-of-range faults, freeze/thaw, buffer bridge, and "no flat array op reachable" as in the array plan.
+- [ ] **Step 2: Implement** the eight registry entries and declarations; rewrite text `Data.Array`/`STArray`; remove flat ops; migrate tests.
+- [ ] **Step 3: Run array suites + full gate + `rill-core`; compare failing-name sets via `comm -13`; `cargo fmt`.**
+- [ ] **Step 4: Commit**
+
+```bash
+cargo fmt
+git add rill-lang/src rill-lang/src/tests
+git commit -m 'feat(rill-lang): implement GHC-shape arrays over the builtin symbol registry'
+```
+
+---
+
+### Task 8: Separate the executable program from the compilation context; retire the legacy `Ir`
 
 **Files:**
 - Create: `rill-lang/src/artifact.rs` (or `compile_meta.rs`) — `CompiledModule { code: CoreProgram, meta: CompileMeta }` and `CompileMeta`
@@ -376,7 +400,7 @@ git commit -m 'feat(rill-lang): add capability-based host FFI, world copies for 
 - Test: `rill-lang/src/tests/artifact.rs` (new), `tests/dictionaries.rs`, `tests/od68_derived_context.rs`, `tests/numeric_tracks.rs`, `tests/typeclass.rs`
 
 **Interfaces:**
-- Consumes: Tasks 1–6 registry, STG core, state values, and host capabilities.
+- Consumes: Tasks 1–7 registry, STG core, state values, host capabilities, and the array symbols.
 - Produces:
   ```rust
   pub struct CompiledModule {
@@ -437,30 +461,6 @@ Before deleting `backend/interp.rs`, run every suite that currently exercises it
 cargo fmt
 git add rill-lang/src/artifact.rs rill-lang/src/ir.rs rill-lang/src/backend rill-lang/src/dicts.rs rill-lang/src/arena.rs rill-lang/src/prelude.rs rill-lang/src/lower.rs rill-lang/src/lib.rs rill-lang/src/program_runner.rs rill-lang/src/program.rs rill-lang/src/vm.rs rill-lang/src/test_runner.rs rill-lang/src/tests docs/superpowers
 git commit -m 'refactor(rill-lang): separate executable core program from compile metadata and retire legacy Ir'
-```
-
----
-
-### Task 8 (optional follow-up, for the array plan): Arrays over the registry
-
-**Files:**
-- Modify: `rill-lang/src/types/compiler.rs` (`Decl::Data` shapes for `Array`/`STArray` with `Array#`/`MutableArray#` fields; eight hidden array primitive declarations with `Int#`/`State#`/`Array#`/`(# ... #)` signatures)
-- Modify: `rill-lang/src/types/ty.rs` (`Data.Array`/`RLC.Internal.ST` text over the symbols; remove flat array exports)
-- Modify: `rill-lang/src/backend/registry.rs` (eight array entries: `__new_array`, `__read_array`, `__write_array`, `__index_array`, `__unsafe_freeze_array`, `__unsafe_thaw_array`, `__sizeof_array`, `__sizeof_mutable_array`)
-- Modify: `rill-lang/src/lower.rs`/tests (remove legacy flat array ops; migrate `array_storage.rs`, `array_immutable.rs`, `ix.rs`, `array_buffer.rs`, `st_array.rs`; buffer bridge over the symbols)
-- Test: existing array suites + `tests/array_hash.rs`
-
-**Interfaces:** as in `docs/superpowers/plans/2026-12-19-ghc-array-representation.md` Tasks 2–4, with every hidden array primitive being a registry symbol (no `Prim`/`ValueBuiltinOp`/`ValueEffectOp` additions), `Int#` where GHC uses `Int#`, and `runSTArray` a library wrapper over `runST` + freeze.
-
-- [ ] **Step 1: Write/adjust RED tests** for array constructor shapes, out-of-range faults, freeze/thaw, buffer bridge, and "no flat array op reachable" as in the array plan.
-- [ ] **Step 2: Implement** the eight registry entries and declarations; rewrite text `Data.Array`/`STArray`; remove flat ops; migrate tests.
-- [ ] **Step 3: Run array suites + full gate + `rill-core`; compare failing-name sets via `comm -13`; `cargo fmt`.**
-- [ ] **Step 4: Commit**
-
-```bash
-cargo fmt
-git add rill-lang/src rill-lang/src/tests
-git commit -m 'feat(rill-lang): implement GHC-shape arrays over the builtin symbol registry'
 ```
 
 ---

@@ -133,10 +133,10 @@ is freed by Rust `Drop` when the handle dies.
 
 - No change to Haskell 2010 conformance, rank-N polymorphism, lexer/parser
   rules (`#` stays rejected in source text; no `#` names in text modules).
-- No switch of `ProgramRunner`/`test_eval` to the STG backend until Tasks 1–6
+- No switch of `ProgramRunner`/`test_eval` to the STG backend until Tasks 1–7
   reach parity; the legacy interpreter stays as a second executor during
   migration, but it uses the same symbol registry, so the switch is mechanical
-  and no op enum survives. Task 7 then makes the STG machine the only
+  and no op enum survives. Task 8 then makes the STG machine the only
   executor, separates `CoreProgram` (code) from `CompileMeta` (compile
   context), and deletes legacy `Ir`/`backend/interp.rs`.
 - No real OS-thread scheduler; fork/thread work here is limited to the data
@@ -487,7 +487,7 @@ remain unboxed payloads only.
 - `runSTArray` lowering keeps its effect arm only until the array task
   replaces it with the library wrapper; its inference path is already general
   rank-N.
-- After parity (Tasks 1–6), Task 7 separates the executable `CoreProgram` from
+- After parity (Tasks 1–7), Task 8 separates the executable `CoreProgram` from
   `CompileMeta`, switches `ProgramRunner`/`seat`/`test_eval` to the STG
   machine, and deletes legacy `Ir`/`backend/interp.rs`/`translate.rs`.
 - **Removal criterion (blocking):** the legacy interpreter is deleted only
