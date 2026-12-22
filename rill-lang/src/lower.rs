@@ -3649,9 +3649,10 @@ impl<'a> Lowerer<'a> {
                 // A guarded arm can fail its guard at runtime, so the static
                 // fast path (compile-time ctor selection) is only sound for
                 // guard-free matches.
-                let has_guards = arms
-                    .iter()
-                    .any(|a| a.guards.len() > 1 || !matches!(a.guards.first(), Some((None, _))));
+                let has_guards = arms.iter().any(|a| {
+                    a.guards.len() > 1
+                        || !matches!(a.guards.first(), Some((gs, _)) if gs.is_empty())
+                });
                 // Static fast path (guard-free, statically-known ctor): lower
                 // ONLY the matching arm — preserves exact-capacity behavior.
                 if !has_guards {
@@ -7312,70 +7313,9 @@ impl<'a> Lowerer<'a> {
                 // function's body may reference a sibling VALUE binding and vice
                 // versa; installing the whole group keeps that resolution working
                 // inside the nested fragment compiles.
-                let saved = self.decls.clone();
-                let mut bound = HashSet::new();
-                for d in decls {
-                    bound.insert(d.name().to_string());
-                    self.decls.insert(d.name().to_string(), d.clone());
-                }
-                let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
-                for d in decls.iter().filter(|d| !is_local_function(d)) {
-                    // A thunk's fragment starts with an EMPTY frame, so every
-                    // enclosing binding its body mentions must be CAPTURED —
-                    // including this fragment's own parameters (`\s -> let p = …
-                    // in …` captures `s`). An EAGER binding needs no capture: it
-                    // lowers in the enclosing scope.
-                    let reg_ty = if self.policy.lazy_calls {
-                        let e = d.body();
-                        let free = self.free_vars(e, &bound);
-                        let (fragment_id, ret_ty) = self.lower_fragment(
-                            &[],
-                            e,
-                            &free,
-                            &self.capture_tys(&free),
-                            &[],
-                            None,
-                            *span,
-                        )?;
-                        let (env_fields, _self_cell) =
-                            self.emit_env_snapshot(&free, *span, None)?;
-                        let x_reg = self.fresh_value_reg();
-                        self.emit_value(Stmt::Let {
-                            dst: Some(x_reg),
-                            rhs: Rhs::Closure {
-                                fragment: fragment_id as u32,
-                                captures: env_fields.iter().map(|r| Atom::Reg(*r)).collect(),
-                                lazy: true,
-                            },
-                        });
-                        (x_reg, ret_ty)
-                    } else {
-                        // Eager: the value is computed once, here.
-                        self.lower_value(d.body())?
-                    };
-                    let (reg, ty) = reg_ty;
-                    // A bang binding (`let !x = e`) forces WHNF at the binding
-                    // point; the name then reads the forced value. Binding once
-                    // already makes the RHS run once — the force is about WHEN.
-                    let reg = if d.is_bang() {
-                        let forced = self.fresh_value_reg();
-                        self.emit_value(Stmt::Let {
-                            dst: Some(forced),
-                            rhs: Rhs::Prim {
-                                op: Op::Demand,
-                                args: vec![Atom::Reg(reg)],
-                            },
-                        });
-                        forced
-                    } else {
-                        reg
-                    };
-                    scope.insert(d.name().to_string(), (Local::Reg(reg), ty));
-                }
-                self.value_locals.push(scope);
+                let saved_decls = self.push_let_scope(decls, *span)?;
                 let res = self.lower_value_expected(body, expected);
-                self.value_locals.pop();
-                self.decls = saved;
+                self.pop_let_scope(saved_decls);
                 res
             }
             Expr::ActorParam {
@@ -13809,11 +13749,33 @@ impl<'a> Lowerer<'a> {
                     for v in crate::reduce::pattern_vars(&arm.pattern) {
                         inner.insert(v);
                     }
-                    for (g, b) in &arm.guards {
-                        if let Some(g) = g {
-                            self.free_vars_impl(g, &inner, out, seen);
+                    for (gs, b) in &arm.guards {
+                        let mut ginner = inner.clone();
+                        for g in gs {
+                            match g {
+                                crate::ast::Guard::Bool(e) | crate::ast::Guard::Pat(_, e) => {
+                                    self.free_vars_impl(e, &ginner, out, seen);
+                                }
+                                crate::ast::Guard::Let(ds) => {
+                                    for d in ds {
+                                        if !d.is_type_declaration() {
+                                            ginner.insert(d.name().to_string());
+                                        }
+                                    }
+                                    for d in ds {
+                                        if !d.is_type_declaration() {
+                                            self.free_vars_impl(d.body(), &ginner, out, seen);
+                                        }
+                                    }
+                                }
+                            }
+                            if let crate::ast::Guard::Pat(p, _) = g {
+                                for v in crate::reduce::pattern_vars(p) {
+                                    ginner.insert(v);
+                                }
+                            }
                         }
-                        self.free_vars_impl(b, &inner, out, seen);
+                        self.free_vars_impl(b, &ginner, out, seen);
                     }
                 }
             }
@@ -16264,7 +16226,7 @@ impl<'a> Lowerer<'a> {
                 scrutinee: Box::new(scrut_ref),
                 arms: vec![MatchArm {
                     pattern: pattern.clone(),
-                    guards: vec![(None, Expr::Ref(var.clone(), self.module, span))],
+                    guards: vec![(Vec::new(), Expr::Ref(var.clone(), self.module, span))],
                     span,
                 }],
                 span,
@@ -16400,10 +16362,10 @@ impl<'a> Lowerer<'a> {
     /// shortcut.
     fn irrefutable_newtype_arm(&self, arms: &[MatchArm]) -> Option<(String, Pattern)> {
         let [arm] = arms else { return None };
-        let [(guard, _)] = &arm.guards[..] else {
+        let [(gs, _)] = &arm.guards[..] else {
             return None;
         };
-        if guard.is_some() {
+        if !gs.is_empty() {
             return None;
         }
         match arm.pattern.strip_bang() {
@@ -16507,90 +16469,83 @@ impl<'a> Lowerer<'a> {
     /// `Fallthrough(join)`; a failing guard falls through to the next
     /// alternative (or `else_t` after the last). Returns the first
     /// alternative's body type.
-    fn lower_match_guards_and_body(
+    /// Install a `let`/`let`-guard binding group into the current lowering
+    /// scope: value bindings are lowered into a newly pushed local scope,
+    /// local function bindings are installed into `self.decls`. Returns the
+    /// saved declaration table so [`Self::pop_let_scope`] can restore it.
+    fn push_let_scope(
         &mut self,
-        arm: &MatchArm,
-        out: &usize,
-        join: usize,
-        else_t: usize,
-        expected: Option<&ValueTy>,
-    ) -> Result<ValueTy, CompileError> {
-        let mut first_ty: Option<ValueTy> = None;
-        let m = arm.guards.len();
-        for (idx, (g, body)) in arm.guards.iter().enumerate() {
-            let next = if idx + 1 < m {
-                self.new_value_block()
-            } else {
-                else_t
-            };
-            let Some(g) = g else {
-                // Bare `pattern -> body`: no guard to test. The body carries the
-                // MATCH's expected type, exactly as an `if` branch does: an arm
-                // body that is an integer literal takes its representation from
-                // there (`f :: Integer -> Integer; f p = case p of { 2 -> 5; _ ->
-                // p }`), instead of defaulting to `Int` and disagreeing with the
-                // other arm's `Integer`.
-                let (body_reg, body_ty) = match expected {
-                    Some(exp) => self.lower_value_expected(body, Some(exp))?,
-                    None => self.lower_value(body)?,
-                };
+        decls: &[Decl],
+        span: Span,
+    ) -> Result<HashMap<String, Decl>, CompileError> {
+        let saved = self.decls.clone();
+        let mut bound = HashSet::new();
+        for d in decls {
+            bound.insert(d.name().to_string());
+            self.decls.insert(d.name().to_string(), d.clone());
+        }
+        let mut scope: HashMap<String, (Local, ValueTy)> = HashMap::new();
+        for d in decls.iter().filter(|d| !is_local_function(d)) {
+            let reg_ty = if self.policy.lazy_calls {
+                let e = d.body();
+                let free = self.free_vars(e, &bound);
+                let (fragment_id, ret_ty) =
+                    self.lower_fragment(&[], e, &free, &self.capture_tys(&free), &[], None, span)?;
+                let (env_fields, _self_cell) = self.emit_env_snapshot(&free, span, None)?;
+                let x_reg = self.fresh_value_reg();
                 self.emit_value(Stmt::Let {
-                    dst: Some(*out),
-                    rhs: Rhs::Prim {
-                        op: Op::Move,
-                        args: vec![Atom::Reg(body_reg)],
+                    dst: Some(x_reg),
+                    rhs: Rhs::Closure {
+                        fragment: fragment_id as u32,
+                        captures: env_fields.iter().map(|r| Atom::Reg(*r)).collect(),
+                        lazy: true,
                     },
                 });
-                self.set_value_term(self.cur_value_block, Term::Jump(join));
-                if first_ty.is_none() {
-                    first_ty = Some(body_ty);
-                }
-                break;
+                (x_reg, ret_ty)
+            } else {
+                self.lower_value(d.body())?
             };
-            let (guard_reg, guard_ty) = self.lower_value(g)?;
-            if guard_ty != ValueTy::bool_ty(&self.env) {
-                return Err(CompileError::Type {
-                    msg: "match guard must be a Bool value".into(),
-                    span: g.span(),
-                });
-            }
-            // The guard is DEMANDED here: it must be evaluated to a Bool
-            // constructor before its tag is inspected. A guard that is a
-            // shared-cell thunk (`otherwise`, a top-level Bool binding) or a
-            // suspended comparison would otherwise not be a `Sum` at the
-            // branch, and the tag test would miss. Forcing is the test's
-            // demand, not the binding's (Haskell 2010 §3.13).
-            let guard_reg = {
+            let (reg, ty) = reg_ty;
+            let reg = if d.is_bang() {
                 let forced = self.fresh_value_reg();
                 self.emit_value(Stmt::Let {
                     dst: Some(forced),
                     rhs: Rhs::Prim {
                         op: Op::Demand,
-                        args: vec![Atom::Reg(guard_reg)],
+                        args: vec![Atom::Reg(reg)],
                     },
                 });
                 forced
+            } else {
+                reg
             };
-            let body_b = self.new_value_block();
-            // A guard evaluates to a `Bool` SUM value, so the test is the
-            // constructor-tag branch (`True` is tag 1).
-            self.set_value_term(
-                self.cur_value_block,
-                Term::Case {
-                    scrut: Atom::Reg(guard_reg),
-                    alts: vec![
-                        Alt {
-                            tag: Some(crate::arena::BOOL_TRUE_TAG),
-                            target: body_b,
-                        },
-                        Alt {
-                            tag: None,
-                            target: next,
-                        },
-                    ],
-                },
-            );
-            self.cur_value_block = body_b;
+            scope.insert(d.name().to_string(), (Local::Reg(reg), ty));
+        }
+        self.value_locals.push(scope);
+        Ok(saved)
+    }
+
+    fn pop_let_scope(&mut self, saved_decls: HashMap<String, Decl>) {
+        self.value_locals.pop();
+        self.decls = saved_decls;
+    }
+
+    /// Lower one alternative's guard sequence and body: each guard is tested in
+    /// order; a failing guard jumps to `else_t`, a succeeding one continues in
+    /// a fresh block. Bindings introduced by `let` and pattern guards live in a
+    /// scope pushed for the whole sequence, so later guards and the body see
+    /// them (Haskell 2010 §3.13).
+    fn lower_guard_sequence(
+        &mut self,
+        guards: &[crate::ast::Guard],
+        body: &Expr,
+        out: &usize,
+        join: usize,
+        else_t: usize,
+        span: Span,
+        expected: Option<&ValueTy>,
+    ) -> Result<ValueTy, CompileError> {
+        let Some((first, rest)) = guards.split_first() else {
             let (body_reg, body_ty) = match expected {
                 Some(exp) => self.lower_value_expected(body, Some(exp))?,
                 None => self.lower_value(body)?,
@@ -16603,6 +16558,101 @@ impl<'a> Lowerer<'a> {
                 },
             });
             self.set_value_term(self.cur_value_block, Term::Jump(join));
+            return Ok(body_ty);
+        };
+        match first {
+            crate::ast::Guard::Bool(g) => {
+                let (guard_reg, guard_ty) = self.lower_value(g)?;
+                if guard_ty != ValueTy::bool_ty(&self.env) {
+                    return Err(CompileError::Type {
+                        msg: "match guard must be a Bool value".into(),
+                        span: g.span(),
+                    });
+                }
+                let guard_reg = self.demand_reg(guard_reg);
+                let pass = self.new_value_block();
+                self.set_value_term(
+                    self.cur_value_block,
+                    Term::Case {
+                        scrut: Atom::Reg(guard_reg),
+                        alts: vec![
+                            Alt {
+                                tag: Some(crate::arena::BOOL_TRUE_TAG),
+                                target: pass,
+                            },
+                            Alt {
+                                tag: None,
+                                target: else_t,
+                            },
+                        ],
+                    },
+                );
+                self.cur_value_block = pass;
+                self.lower_guard_sequence(rest, body, out, join, else_t, span, expected)
+            }
+            crate::ast::Guard::Pat(pat, e) => {
+                let (scrut, mut ty) = self.lower_value(e)?;
+                // The scrutinee's type arguments come from inference when the
+                // lowered value carries none (`Nothing` lowers as `Maybe` with
+                // no argument), exactly as the `case` scrutinee path corrects
+                // its own type — otherwise a pattern guard binds `Just y`'s
+                // `y` to the declaration's placeholder variable.
+                if let Some(recorded) = self.value_ty_at((e.span().start, e.span().end)) {
+                    let same_head = match (&ty, &recorded) {
+                        (ValueTy::Con(a, _, _), ValueTy::Con(b, _, _)) => a == b,
+                        _ => false,
+                    };
+                    let lowered_has_args = matches!(&ty, ValueTy::Con(_, _, a) if !a.is_empty());
+                    let recorded_has_args =
+                        matches!(&recorded, ValueTy::Con(_, _, a) if !a.is_empty());
+                    if same_head && !lowered_has_args && recorded_has_args {
+                        ty = recorded;
+                    }
+                }
+                let pass =
+                    self.lower_pattern_test(pat, scrut, &ty, &[], else_t, span, usize::MAX)?;
+                self.cur_value_block = pass;
+                self.lower_guard_sequence(rest, body, out, join, else_t, span, expected)
+            }
+            crate::ast::Guard::Let(ds) => {
+                let saved = self.push_let_scope(ds, span)?;
+                let res = self.lower_guard_sequence(rest, body, out, join, else_t, span, expected);
+                self.pop_let_scope(saved);
+                res
+            }
+        }
+    }
+
+    fn demand_reg(&mut self, reg: usize) -> usize {
+        let forced = self.fresh_value_reg();
+        self.emit_value(Stmt::Let {
+            dst: Some(forced),
+            rhs: Rhs::Prim {
+                op: Op::Demand,
+                args: vec![Atom::Reg(reg)],
+            },
+        });
+        forced
+    }
+
+    fn lower_match_guards_and_body(
+        &mut self,
+        arm: &MatchArm,
+        out: &usize,
+        join: usize,
+        else_t: usize,
+        expected: Option<&ValueTy>,
+    ) -> Result<ValueTy, CompileError> {
+        let mut first_ty: Option<ValueTy> = None;
+        let m = arm.guards.len();
+        for (idx, (gs, body)) in arm.guards.iter().enumerate() {
+            let next = if idx + 1 < m {
+                self.new_value_block()
+            } else {
+                else_t
+            };
+            let body_ty =
+                self.lower_guard_sequence(gs, body, out, join, next, arm.span, expected.clone())?;
             if first_ty.is_none() {
                 first_ty = Some(body_ty);
             }
@@ -17516,11 +17566,38 @@ fn qualify_refs(
                         guards: arm
                             .guards
                             .iter()
-                            .map(|(g, body)| {
-                                (
-                                    g.as_ref().map(|g| qualify_refs(g, owner, env, &inner)),
-                                    qualify_refs(body, owner, env, &inner),
-                                )
+                            .map(|(gs, body)| {
+                                let mut ginner = inner.clone();
+                                let mut out = Vec::with_capacity(gs.len());
+                                for g in gs {
+                                    match g {
+                                        crate::ast::Guard::Bool(e) => {
+                                            out.push(crate::ast::Guard::Bool(qualify_refs(
+                                                e, owner, env, &ginner,
+                                            )))
+                                        }
+                                        crate::ast::Guard::Pat(p, e) => {
+                                            let qe = qualify_refs(e, owner, env, &ginner);
+                                            for v in crate::reduce::pattern_vars(p) {
+                                                ginner.insert(v);
+                                            }
+                                            out.push(crate::ast::Guard::Pat(p.clone(), qe));
+                                        }
+                                        crate::ast::Guard::Let(ds) => {
+                                            for d in ds {
+                                                if !d.is_type_declaration() {
+                                                    ginner.insert(d.name().to_string());
+                                                }
+                                            }
+                                            let qds: Vec<crate::ast::Decl> = ds
+                                                .iter()
+                                                .map(|d| qualify_decl_inner(d, owner, env, &ginner))
+                                                .collect();
+                                            out.push(crate::ast::Guard::Let(qds));
+                                        }
+                                    }
+                                }
+                                (out, qualify_refs(body, owner, env, &ginner))
                             })
                             .collect(),
                         span: arm.span,
@@ -17723,11 +17800,27 @@ fn qualify_decl_inner(
                         guards: eq
                             .guards
                             .iter()
-                            .map(|(g, b)| {
-                                (
-                                    g.as_ref().map(|g| qualify_refs(g, owner, env, &eq_bound)),
-                                    qualify_refs(b, owner, env, &eq_bound),
-                                )
+                            .map(|(gs, b)| {
+                                let qgs: Vec<crate::ast::Guard> = gs
+                                    .iter()
+                                    .map(|g| match g {
+                                        crate::ast::Guard::Bool(e) => crate::ast::Guard::Bool(
+                                            qualify_refs(e, owner, env, &eq_bound),
+                                        ),
+                                        crate::ast::Guard::Pat(p, e) => crate::ast::Guard::Pat(
+                                            p.clone(),
+                                            qualify_refs(e, owner, env, &eq_bound),
+                                        ),
+                                        crate::ast::Guard::Let(ds) => crate::ast::Guard::Let(
+                                            ds.iter()
+                                                .map(|d| {
+                                                    qualify_decl_inner(d, owner, env, &eq_bound)
+                                                })
+                                                .collect(),
+                                        ),
+                                    })
+                                    .collect();
+                                (qgs, qualify_refs(b, owner, env, &eq_bound))
                             })
                             .collect(),
                         where_decls: eq
@@ -17888,11 +17981,32 @@ fn rename_bound(e: &Expr, renames: &HashMap<String, String>) -> Expr {
                         guards: arm
                             .guards
                             .iter()
-                            .map(|(g, b)| {
-                                (
-                                    g.as_ref().map(|g| rename_bound(g, &inner)),
-                                    rename_bound(b, &inner),
-                                )
+                            .map(|(gs, b)| {
+                                let mut ginner = inner.clone();
+                                let mut out = Vec::with_capacity(gs.len());
+                                for g in gs {
+                                    match g {
+                                        crate::ast::Guard::Bool(e) => out.push(
+                                            crate::ast::Guard::Bool(rename_bound(e, &ginner)),
+                                        ),
+                                        crate::ast::Guard::Pat(p, e) => {
+                                            let re = rename_bound(e, &ginner);
+                                            for v in crate::reduce::pattern_vars(p) {
+                                                ginner.remove(&v);
+                                            }
+                                            out.push(crate::ast::Guard::Pat(p.clone(), re));
+                                        }
+                                        crate::ast::Guard::Let(ds) => {
+                                            let mut rds = Vec::with_capacity(ds.len());
+                                            for d in ds {
+                                                ginner.remove(d.name());
+                                                rds.push(rename_bound_def(d, &ginner));
+                                            }
+                                            out.push(crate::ast::Guard::Let(rds));
+                                        }
+                                    }
+                                }
+                                (out, rename_bound(b, &ginner))
                             })
                             .collect(),
                         span: arm.span,
@@ -17994,9 +18108,20 @@ pub(crate) fn collect_decl_ref_names(e: &Expr, out: &mut HashSet<String>) {
         } => {
             collect_decl_ref_names(scrutinee, out);
             for arm in arms {
-                for (g, b) in &arm.guards {
-                    if let Some(g) = g {
-                        collect_decl_ref_names(g, out);
+                for (gs, b) in &arm.guards {
+                    for g in gs {
+                        match g {
+                            crate::ast::Guard::Bool(e) | crate::ast::Guard::Pat(_, e) => {
+                                collect_decl_ref_names(e, out)
+                            }
+                            crate::ast::Guard::Let(ds) => {
+                                for d in ds {
+                                    if !d.is_type_declaration() {
+                                        collect_decl_ref_names(d.body(), out);
+                                    }
+                                }
+                            }
+                        }
                     }
                     collect_decl_ref_names(b, out);
                 }
@@ -18097,9 +18222,20 @@ fn body_carries_class_demand(
         } => {
             kids.push(scrutinee);
             for arm in arms {
-                for (g, b) in &arm.guards {
-                    if let Some(g) = g {
-                        kids.push(g);
+                for (gs, b) in &arm.guards {
+                    for g in gs {
+                        match g {
+                            crate::ast::Guard::Bool(e) | crate::ast::Guard::Pat(_, e) => {
+                                kids.push(e)
+                            }
+                            crate::ast::Guard::Let(ds) => {
+                                for d in ds {
+                                    if !d.is_type_declaration() {
+                                        kids.push(d.body());
+                                    }
+                                }
+                            }
+                        }
                     }
                     kids.push(b);
                 }

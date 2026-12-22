@@ -44,7 +44,7 @@ fn module_with_tuple_match(t: TypeExpr, pat: Pattern, body: Expr) -> Module {
                     scrutinee: Box::new(Expr::Ref("probe".to_string(), ModuleId::default(), sp())),
                     arms: vec![MatchArm {
                         pattern: pat,
-                        guards: vec![(None, body)],
+                        guards: vec![(Vec::new(), body)],
                         span: sp(),
                     }],
                     span: sp(),

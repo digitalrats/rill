@@ -348,20 +348,42 @@ impl Pattern {
     }
 }
 
-/// One `case` arm: a pattern, then a sequence of `(guard, body)` alternatives.
+/// One guard of a guarded equation/alternative (Haskell 2010 §3.13, §4.4.3).
 ///
-/// A guard-less alternative (`pattern -> body`) carries `None` — Haskell 2010
-/// §3.13 gives it no guard expression at all (GHC's `GRHS` holds an empty guard
-/// list), so there is no "always true" sentinel a user could shadow. A guarded
-/// alternative (`pattern | g -> body`) carries `Some(g)`.
+/// The Report gives three forms, all evaluated left to right in a
+/// comma-separated sequence; a guard that fails rejects the whole alternative
+/// and moves to the next one:
+///
+/// * `Bool(e)` — a boolean guard, equivalent to `True <- e`;
+/// * `Pat(p, e)` — a pattern guard: match `e` against `p`, binding its
+///   variables for the following guards and the body;
+/// * `Let(decls)` — local declarations, always succeeding.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum Guard {
+    /// Boolean guard expression (must have type `Bool`).
+    Bool(Expr),
+    /// Pattern guard `pat <- expr`.
+    Pat(Pattern, Expr),
+    /// Local declaration guard `let decls`.
+    Let(Vec<Decl>),
+}
+
+/// One `case` arm: a pattern, then a sequence of `(guards, body)` alternatives.
+///
+/// A guard-less alternative (`pattern -> body`) carries an EMPTY guard
+/// sequence — Haskell 2010 §3.13 gives it no guard at all, so there is no
+/// "always true" sentinel a user could shadow. A guarded alternative
+/// (`pattern | g1, g2 -> body`) carries its comma-separated guard sequence.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MatchArm {
     /// The pattern tested against the scrutinee.
     pub pattern: Pattern,
-    /// `(guard_expr, body_expr)` alternatives, evaluated in order; the first
-    /// whose guard holds runs its body. `None` is an unconditional alternative.
-    pub guards: Vec<(Option<Expr>, Expr)>,
+    /// `(guard_sequence, body_expr)` alternatives, evaluated in order; the
+    /// first whose guards all succeed runs its body. An empty guard sequence
+    /// is an unconditional alternative.
+    pub guards: Vec<(Vec<Guard>, Expr)>,
     /// Span of the whole arm (for diagnostics).
     pub span: Span,
 }
@@ -741,9 +763,20 @@ impl Expr {
                     // -> … }` names a constructor entity, so it carries the
                     // module whose text wrote it.
                     arm.pattern.adopt(id);
-                    for (guard, body) in arm.guards.iter_mut() {
-                        if let Some(g) = guard {
-                            g.adopt(id);
+                    for (guards, body) in arm.guards.iter_mut() {
+                        for g in guards.iter_mut() {
+                            match g {
+                                Guard::Bool(e) => e.adopt(id),
+                                Guard::Pat(p, e) => {
+                                    p.adopt(id);
+                                    e.adopt(id);
+                                }
+                                Guard::Let(ds) => {
+                                    for d in ds.iter_mut() {
+                                        d.adopt(id);
+                                    }
+                                }
+                            }
                         }
                         body.adopt(id);
                     }
@@ -1028,11 +1061,12 @@ impl Param {
 pub struct Equation {
     /// The argument patterns, one per formal parameter (`f 0.0 y = …` has two).
     pub patterns: Vec<Pattern>,
-    /// The `(guard, body)` alternatives in source order. A plain `= body`
-    /// equation is one alternative with NO guard (`None`); a guarded equation
-    /// (`| g1 = e1 | g2 = e2`) carries one alternative per guard (Haskell 2010
-    /// §4.4.3). Never empty.
-    pub guards: Vec<(Option<Expr>, Expr)>,
+    /// The `(guard_sequence, body)` alternatives in source order. A plain
+    /// `= body` equation is one alternative with an EMPTY guard sequence; a
+    /// guarded equation (`| g1 = e1 | g2 = e2`) carries one alternative per
+    /// guarded RHS, each with its comma-separated guard sequence (Haskell 2010
+    /// §4.4.3.1). Never empty.
+    pub guards: Vec<(Vec<Guard>, Expr)>,
     /// The equation's own `where` block (empty when absent).
     pub where_decls: Vec<Decl>,
     /// Span of the whole equation.
@@ -1050,9 +1084,20 @@ impl Equation {
         for p in self.patterns.iter_mut() {
             p.adopt(id);
         }
-        for (guard, body) in self.guards.iter_mut() {
-            if let Some(g) = guard {
-                g.adopt(id);
+        for (guards, body) in self.guards.iter_mut() {
+            for g in guards.iter_mut() {
+                match g {
+                    Guard::Bool(e) => e.adopt(id),
+                    Guard::Pat(p, e) => {
+                        p.adopt(id);
+                        e.adopt(id);
+                    }
+                    Guard::Let(ds) => {
+                        for d in ds.iter_mut() {
+                            d.adopt(id);
+                        }
+                    }
+                }
             }
             body.adopt(id);
         }

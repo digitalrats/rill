@@ -12466,9 +12466,21 @@ impl TypeEnv {
                     for w in &eq.where_decls {
                         self.validate_decl_type_names(w, from)?;
                     }
-                    for (g, b) in &eq.guards {
-                        if let Some(g) = g {
-                            self.validate_body_type_names(g, &[], from)?;
+                    for (gs, b) in &eq.guards {
+                        for g in gs {
+                            match g {
+                                crate::ast::Guard::Bool(e) => {
+                                    self.validate_body_type_names(e, &[], from)?
+                                }
+                                crate::ast::Guard::Pat(_, e) => {
+                                    self.validate_body_type_names(e, &[], from)?
+                                }
+                                crate::ast::Guard::Let(ds) => {
+                                    for d in ds {
+                                        self.validate_decl_type_names(d, from)?;
+                                    }
+                                }
+                            }
                         }
                         self.validate_body_type_names(b, &[], from)?;
                     }
@@ -12839,9 +12851,21 @@ impl TypeEnv {
             } => {
                 self.validate_body_type_names(scrutinee, tyvars, from)?;
                 for arm in arms {
-                    for (g, b) in &arm.guards {
-                        if let Some(g) = g {
-                            self.validate_body_type_names(g, tyvars, from)?;
+                    for (gs, b) in &arm.guards {
+                        for g in gs {
+                            match g {
+                                crate::ast::Guard::Bool(e) => {
+                                    self.validate_body_type_names(e, tyvars, from)?
+                                }
+                                crate::ast::Guard::Pat(_, e) => {
+                                    self.validate_body_type_names(e, tyvars, from)?
+                                }
+                                crate::ast::Guard::Let(ds) => {
+                                    for d in ds {
+                                        self.validate_decl_type_names(d, from)?;
+                                    }
+                                }
+                            }
                         }
                         self.validate_body_type_names(b, tyvars, from)?;
                     }

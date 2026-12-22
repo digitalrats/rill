@@ -27,6 +27,12 @@ struct Parser<'a> {
     group_depth: usize,
     brace_value_ok: bool,
     brace_atom_licensed: bool,
+    /// How many implicit `let`-guard layout blocks have been left unclosed
+    /// because the guard terminator (`=`/`->`) ended them on the same line.
+    /// Each such block's closing `}` appears later in the token stream (the
+    /// layout pass emits it at the next line boundary), so the parser skips one
+    /// stray `}` when it meets it.
+    pending_guard_rbrace: usize,
 }
 
 /// The infix operator a token denotes, as a NAME plus its fixity.
@@ -269,10 +275,10 @@ fn plain_definition(
     let [eq] = equations else {
         return None;
     };
-    let [(guard, body)] = eq.guards.as_slice() else {
+    let [(guards, body)] = eq.guards.as_slice() else {
         return None;
     };
-    if guard.is_some() {
+    if !guards.is_empty() {
         return None;
     }
     if eq.patterns.len() != spans.len() {
@@ -315,6 +321,7 @@ impl<'a> Parser<'a> {
             group_depth: 0,
             brace_value_ok: false,
             brace_atom_licensed: false,
+            pending_guard_rbrace: 0,
         }
     }
     fn peek(&self) -> &Token {
@@ -1255,7 +1262,11 @@ impl<'a> Parser<'a> {
             }
         }
         let mut decls = Vec::new();
-        while self.peek().tok != Tok::Eof && self.peek().tok != Tok::RBrace {
+        loop {
+            self.skip_pending_guard_rbrace();
+            if self.peek().tok == Tok::Eof || self.peek().tok == Tok::RBrace {
+                break;
+            }
             decls.push(self.parse_top_def()?);
             if self.peek().tok == Tok::Semi {
                 self.bump();
@@ -1496,7 +1507,7 @@ impl<'a> Parser<'a> {
             // alternatives, a `where` block. A guard can fail, so the body is
             // the `Match` those alternatives denote; an unconditional body has
             // exactly one `None` guard and needs no match at all.
-            let rhs = if eq.guards.len() == 1 && eq.guards[0].0.is_none() {
+            let rhs = if eq.guards.len() == 1 && eq.guards[0].0.is_empty() {
                 let mut body = eq.guards[0].1.clone();
                 if !eq.where_decls.is_empty() {
                     body = crate::ast::Expr::Let {
@@ -2009,6 +2020,111 @@ impl<'a> Parser<'a> {
 
     /// Parse one equation body: `= e [where { … }]` or the guarded form
     /// `| g1 = e1 | g2 = e2 [where { … }]`.
+    /// Parse one comma-separated guard sequence (Haskell 2010 §3.13/§4.4.3):
+    /// `pat <- infixexp` (pattern guard), `let decls` (local declarations), or
+    /// a boolean `infixexp`. Stops before the token that ends the alternative
+    /// (`=` for equations, `->` for case arms).
+    fn parse_guard_sequence(&mut self) -> Result<Vec<crate::ast::Guard>, CompileError> {
+        let mut guards = Vec::new();
+        loop {
+            if self.peek().tok == Tok::KwLet {
+                self.bump();
+                let decls = self.parse_let_guard_decls()?;
+                guards.push(crate::ast::Guard::Let(decls));
+            } else {
+                // Pattern guard `pat <- expr` or boolean guard `expr`.
+                // A pattern guard's left side is a pattern followed by `<-`;
+                // try a pattern speculatively and fall back to an expression.
+                let save = self.pos();
+                let mut parsed_pat_guard = None;
+                if is_pattern_start(&self.peek().tok) {
+                    if let Ok(pat) = self.parse_pattern() {
+                        if self.peek().tok == Tok::LArrow {
+                            self.bump();
+                            let e = self.parse_expr(0, true)?;
+                            parsed_pat_guard = Some(crate::ast::Guard::Pat(pat, e));
+                        }
+                    }
+                }
+                if let Some(g) = parsed_pat_guard {
+                    guards.push(g);
+                } else {
+                    self.seek(save);
+                    let e = self.parse_expr(0, true)?;
+                    guards.push(crate::ast::Guard::Bool(e));
+                }
+            }
+            if self.peek().tok == Tok::Comma {
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        Ok(guards)
+    }
+
+    /// Parse the declarations of a `let` guard (Haskell 2010 §3.13:
+    /// `guard → let decls`).
+    ///
+    /// The layout pass opens the block with `{`; it closes it with `}` only at
+    /// a layout boundary. A one-line `f x | let y = 5.0 = y` has no boundary,
+    /// so the declaration list ends where the guard itself ends — the `=` (or
+    /// `->`) that follows the last declaration. GHC accepts the same input
+    /// through the Report's parse-error(t) rule (§10.3); this reads the same
+    /// shape without a parse-error feedback loop.
+    fn parse_let_guard_decls(&mut self) -> Result<Vec<Decl>, CompileError> {
+        self.eat(&Tok::LBrace)?;
+        let mut decls = Vec::new();
+        loop {
+            if self.peek().tok == Tok::RBrace {
+                self.bump();
+                break;
+            }
+            // The guard's own terminator: the `=` of an equation or the `->` of
+            // a case alternative ends the implicit declaration block. The
+            // layout pass opened it with `{` and will still close it with `}`
+            // later on the same logical line (when the outer block closes), so
+            // consume that `}` when it is already the next token, and otherwise
+            // leave the synthetic `{` to be swallowed by the caller's own
+            // `LBrace` handling... the block was opened by the layout pass, so
+            // consume the closing brace opportunistically.
+            if matches!(
+                self.peek().tok,
+                Tok::Eq | Tok::ThinArrow | Tok::Comma | Tok::RBracket | Tok::RParen | Tok::RBrace
+            ) {
+                break;
+            }
+            decls.push(self.parse_def()?);
+            if self.peek().tok == Tok::Semi {
+                self.bump();
+            }
+        }
+        if self.peek().tok == Tok::RBrace {
+            self.bump();
+        } else {
+            self.pending_guard_rbrace += 1;
+        }
+        Ok(decls)
+    }
+
+    /// Skip a stray `}` emitted by layout for a `let` guard that already ended
+    /// at its `=`/`->` terminator.
+    fn skip_pending_guard_rbrace(&mut self) {
+        loop {
+            if self.pending_guard_rbrace > 0 && self.peek().tok == Tok::RBrace {
+                self.pending_guard_rbrace -= 1;
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        // The layout pass put the delayed `}` after an item separator; that
+        // `;` now leads the next item and must be skipped with it.
+        if self.peek().tok == Tok::Semi {
+            self.bump();
+        }
+    }
+
     fn parse_one_equation(
         &mut self,
         patterns: Vec<Pattern>,
@@ -2016,13 +2132,13 @@ impl<'a> Parser<'a> {
     ) -> Result<crate::ast::Equation, CompileError> {
         let mut guards = Vec::new();
         if self.peek().tok == Tok::Pipe {
-            // Guarded equation: every alternative is written `| guard = body`.
+            // Guarded equation: every alternative is written `| guards = body`.
             while self.peek().tok == Tok::Pipe {
                 self.bump();
-                let g = self.parse_expr(0, true)?;
+                let g = self.parse_guard_sequence()?;
                 self.eat(&Tok::Eq)?;
                 let b = self.parse_expr(0, true)?;
-                guards.push((Some(g), b));
+                guards.push((g, b));
             }
         } else {
             // Plain equation: one unconditional alternative — no guard at all.
@@ -2030,7 +2146,7 @@ impl<'a> Parser<'a> {
             // tuple operator stays available (`main = 1.0, 2.0`).
             self.eat(&Tok::Eq)?;
             let body = self.parse_expr(0, false)?;
-            guards.push((None, body));
+            guards.push((Vec::new(), body));
         }
         let end = guards.last().map(|(_, b)| b.span().end).unwrap_or(start);
         let where_decls = self.parse_trailing_where()?;
@@ -3287,6 +3403,7 @@ impl<'a> Parser<'a> {
         self.eat(&Tok::LBrace)?;
         let mut decls = Vec::new();
         loop {
+            self.skip_pending_guard_rbrace();
             if self.peek().tok == Tok::RBrace {
                 break;
             }
@@ -3443,12 +3560,12 @@ impl<'a> Parser<'a> {
                     arms: vec![
                         crate::ast::MatchArm {
                             pattern: crate::ast::Pattern::Ctor("True".to_string(), 0, Vec::new()),
-                            guards: vec![(None, then)],
+                            guards: vec![(Vec::new(), then)],
                             span,
                         },
                         crate::ast::MatchArm {
                             pattern: crate::ast::Pattern::Ctor("False".to_string(), 0, Vec::new()),
-                            guards: vec![(None, els)],
+                            guards: vec![(Vec::new(), els)],
                             span,
                         },
                     ],
@@ -3465,6 +3582,7 @@ impl<'a> Parser<'a> {
                 self.eat(&Tok::LBrace)?;
                 let mut arms = Vec::new();
                 loop {
+                    self.skip_pending_guard_rbrace();
                     if self.peek().tok == Tok::RBrace {
                         break;
                     }
@@ -3472,30 +3590,37 @@ impl<'a> Parser<'a> {
                     let pattern = self.parse_pattern()?;
                     let mut guards = Vec::new();
                     if self.peek().tok == Tok::Pipe {
-                        // Guarded arm: `pat | g1 -> b1 | g2 -> b2` — the first
-                        // alternative's guard is written explicitly.
+                        // Guarded arm: `pat | gs1 -> b1 | gs2 -> b2` — the
+                        // first alternative's guards are written explicitly.
                         while self.peek().tok == Tok::Pipe {
                             self.bump();
-                            let g = self.parse_expr(0, true)?;
+                            let g = self.parse_guard_sequence()?;
                             self.eat(&Tok::ThinArrow)?;
                             let b = self.parse_expr(0, true)?;
-                            guards.push((Some(g), b));
+                            guards.push((g, b));
                         }
                     } else {
-                        // Bare arm: `pat -> body | g1 -> b1 | ...` — the first
-                        // alternative is unconditional (no guard expression).
+                        // Bare arm: `pat -> body | gs1 -> b1 | ...` — the
+                        // first alternative is unconditional (empty guards).
                         self.eat(&Tok::ThinArrow)?;
                         let first = self.parse_expr(0, true)?;
-                        guards.push((None, first));
+                        guards.push((Vec::new(), first));
                         while self.peek().tok == Tok::Pipe {
                             self.bump();
-                            let g = self.parse_expr(0, true)?;
+                            let g = self.parse_guard_sequence()?;
                             self.eat(&Tok::ThinArrow)?;
                             let b = self.parse_expr(0, true)?;
-                            guards.push((Some(g), b));
+                            guards.push((g, b));
                         }
                     }
                     let arm_span = pat_span.merge(guards.last().unwrap().1.span());
+                    let where_decls = self.parse_trailing_where()?;
+                    let mut guards = guards;
+                    if !where_decls.is_empty() {
+                        for (gs, _) in guards.iter_mut() {
+                            gs.insert(0, crate::ast::Guard::Let(where_decls.clone()));
+                        }
+                    }
                     arms.push(MatchArm {
                         pattern,
                         guards,
@@ -3588,7 +3713,7 @@ impl<'a> Parser<'a> {
                                     scrutinee: Box::new(scrutinee),
                                     arms: vec![crate::ast::MatchArm {
                                         pattern: pat,
-                                        guards: vec![(None, body)],
+                                        guards: vec![(Vec::new(), body)],
                                         span,
                                     }],
                                     span,
@@ -4191,6 +4316,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 let mut elems = Vec::new();
+                let mut comprehension = false;
                 loop {
                     // A list element's type comes from the list's element type
                     // (`[ { q: 1.0 } ]` is a list of records), so a nested
@@ -4199,7 +4325,56 @@ impl<'a> Parser<'a> {
                     self.brace_value_ok = true;
                     let elem = self.parse_expr(0, true);
                     self.brace_value_ok = was;
-                    elems.push(elem?);
+                    let elem = elem?;
+                    // `[ e | q1, …, qn ]` — a list comprehension (Haskell 2010
+                    // §3.11). It is the Report's translation applied right here,
+                    // the same way `if` and list literals are: the language has
+                    // no second representation of it.
+                    if elems.is_empty() && self.peek().tok == Tok::Pipe {
+                        comprehension = true;
+                        self.bump();
+                        let mut quals: Vec<CompQual> = Vec::new();
+                        loop {
+                            if self.peek().tok == Tok::KwLet {
+                                self.bump();
+                                let ds = self.parse_let_guard_decls()?;
+                                quals.push(CompQual::Let(ds));
+                            } else {
+                                let save = self.pos();
+                                let mut gen = None;
+                                if is_pattern_start(&self.peek().tok) {
+                                    if let Ok(pat) = self.parse_pattern() {
+                                        if self.peek().tok == Tok::LArrow {
+                                            self.bump();
+                                            let e = self.parse_expr(0, true)?;
+                                            gen = Some(CompQual::Gen(pat, e));
+                                        }
+                                    }
+                                }
+                                if let Some(q) = gen {
+                                    quals.push(q);
+                                } else {
+                                    self.seek(save);
+                                    let e = self.parse_expr(0, true)?;
+                                    quals.push(CompQual::Bool(e));
+                                }
+                            }
+                            if self.peek().tok == Tok::Comma {
+                                self.bump();
+                                continue;
+                            }
+                            break;
+                        }
+                        self.eat(&Tok::RBracket)?;
+                        let span = self.span_from(start);
+                        return Ok(desugar_list_comprehension(
+                            elem,
+                            quals,
+                            self.module_id,
+                            span,
+                        ));
+                    }
+                    elems.push(elem);
                     if self.peek().tok == Tok::Comma {
                         self.bump();
                         if self.peek().tok == Tok::RBracket {
@@ -4234,6 +4409,129 @@ impl<'a> Parser<'a> {
             }),
         }
     }
+}
+
+/// One qualifier of a list comprehension (Haskell 2010 §3.11): a generator
+/// `pat <- e`, a local declaration `let decls`, or a boolean guard `e`.
+enum CompQual {
+    Gen(crate::ast::Pattern, Expr),
+    Let(Vec<Decl>),
+    Bool(Expr),
+}
+
+/// The Report §3.11 translation of `[e | q1, …, qn]`:
+///
+/// ```text
+/// [ e | p <- l, Q ]   = let ok p = [ e | Q ]; ok _ = [] in concatMap ok l
+/// [ e | let decls, Q ] = let decls in [ e | Q ]
+/// [ e | b, Q ]         = if b then [ e | Q ] else []
+/// [ e | ]              = [ e ]
+/// ```
+///
+/// `concatMap`, `True` and the list constructors are the Prelude's ordinary
+/// names, so nothing below the parser knows a comprehension existed.
+fn desugar_list_comprehension(
+    elem: Expr,
+    quals: Vec<CompQual>,
+    owner: crate::types::ty::ModuleId,
+    span: Span,
+) -> Expr {
+    fn build(
+        elem: Expr,
+        quals: &[CompQual],
+        owner: crate::types::ty::ModuleId,
+        span: Span,
+    ) -> Expr {
+        // A unique suffix per generator: two generators in one comprehension
+        // must not share the `ok` helper name.
+        build_at(elem, quals, owner, span, &mut 0u32)
+    }
+
+    fn build_at(
+        elem: Expr,
+        quals: &[CompQual],
+        owner: crate::types::ty::ModuleId,
+        span: Span,
+        unique: &mut u32,
+    ) -> Expr {
+        let Some((first, rest)) = quals.split_first() else {
+            let mut acc = Expr::Ref(crate::types::ty::LIST_TY.to_string(), owner, span);
+            acc = Expr::apply_chain(":", vec![elem, acc], owner, span);
+            return acc;
+        };
+        match first {
+            CompQual::Bool(b) => {
+                let then_e = build_at(elem, rest, owner, span, unique);
+                let else_e = Expr::Ref(crate::types::ty::LIST_TY.to_string(), owner, span);
+                Expr::Match {
+                    scrutinee: Box::new(b.clone()),
+                    arms: vec![
+                        crate::ast::MatchArm {
+                            pattern: crate::ast::Pattern::Ctor("True".to_string(), 0, Vec::new()),
+                            guards: vec![(Vec::new(), then_e)],
+                            span,
+                        },
+                        crate::ast::MatchArm {
+                            pattern: crate::ast::Pattern::Ctor("False".to_string(), 0, Vec::new()),
+                            guards: vec![(Vec::new(), else_e)],
+                            span,
+                        },
+                    ],
+                    span,
+                }
+            }
+            CompQual::Let(ds) => {
+                let body = build_at(elem, rest, owner, span, unique);
+                Expr::Let {
+                    decls: ds.clone(),
+                    body: Box::new(body),
+                    span,
+                }
+            }
+            CompQual::Gen(pat, list) => {
+                let body = build_at(elem, rest, owner, span, unique);
+                // `let ok p = body; ok _ = [] in concatMap ok list`
+                let n = *unique;
+                *unique += 1;
+                let ok = format!("$ok{}_{}", span.start, n);
+                let ok_decl = Decl::Equations {
+                    module: owner,
+                    name: ok.to_string(),
+                    equations: vec![
+                        crate::ast::Equation {
+                            patterns: vec![pat.clone()],
+                            guards: vec![(Vec::new(), body)],
+                            where_decls: Vec::new(),
+                            span,
+                        },
+                        crate::ast::Equation {
+                            patterns: vec![crate::ast::Pattern::Wild],
+                            guards: vec![(
+                                Vec::new(),
+                                Expr::Ref(crate::types::ty::LIST_TY.to_string(), owner, span),
+                            )],
+                            where_decls: Vec::new(),
+                            span,
+                        },
+                    ],
+                    sig: None,
+                    span,
+                };
+                let call = Expr::apply_chain(
+                    "concatMap",
+                    vec![Expr::Ref(ok.to_string(), owner, span), list.clone()],
+                    owner,
+                    span,
+                );
+                Expr::Let {
+                    decls: vec![ok_decl],
+                    body: Box::new(call),
+                    span,
+                }
+            }
+        }
+    }
+    build(elem, &quals, owner, span)
 }
 
 /// Resolve the legacy lowercase boolean spelling to the Prelude constructor it
@@ -4366,16 +4664,24 @@ fn curry_expr(e: &mut Expr) {
         } => {
             curry_expr(scrutinee);
             for arm in arms {
-                for (g, b) in arm.guards.iter_mut() {
-                    if let Some(g) = g {
-                        curry_expr(g);
-                    }
-                    curry_expr(b);
-                }
+                curry_guards(&mut arm.guards);
             }
         }
         Expr::Lambda { body, .. } => curry_expr(body),
         _ => {}
+    }
+}
+
+fn curry_guards(guards: &mut Vec<(Vec<crate::ast::Guard>, Expr)>) {
+    for (gs, b) in guards.iter_mut() {
+        for g in gs.iter_mut() {
+            match g {
+                crate::ast::Guard::Bool(e) => curry_expr(e),
+                crate::ast::Guard::Pat(_, e) => curry_expr(e),
+                crate::ast::Guard::Let(ds) => curry_decls_in(ds),
+            }
+        }
+        curry_expr(b);
     }
 }
 
@@ -5754,7 +6060,7 @@ mod tests {
                     && matches!(&args[0], Pattern::Var(v) if v == "r")
         ));
         assert!(
-            arms[0].guards[0].0.is_none(),
+            arms[0].guards[0].0.is_empty(),
             "a bare `Circle r -> r` arm carries no guard at all"
         );
         assert!(
@@ -5764,8 +6070,8 @@ mod tests {
         assert!(matches!(&arms[3].pattern, Pattern::Var(v) if v == "n"));
         assert!(
             matches!(
-                arms[3].guards[0].0.as_ref().and_then(curry_head),
-                Some((">", args)) if args.len() == 2
+                arms[3].guards[0].0.first(),
+                Some(crate::ast::Guard::Bool(g)) if matches!(curry_head(g), Some((">", args)) if args.len() == 2)
             ),
             "a guarded arm's first alternative is the written guard (`n > 0`)"
         );

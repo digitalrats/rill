@@ -128,28 +128,40 @@ fn rewrite_literal_patterns_expr(
             for arm in arms.iter_mut() {
                 let (new_pat, conds) = rewrite_literal_pattern(&arm.pattern, owner, span, counter);
                 arm.pattern = new_pat;
-                if !conds.is_empty() {
-                    // The literal test precedes any written guard: it is part
-                    // of matching the pattern (§3.17.2), and a failed test
-                    // falls to the next alternative/arm like a failed guard.
-                    let lit_guard = conj_conds(conds, owner, span);
-                    for (g, _) in arm.guards.iter_mut() {
-                        *g = Some(match g.take() {
-                            Some(existing) => Expr::apply_chain(
-                                "&&",
-                                vec![lit_guard.clone(), existing],
-                                owner,
-                                span,
-                            ),
-                            None => lit_guard.clone(),
-                        });
+                let lit_guard = if conds.is_empty() {
+                    None
+                } else {
+                    Some(conj_conds(conds, owner, span))
+                };
+                for (gs, body) in arm.guards.iter_mut() {
+                    let mut new_gs: Vec<crate::ast::Guard> = Vec::with_capacity(gs.len() + 1);
+                    if let Some(lg) = &lit_guard {
+                        new_gs.push(crate::ast::Guard::Bool(lg.clone()));
                     }
-                }
-                for (g, b) in arm.guards.iter_mut() {
-                    if let Some(g) = g {
-                        rewrite_literal_patterns_expr(g, owner, counter);
+                    for g in gs.drain(..) {
+                        match g {
+                            crate::ast::Guard::Bool(mut e) => {
+                                rewrite_literal_patterns_expr(&mut e, owner, counter);
+                                new_gs.push(crate::ast::Guard::Bool(e));
+                            }
+                            crate::ast::Guard::Pat(mut p, mut e) => {
+                                rewrite_literal_patterns_expr(&mut e, owner, counter);
+                                let (np, conds) = rewrite_literal_pattern(&p, owner, span, counter);
+                                p = np;
+                                new_gs.push(crate::ast::Guard::Pat(p, e));
+                                if !conds.is_empty() {
+                                    let cond = Expr::apply_chain("&&", conds, owner, span);
+                                    new_gs.push(crate::ast::Guard::Bool(cond));
+                                }
+                            }
+                            crate::ast::Guard::Let(mut ds) => {
+                                rewrite_literal_patterns_decls(&mut ds, owner, counter);
+                                new_gs.push(crate::ast::Guard::Let(ds));
+                            }
+                        }
                     }
-                    rewrite_literal_patterns_expr(b, owner, counter);
+                    *gs = new_gs;
+                    rewrite_literal_patterns_expr(body, owner, counter);
                 }
             }
         }
@@ -443,7 +455,10 @@ fn desugar_pattern_binding(
                 scrutinee: Box::new(crate::ast::Expr::Ref(fresh.clone(), module, span)),
                 arms: vec![crate::ast::MatchArm {
                     pattern: pat.clone(),
-                    guards: vec![(None, crate::ast::Expr::Ref(fresh.clone(), module, span))],
+                    guards: vec![(
+                        Vec::new(),
+                        crate::ast::Expr::Ref(fresh.clone(), module, span),
+                    )],
                     span,
                 }],
                 span,
@@ -463,7 +478,7 @@ fn desugar_pattern_binding(
         for v in vars {
             let arm = crate::ast::MatchArm {
                 pattern: pat.clone(),
-                guards: vec![(None, crate::ast::Expr::Ref(v.clone(), module, span))],
+                guards: vec![(Vec::new(), crate::ast::Expr::Ref(v.clone(), module, span))],
                 span,
             };
             let body = crate::ast::Expr::Match {
@@ -710,20 +725,11 @@ fn desugar_equations(
             1 => eq.patterns[0].clone(),
             k => Pattern::Ctor(crate::types::ty::tuple_ctor_name(k), 0, eq.patterns.clone()),
         };
-        let mut guards: Vec<(Option<Expr>, Expr)> = Vec::with_capacity(eq.guards.len());
-        for (g, body) in &eq.guards {
-            // The equation's `where` scopes over its whole match — its guards
-            // AND its bodies (Haskell 2010 §4.4.3.1).
-            let guard = match g {
-                Some(g) => Some(wrap_equation_where(
-                    eq,
-                    desugar_expr(g.clone(), module)?,
-                    module,
-                )?),
-                None => None,
-            };
+        let mut guards: Vec<(Vec<crate::ast::Guard>, Expr)> = Vec::with_capacity(eq.guards.len());
+        for (gs, body) in &eq.guards {
+            let new_gs = desugar_guard_sequence(gs, eq, module)?;
             let body = wrap_equation_where(eq, desugar_expr(body.clone(), module)?, module)?;
-            guards.push((guard, body));
+            guards.push((new_gs, body));
         }
         arms.push(MatchArm {
             pattern,
@@ -800,7 +806,7 @@ fn equation_chain(
         let body = equation_chain(&branch_of(pattern, true), params, idx + 1, owner)?;
         arms.push(MatchArm {
             pattern: pattern.clone(),
-            guards: vec![(None, body)],
+            guards: vec![(Vec::new(), body)],
             span: e.span,
         });
     }
@@ -822,7 +828,7 @@ fn equation_chain(
         let body = equation_chain(&branch_of(&Pattern::Wild, true), params, idx + 1, owner)?;
         arms.push(MatchArm {
             pattern: Pattern::Wild,
-            guards: vec![(None, body)],
+            guards: vec![(Vec::new(), body)],
             span,
         });
     }
@@ -910,15 +916,12 @@ fn equation_arm(
     owner: crate::types::ty::ModuleId,
 ) -> Result<MatchArm, CompileError> {
     let mut guards = Vec::with_capacity(equation.guards.len());
-    for (guard, body) in &equation.guards {
+    for (gs, body) in &equation.guards {
         // The `where` clause scopes over the WHOLE equation (Haskell 2010
         // §4.4.3.3), i.e. over every one of its guard alternatives.
+        let new_gs = desugar_guard_sequence(gs, equation, owner)?;
         let body = wrap_equation_where(equation, desugar_expr(body.clone(), owner)?, owner)?;
-        let guard = match guard {
-            Some(g) => Some(desugar_expr(g.clone(), owner)?),
-            None => None,
-        };
-        guards.push((guard, body));
+        guards.push((new_gs, body));
     }
     Ok(MatchArm {
         pattern: Pattern::Wild,
@@ -942,6 +945,52 @@ fn wrap_equation_where(
         body: Box::new(body),
         span,
     })
+}
+
+/// Desugar one alternative's guard sequence, wrapping each expression in the
+/// equation's `where` block (which scopes over its guards and bodies).
+fn desugar_guard_sequence(
+    gs: &[crate::ast::Guard],
+    equation: &Equation,
+    owner: crate::types::ty::ModuleId,
+) -> Result<Vec<crate::ast::Guard>, CompileError> {
+    let mut out = Vec::with_capacity(gs.len());
+    for g in gs {
+        out.push(match g {
+            crate::ast::Guard::Bool(e) => crate::ast::Guard::Bool(wrap_equation_where(
+                equation,
+                desugar_expr(e.clone(), owner)?,
+                owner,
+            )?),
+            crate::ast::Guard::Pat(p, e) => crate::ast::Guard::Pat(
+                p.clone(),
+                wrap_equation_where(equation, desugar_expr(e.clone(), owner)?, owner)?,
+            ),
+            crate::ast::Guard::Let(ds) => {
+                // The equation's `where` scopes over the guard too: include it
+                // in the guard's let block so both groups are in scope.
+                let mut all = equation.where_decls.clone();
+                all.extend(ds.iter().cloned());
+                crate::ast::Guard::Let(desugar_decls(all, owner)?)
+            }
+        });
+    }
+    Ok(out)
+}
+
+fn desugar_expr_guards(
+    gs: Vec<crate::ast::Guard>,
+    owner: crate::types::ty::ModuleId,
+) -> Result<Vec<crate::ast::Guard>, CompileError> {
+    let mut out = Vec::with_capacity(gs.len());
+    for g in gs {
+        out.push(match g {
+            crate::ast::Guard::Bool(e) => crate::ast::Guard::Bool(desugar_expr(e, owner)?),
+            crate::ast::Guard::Pat(p, e) => crate::ast::Guard::Pat(p, desugar_expr(e, owner)?),
+            crate::ast::Guard::Let(ds) => crate::ast::Guard::Let(desugar_decls(ds, owner)?),
+        });
+    }
+    Ok(out)
 }
 
 /// Attach a definition-level `where` block to `body`.
@@ -1214,7 +1263,7 @@ fn check_equation_linearity(patterns: &[Pattern], span: Span) -> Result<(), Comp
 
 /// Whether an equation is written with no guard at all (`f x = e`).
 fn is_unconditional(equation: &Equation) -> bool {
-    matches!(equation.guards.as_slice(), [(None, _)])
+    matches!(equation.guards.as_slice(), [(gs, _)] if gs.is_empty())
 }
 
 /// Recursively desugar an expression: nested `let` blocks carry their own
@@ -1296,12 +1345,12 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
                                         arms: vec![
                                             crate::ast::MatchArm {
                                                 pattern: other,
-                                                guards: vec![(None, tail)],
+                                                guards: vec![(Vec::new(), tail)],
                                                 span,
                                             },
                                             crate::ast::MatchArm {
                                                 pattern: Pattern::Wild,
-                                                guards: vec![(None, fail_call)],
+                                                guards: vec![(Vec::new(), fail_call)],
                                                 span,
                                             },
                                         ],
@@ -1406,19 +1455,13 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
             arms: arms
                 .into_iter()
                 .map(|arm| {
+                    let mut guards = Vec::with_capacity(arm.guards.len());
+                    for (gs, b) in arm.guards {
+                        guards.push((desugar_expr_guards(gs, owner)?, desugar_expr(b, owner)?));
+                    }
                     Ok(MatchArm {
                         pattern: arm.pattern,
-                        guards: arm
-                            .guards
-                            .into_iter()
-                            .map(|(g, b)| {
-                                let g = match g {
-                                    Some(g) => Some(desugar_expr(g, owner)?),
-                                    None => None,
-                                };
-                                Ok((g, desugar_expr(b, owner)?))
-                            })
-                            .collect::<Result<Vec<_>, CompileError>>()?,
+                        guards,
                         span: arm.span,
                     })
                 })
@@ -1510,8 +1553,8 @@ mod tests {
         // The final alternative is the `otherwise` guard, which is the Prelude
         // constant — an ordinary `Ref`, not a keyword.
         assert!(matches!(
-            &arms[0].guards[1].0,
-            Some(Expr::Ref(n, _, _)) if n == "otherwise"
+            arms[0].guards[1].0.first(),
+            Some(crate::ast::Guard::Bool(Expr::Ref(n, _, _))) if n == "otherwise"
         ));
     }
 
@@ -1530,11 +1573,22 @@ mod tests {
         // tuple, one arm per equation, each arm's own pattern binding the names
         // the equation wrote).
         assert_eq!(arms.len(), 2);
-        assert!(matches!(
-            &arms[0].pattern,
-            Pattern::NumericLit(crate::ast::NumericLit::Fractional(v, _))
-                if **v == BigRational::from_integer(0.into())
-        ));
+        // A literal pattern is rewritten to `fresh` + `fresh == 0.0`
+        // (Haskell 2010 §3.17.2), so the arm's pattern is the fresh variable
+        // and its first guard is the equality test.
+        assert!(
+            matches!(&arms[0].pattern, Pattern::Var(n) if n.starts_with("$lit")),
+            "literal arm must bind a fresh variable, got {:?}",
+            arms[0].pattern
+        );
+        assert!(
+            matches!(
+                arms[0].guards[0].0.first(),
+                Some(crate::ast::Guard::Bool(Expr::Apply { .. }))
+            ),
+            "literal arm must guard on `==`, got {:?}",
+            arms[0].guards[0].0
+        );
         assert!(matches!(&arms[1].pattern, Pattern::Var(n) if n == "x"));
         assert!(
             matches!(&arms[1].guards[0].1, Expr::Ref(n, _, _) if n == "x"),

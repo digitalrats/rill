@@ -389,13 +389,16 @@ fn let_guards_and_guard_sequences() {
 
 #[test]
 fn where_on_case_alternatives_and_guarded_equations() {
-    let alt = "f x = case x of { Just y -> y + z where z = 1.0; Nothing -> 0.0 };";
+    // GHC 9.10.3 requires the `where` block of a case alternative to be
+    // braced (or layout-indented); `where z = 1.0` on one line is a parse
+    // error there, so the valid braced form is what this pins.
+    let alt = "f x = case x of { Just y -> y + z where { z = 1.0 }; Nothing -> 0.0 };";
     assert_float(alt, "f (Just 2.0)", 3.0);
     assert_float(alt, "f Nothing", 0.0);
     let eq = "g x | x > 0.0 = x + y | otherwise = 0.0 where y = 10.0;";
     assert_float(eq, "g 1.5", 11.5);
     assert_float(eq, "g (0.0 - 1.0)", 0.0);
-    let cg = "h x = case x of { Just y | y > 0.0 -> y + z where z = 1.0; _ -> 0.0 };";
+    let cg = "h x = case x of { Just y | y > 0.0 -> y + z where { z = 1.0 }; _ -> 0.0 };";
     assert_float(cg, "h (Just 2.0)", 3.0);
     assert_float(cg, "h (Just 0.0)", 0.0);
 }

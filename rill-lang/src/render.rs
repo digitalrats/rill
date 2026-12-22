@@ -750,19 +750,36 @@ fn render_expr(expr: &Expr, buf: &mut String, outer_bp: u8) -> Result<(), Compil
             write!(buf, " of {{ ").ok();
             for arm in arms {
                 render_pattern(&arm.pattern, buf);
-                for (g, body) in &arm.guards {
+                for (gs, body) in &arm.guards {
                     // An alternative with NO guard (`pattern -> body`) renders
                     // without a `| guard` prefix; a written guard — even one
                     // that happens to be `True` — renders explicitly.
-                    match g {
-                        None => {
-                            write!(buf, " -> ").ok();
+                    if gs.is_empty() {
+                        write!(buf, " -> ").ok();
+                    } else {
+                        write!(buf, " | ").ok();
+                        for (i, g) in gs.iter().enumerate() {
+                            if i > 0 {
+                                write!(buf, ", ").ok();
+                            }
+                            match g {
+                                crate::ast::Guard::Bool(e) => render_expr(e, buf, 0)?,
+                                crate::ast::Guard::Pat(p, e) => {
+                                    render_pattern(p, buf);
+                                    write!(buf, " <- ").ok();
+                                    render_expr(e, buf, 0)?;
+                                }
+                                crate::ast::Guard::Let(ds) => {
+                                    write!(buf, "let {{ ").ok();
+                                    for d in ds {
+                                        render_decl(d, buf, 0)?;
+                                        write!(buf, "; ").ok();
+                                    }
+                                    write!(buf, "}}").ok();
+                                }
+                            }
                         }
-                        Some(g) => {
-                            write!(buf, " | ").ok();
-                            render_expr(g, buf, 0)?;
-                            write!(buf, " -> ").ok();
-                        }
+                        write!(buf, " -> ").ok();
                     }
                     render_expr(body, buf, 0)?;
                 }

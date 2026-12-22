@@ -54,7 +54,7 @@ pub(crate) fn pattern_vars(p: &Pattern) -> Vec<String> {
 /// statically-usable unguarded form.
 pub(crate) fn unguarded_arm_body(arm: &MatchArm) -> Option<&Expr> {
     match arm.guards.as_slice() {
-        [(None, body)] => Some(body),
+        [(gs, body)] if gs.is_empty() => Some(body),
         _ => None,
     }
 }
@@ -148,18 +148,39 @@ pub(crate) fn substitute(e: &Expr, subst: &HashMap<String, Expr>) -> Expr {
                     for v in pattern_vars(&arm.pattern) {
                         inner.remove(&v);
                     }
+                    let guards =
+                        arm.guards
+                            .iter()
+                            .map(|(gs, b)| {
+                                let mut out = Vec::with_capacity(gs.len());
+                                let mut gsubst = inner.clone();
+                                for g in gs {
+                                    match g {
+                                        crate::ast::Guard::Bool(e) => out
+                                            .push(crate::ast::Guard::Bool(substitute(e, &gsubst))),
+                                        crate::ast::Guard::Pat(p, e) => {
+                                            out.push(crate::ast::Guard::Pat(
+                                                p.clone(),
+                                                substitute(e, &gsubst),
+                                            ));
+                                            for v in pattern_vars(p) {
+                                                gsubst.remove(&v);
+                                            }
+                                        }
+                                        crate::ast::Guard::Let(ds) => {
+                                            for d in ds {
+                                                gsubst.remove(d.name());
+                                            }
+                                            out.push(crate::ast::Guard::Let(ds.clone()));
+                                        }
+                                    }
+                                }
+                                (out, substitute(b, &gsubst))
+                            })
+                            .collect();
                     MatchArm {
                         pattern: arm.pattern.clone(),
-                        guards: arm
-                            .guards
-                            .iter()
-                            .map(|(g, b)| {
-                                (
-                                    g.as_ref().map(|g| substitute(g, &inner)),
-                                    substitute(b, &inner),
-                                )
-                            })
-                            .collect(),
+                        guards,
                         span: arm.span,
                     }
                 })
@@ -310,11 +331,32 @@ fn occurrences(e: &Expr, name: &str) -> usize {
                 for arm in arms {
                     // A pattern binding the name shadows it in that arm only.
                     if !pattern_binds(&arm.pattern, name) {
-                        for (guard, body) in &arm.guards {
-                            if let Some(g) = guard {
-                                walk(g, name, count);
+                        for (gs, body) in &arm.guards {
+                            let mut shadowed = false;
+                            for g in gs {
+                                match g {
+                                    crate::ast::Guard::Bool(e) => walk(e, name, count),
+                                    crate::ast::Guard::Pat(p, e) => {
+                                        walk(e, name, count);
+                                        if pattern_binds(p, name) {
+                                            shadowed = true;
+                                        }
+                                    }
+                                    crate::ast::Guard::Let(ds) => {
+                                        for d in ds {
+                                            if !d.is_type_declaration() {
+                                                walk(d.body(), name, count);
+                                                if d.name() == name {
+                                                    shadowed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            walk(body, name, count);
+                            if !shadowed {
+                                walk(body, name, count);
+                            }
                         }
                     }
                 }
@@ -495,9 +537,18 @@ pub(crate) fn walk_subexprs(e: &Expr, f: &mut impl FnMut(&Expr)) {
         } => {
             f(scrutinee);
             for arm in arms {
-                for (g, b) in &arm.guards {
-                    if let Some(g) = g {
-                        f(g);
+                for (gs, b) in &arm.guards {
+                    for g in gs {
+                        match g {
+                            crate::ast::Guard::Bool(e) | crate::ast::Guard::Pat(_, e) => f(e),
+                            crate::ast::Guard::Let(ds) => {
+                                for d in ds {
+                                    if !d.is_type_declaration() {
+                                        f(d.body());
+                                    }
+                                }
+                            }
+                        }
                     }
                     f(b);
                 }
@@ -541,7 +592,21 @@ pub(crate) fn expr_nodes(e: &Expr) -> usize {
                 + arms
                     .iter()
                     .flat_map(|a| a.guards.iter())
-                    .map(|(_, b)| expr_nodes(b))
+                    .map(|(gs, b)| {
+                        gs.iter()
+                            .map(|g| match g {
+                                crate::ast::Guard::Bool(e) | crate::ast::Guard::Pat(_, e) => {
+                                    expr_nodes(e)
+                                }
+                                crate::ast::Guard::Let(ds) => ds
+                                    .iter()
+                                    .filter(|d| !d.is_type_declaration())
+                                    .map(|d| expr_nodes(d.body()))
+                                    .sum::<usize>(),
+                            })
+                            .sum::<usize>()
+                            + expr_nodes(b)
+                    })
                     .sum::<usize>()
         }
         Expr::Neg(inner, _) | Expr::Annot { expr: inner, .. } => 1 + expr_nodes(inner),
@@ -685,8 +750,16 @@ fn is_free_in(e: &Expr, name: &str) -> bool {
                     {
                         return false;
                     }
-                    arm.guards.iter().any(|(g, b)| {
-                        g.as_ref().is_some_and(|g| is_free_in(g, name)) || is_free_in(b, name)
+                    arm.guards.iter().any(|(gs, b)| {
+                        gs.iter().any(|g| match g {
+                            crate::ast::Guard::Bool(e) | crate::ast::Guard::Pat(_, e) => {
+                                is_free_in(e, name)
+                            }
+                            crate::ast::Guard::Let(ds) => ds
+                                .iter()
+                                .filter(|d| !d.is_type_declaration())
+                                .any(|d| d.name() == name || is_free_in(d.body(), name)),
+                        }) || is_free_in(b, name)
                     })
                 })
         }
@@ -1662,38 +1735,85 @@ fn reduce_expr(
                         .into_iter()
                         .collect();
                     let arm_resolve = with_shadow(resolve, &bound);
+                    let guards = arm
+                        .guards
+                        .iter()
+                        .map(|(gs, b)| {
+                            let mut out = Vec::with_capacity(gs.len());
+                            let mut gbound: HashSet<String> = bound.clone();
+                            for g in gs {
+                                match g {
+                                    crate::ast::Guard::Bool(e) => {
+                                        let re = {
+                                            let gr = with_shadow(resolve, &gbound);
+                                            reduce_expr(
+                                                e, &gr, owner_of, module, cafs, reducing, cycle,
+                                                mode,
+                                            )
+                                        };
+                                        out.push(crate::ast::Guard::Bool(re));
+                                    }
+                                    crate::ast::Guard::Pat(p, e) => {
+                                        let re = {
+                                            let gr = with_shadow(resolve, &gbound);
+                                            reduce_expr(
+                                                e, &gr, owner_of, module, cafs, reducing, cycle,
+                                                mode,
+                                            )
+                                        };
+                                        out.push(crate::ast::Guard::Pat(p.clone(), re));
+                                        for v in crate::reduce::pattern_vars(p) {
+                                            gbound.insert(v);
+                                        }
+                                    }
+                                    crate::ast::Guard::Let(ds) => {
+                                        let rds: Vec<crate::ast::Decl> = ds
+                                            .iter()
+                                            .map(|d| {
+                                                if d.is_type_declaration() {
+                                                    d.clone()
+                                                } else {
+                                                    crate::ast::Decl::Eval {
+                                                        module: d.module(),
+                                                        name: d.name().to_string(),
+                                                        body: reduce_expr(
+                                                            d.body(),
+                                                            &arm_resolve,
+                                                            owner_of,
+                                                            module,
+                                                            cafs,
+                                                            reducing,
+                                                            cycle,
+                                                            mode,
+                                                        ),
+                                                        where_decls: d.where_decls().to_vec(),
+                                                        sig: d.sig().cloned(),
+                                                        bang: d.is_bang(),
+                                                        wrote_params: d.wrote_params(),
+                                                        span: d.body().span(),
+                                                    }
+                                                }
+                                            })
+                                            .collect();
+                                        for d in &rds {
+                                            if !d.is_type_declaration() {
+                                                gbound.insert(d.name().to_string());
+                                            }
+                                        }
+                                        out.push(crate::ast::Guard::Let(rds));
+                                    }
+                                }
+                            }
+                            let br = with_shadow(resolve, &gbound);
+                            (
+                                out,
+                                reduce_expr(b, &br, owner_of, module, cafs, reducing, cycle, mode),
+                            )
+                        })
+                        .collect();
                     MatchArm {
                         pattern: arm.pattern.clone(),
-                        guards: arm
-                            .guards
-                            .iter()
-                            .map(|(g, b)| {
-                                (
-                                    g.as_ref().map(|g| {
-                                        reduce_expr(
-                                            g,
-                                            &arm_resolve,
-                                            owner_of,
-                                            module,
-                                            cafs,
-                                            reducing,
-                                            cycle,
-                                            mode,
-                                        )
-                                    }),
-                                    reduce_expr(
-                                        b,
-                                        &arm_resolve,
-                                        owner_of,
-                                        module,
-                                        cafs,
-                                        reducing,
-                                        cycle,
-                                        mode,
-                                    ),
-                                )
-                            })
-                            .collect(),
+                        guards,
                         span: arm.span,
                     }
                 })

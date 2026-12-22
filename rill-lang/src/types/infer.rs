@@ -2274,7 +2274,22 @@ fn collect_let_decls<'a>(e: &'a Expr, out: &mut Vec<&'a Decl>) {
         } => {
             collect_let_decls(scrutinee, out);
             for arm in arms {
-                for (_, b) in &arm.guards {
+                for (gs, b) in &arm.guards {
+                    for g in gs {
+                        match g {
+                            crate::ast::Guard::Bool(e) | crate::ast::Guard::Pat(_, e) => {
+                                collect_let_decls(e, out)
+                            }
+                            crate::ast::Guard::Let(ds) => {
+                                for d in ds {
+                                    if !d.is_type_declaration() {
+                                        out.push(d);
+                                        collect_let_decls(d.body(), out);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     collect_let_decls(b, out);
                 }
             }
@@ -2465,11 +2480,32 @@ fn collect_static_calls(
                 for v in pattern_vars(&arm.pattern) {
                     inner.insert(v);
                 }
-                for (g, b) in &arm.guards {
-                    if let Some(g) = g {
-                        collect_static_calls(g, src, &inner, nodes, out);
+                for (gs, b) in &arm.guards {
+                    let mut gbound = inner.clone();
+                    for g in gs {
+                        match g {
+                            crate::ast::Guard::Bool(e) | crate::ast::Guard::Pat(_, e) => {
+                                collect_static_calls(e, src, &gbound, nodes, out);
+                            }
+                            crate::ast::Guard::Let(ds) => {
+                                for d in ds {
+                                    inner.insert(d.name().to_string());
+                                    gbound.insert(d.name().to_string());
+                                }
+                                for d in ds {
+                                    if !d.is_type_declaration() {
+                                        collect_static_calls(d.body(), src, &gbound, nodes, out);
+                                    }
+                                }
+                            }
+                        }
+                        if let crate::ast::Guard::Pat(p, _) = g {
+                            for v in pattern_vars(p) {
+                                gbound.insert(v);
+                            }
+                        }
                     }
-                    collect_static_calls(b, src, &inner, nodes, out);
+                    collect_static_calls(b, src, &gbound, nodes, out);
                 }
             }
         }
@@ -7376,11 +7412,31 @@ fn collect_ref_names_scoped(e: &Expr, bound: &HashSet<String>, out: &mut HashSet
             for arm in arms {
                 let mut inner = bound.clone();
                 pattern_bound_names(&arm.pattern, &mut inner);
-                for (guard, body) in &arm.guards {
-                    if let Some(g) = guard {
-                        collect_ref_names_scoped(g, &inner, out);
+                for (gs, body) in &arm.guards {
+                    let mut gbound = inner.clone();
+                    for g in gs {
+                        match g {
+                            crate::ast::Guard::Bool(e) | crate::ast::Guard::Pat(_, e) => {
+                                collect_ref_names_scoped(e, &gbound, out);
+                            }
+                            crate::ast::Guard::Let(ds) => {
+                                for d in ds {
+                                    if !d.is_type_declaration() {
+                                        gbound.insert(d.name().to_string());
+                                    }
+                                }
+                                for d in ds {
+                                    if !d.is_type_declaration() {
+                                        collect_ref_names_scoped(d.body(), &gbound, out);
+                                    }
+                                }
+                            }
+                        }
+                        if let crate::ast::Guard::Pat(p, _) = g {
+                            pattern_bound_names(p, &mut gbound);
+                        }
                     }
-                    collect_ref_names_scoped(body, &inner, out);
+                    collect_ref_names_scoped(body, &gbound, out);
                 }
             }
         }
@@ -9427,26 +9483,145 @@ fn value_instantiate(t: &ValueTy, fresh: &HashMap<TypeVarId, TypeVarId>) -> Valu
 /// takes its representation from there (`f :: Integer -> Integer; f p = case p
 /// of { 2 -> 5; _ -> p }`), instead of defaulting to `Int` and contradicting the
 /// declaration.
+/// Pin the scrutinee type of a pattern guard from the pattern's constructor.
+///
+/// A pattern guard `Just y <- e` is a match: `e`'s type must be `Maybe a`, and
+/// `y : a`. The ordinary `case` path pins the scrutinee in `infer_match_expr`
+/// before binding the pattern; a guard has no such pre-pass, so the pin happens
+/// here: the constructor's sum and arity determine the expected type, and the
+/// pattern's payload binding (`bind_pattern`) then resolves `y` from it.
+fn pin_pattern_scrutinee(
+    ctx: &mut Ctx,
+    pat: &Pattern,
+    vty: &ValueTy,
+    span: Span,
+) -> Result<(), CompileError> {
+    match pat.shape() {
+        Pattern::Ctor(name, owner, _) => {
+            if let Some(wrapper) = ctx.env.newtype_of_ctor(name) {
+                let wrapper = wrapper.to_string();
+                let arity = ctx.env.newtype_info(&wrapper).map_or(0, |i| i.arity());
+                let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
+                let ty = ValueTy::Con(
+                    ctx.env.intern(&wrapper),
+                    ctx.env.tycon_owner_in(&wrapper, ctx.module),
+                    args,
+                );
+                unify_value(&ctx.env, vty, &ty, &mut ctx.subst, span)?;
+                return Ok(());
+            }
+            let sum_name = match ctx.subst.resolve_value(vty) {
+                ValueTy::Con(n, _, _)
+                    if ctx
+                        .data_of(&n.as_str(&ctx.env))
+                        .is_some_and(|i| !i.constructors().is_empty()) =>
+                {
+                    n.as_str(&ctx.env)
+                }
+                _ => match sum_types_with_ctor(ctx, name).first() {
+                    Some((n, _)) => n.clone(),
+                    None => return Ok(()),
+                },
+            };
+            let resolved = ctx.subst.resolve_value(vty);
+            let scrutinee_args: Vec<ValueTy> = match &resolved {
+                ValueTy::Con(_, _, a) => a.clone(),
+                _ => vec![],
+            };
+            let arity = scrutinee_args.len().max(
+                ctx.env
+                    .ctor_sum_arity_at(name, *owner)
+                    .or_else(|| ctx.env.type_ctor_arity_in(&sum_name, ctx.module))
+                    .unwrap_or(0),
+            );
+            let mut args = scrutinee_args;
+            while args.len() < arity {
+                args.push(ctx.fresh_vty());
+            }
+            let ty = ValueTy::Con(
+                ctx.env.intern(&sum_name),
+                ctx.env.tycon_owner_in(&sum_name, ctx.module),
+                args,
+            );
+            unify_value(&ctx.env, vty, &ty, &mut ctx.subst, span)?;
+            Ok(())
+        }
+        Pattern::Record(ctor, owner, _) => {
+            // A record pattern's constructor: resolve its type and pin.
+            let ty_name = ctx
+                .env
+                .type_of_ctor(ctor, ctx.module)
+                .unwrap_or_else(|| ctor.to_string());
+            let arity = ctx
+                .env
+                .type_ctor_arity_in(&ty_name, ctx.module)
+                .unwrap_or(0);
+            let args = (0..arity).map(|_| ctx.fresh_vty()).collect();
+            let ty = ValueTy::Con(
+                ctx.env.intern(&ty_name),
+                ctx.env.tycon_owner_in(&ty_name, ctx.module),
+                args,
+            );
+            let _ = owner;
+            unify_value(&ctx.env, vty, &ty, &mut ctx.subst, span)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn infer_guarded_arm_body(
     ctx: &mut Ctx,
     arm: &MatchArm,
     result: &mut Option<ValueTy>,
     expected: Option<ValueTy>,
 ) -> Result<(), CompileError> {
-    for (g, body) in &arm.guards {
-        if let Some(g) = g {
-            let gt = infer_expr(ctx, g)?;
-            if gt.arity_out() != 1
-                || !matches!(ctx.subst.resolve_value(&gt.vty), t if t == ValueTy::bool_ty(&ctx.env))
-            {
-                return Err(CompileError::Type {
-                    msg: "match guard must be a Bool value".into(),
-                    span: g.span(),
-                });
+    for (gs, body) in &arm.guards {
+        // Each alternative's guard sequence is checked in a scope that starts
+        // at the arm's pattern bindings (already in ctx.locals) and grows with
+        // the bindings each guard introduces (Haskell 2010 §3.13: bindings
+        // introduced by a guard are in scope in the following guards and the
+        // body). The whole sequence has one result, so the added bindings are
+        // only visible inside this alternative.
+        let saved = ctx.locals.clone();
+        let mut pushed = 0usize;
+        for g in gs {
+            match g {
+                crate::ast::Guard::Bool(e) => {
+                    let gt = infer_expr(ctx, e)?;
+                    if gt.arity_out() != 1
+                        || !matches!(ctx.subst.resolve_value(&gt.vty), t if t == ValueTy::bool_ty(&ctx.env))
+                    {
+                        return Err(CompileError::Type {
+                            msg: "match guard must be a Bool value".into(),
+                            span: e.span(),
+                        });
+                    }
+                }
+                crate::ast::Guard::Pat(pat, e) => {
+                    let et = infer_expr(ctx, e)?;
+                    if et.arity_out() != 1 {
+                        return Err(CompileError::Type {
+                            msg: "pattern guard expression must be a value".into(),
+                            span: e.span(),
+                        });
+                    }
+                    pin_pattern_scrutinee(ctx, pat, &et.vty, e.span())?;
+                    bind_pattern(ctx, pat, &et.vty, "", e.span())?;
+                }
+                crate::ast::Guard::Let(ds) => {
+                    ctx.push_scope();
+                    pushed += 1;
+                    infer_decl_group_scoped(ctx, ds, false)?;
+                }
             }
         }
         let bt = infer_expr_expected(ctx, body, expected.clone())?;
         let bv = arm_result_vty(&ctx.env, bt, body, body.span())?;
+        for _ in 0..pushed {
+            ctx.pop_scope();
+        }
+        ctx.locals = saved;
         if let Some(acc) = result {
             unify_value(&ctx.env, acc, &bv, &mut ctx.subst, body.span())?;
         } else {
@@ -9457,9 +9632,9 @@ fn infer_guarded_arm_body(
 }
 
 /// An arm is "guarded" if it has more than one alternative or its first
-/// alternative carries a guard expression (the bare `-> body` form has none).
+/// alternative carries a guard sequence (the bare `-> body` form has none).
 fn arm_is_guarded(arm: &MatchArm) -> bool {
-    arm.guards.len() > 1 || !matches!(arm.guards.first(), Some((None, _)))
+    arm.guards.len() > 1 || !matches!(arm.guards.first(), Some((gs, _)) if gs.is_empty())
 }
 
 /// Whether an arm's guard alternatives END in an unconditional fallback — a
@@ -9477,19 +9652,23 @@ fn arm_ends_unconditionally(arm: &MatchArm) -> bool {
     match arm.guards.last() {
         // A written alternative with NO guard is the bare `pattern -> body`
         // form, which always matches.
-        Some((None, _)) => true,
-        Some((Some(flag), _)) => guard_is_always_true(flag),
+        Some((gs, _)) if gs.is_empty() => true,
+        Some((gs, _)) => gs.iter().all(guard_is_always_true),
         None => false,
     }
 }
 
-/// Whether a guard expression is unconditionally true by construction: the
-/// literal `True`, or the Prelude constant `otherwise`.
-fn guard_is_always_true(guard: &Expr) -> bool {
+/// Whether a guard is unconditionally true by construction: the literal `True`,
+/// the Prelude constant `otherwise`, or a `let` guard (which always succeeds).
+fn guard_is_always_true(guard: &crate::ast::Guard) -> bool {
     match guard {
         // The Report spells the constructor `True`; the lowercase spelling is
         // an alias the parser resolves to the same reference.
-        Expr::Ref(name, _, _) => name == "True" || name == "otherwise",
+        crate::ast::Guard::Bool(Expr::Ref(name, _, _)) => name == "True" || name == "otherwise",
+        crate::ast::Guard::Bool(Expr::Ctor { ctor, fields, .. }) => {
+            ctor == "True" && fields.is_empty()
+        }
+        crate::ast::Guard::Let(_) => true,
         _ => false,
     }
 }

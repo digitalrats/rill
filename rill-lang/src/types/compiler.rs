@@ -167,7 +167,7 @@ pub fn st_family_instances() -> Vec<crate::ast::Decl> {
         scrutinee: Box::new(scrut),
         arms: vec![MatchArm {
             pattern: pat,
-            guards: vec![(None, body)],
+            guards: vec![(Vec::new(), body)],
             span: sp,
         }],
         span: sp,
