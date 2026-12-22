@@ -1252,49 +1252,67 @@ fn desugar_expr(e: Expr, owner: crate::types::ty::ModuleId) -> Result<Expr, Comp
                 // every `do` block in the language.
                 let action = match stmt {
                     DoStmt::Bind(pattern, e) => {
-                        // `do { p <- e; stmts } ≡ e >>= \p -> do { stmts }`
-                        // (Haskell 2010 §3.14). A VARIABLE pattern is the λ the
-                        // Report writes; any other pattern is a λ whose binder
-                        // is destructured, which is the same `>>=` with a
-                        // `case`-shaped body.
+                        // Haskell 2010 §3.14:
+                        //
+                        //   do { p <- e; stmts } ≡ let ok p = do { stmts }
+                        //                             ok _ = fail "…"
+                        //                         in e >>= ok
+                        //
+                        // A VARIABLE pattern is the common case (`ok x` matches
+                        // every value): `e >>= \x -> do { stmts }`. Any other
+                        // pattern tests the bound value and calls `fail` on a
+                        // mismatch. The Report's `ok` helper is inlined as
+                        // `\$x -> case $x of { p -> do { stmts }; _ -> fail "…" }`,
+                        // which has the same meaning and lets the `>>=` context
+                        // fix the monad before the `fail` call is typed.
                         let action = desugar_expr(*e, owner)?;
-                        let body = Box::new(tail);
-                        let lam = match pattern {
-                            Pattern::Var(name) => Expr::Lambda {
-                                param: Box::new(Param {
-                                    name,
-                                    span,
-                                    bang: false,
-                                }),
-                                body,
-                                span,
-                            },
-                            // `p <- e`: bind the whole result to a fresh name and
-                            // match `p` in the body.
-                            other => {
-                                let fresh = "$bind".to_string();
-                                let inner = Expr::Lambda {
+                        match pattern {
+                            Pattern::Var(name) => {
+                                let lam = Expr::Lambda {
                                     param: Box::new(Param {
-                                        name: fresh.clone(),
+                                        name,
+                                        span,
+                                        bang: false,
+                                    }),
+                                    body: Box::new(tail),
+                                    span,
+                                };
+                                tail = Expr::apply_chain(">>=", vec![action, lam], owner, span);
+                                continue;
+                            }
+                            other => {
+                                let msg =
+                                    string_literal_expr("do: pattern match failure", owner, span);
+                                let fail_call = Expr::apply_chain("fail", vec![msg], owner, span);
+                                let scrut = format!("$x{}", span.start);
+                                let lam = Expr::Lambda {
+                                    param: Box::new(Param {
+                                        name: scrut.clone(),
                                         span,
                                         bang: false,
                                     }),
                                     body: Box::new(Expr::Match {
-                                        scrutinee: Box::new(Expr::Ref(fresh, owner, span)),
-                                        arms: vec![crate::ast::MatchArm {
-                                            pattern: other,
-                                            guards: vec![(None, *body)],
-                                            span,
-                                        }],
+                                        scrutinee: Box::new(Expr::Ref(scrut, owner, span)),
+                                        arms: vec![
+                                            crate::ast::MatchArm {
+                                                pattern: other,
+                                                guards: vec![(None, tail)],
+                                                span,
+                                            },
+                                            crate::ast::MatchArm {
+                                                pattern: Pattern::Wild,
+                                                guards: vec![(None, fail_call)],
+                                                span,
+                                            },
+                                        ],
                                         span,
                                     }),
                                     span,
                                 };
-                                inner
+                                tail = Expr::apply_chain(">>=", vec![action, lam], owner, span);
+                                continue;
                             }
-                        };
-                        tail = Expr::apply_chain(">>=", vec![action, lam], owner, span);
-                        continue;
+                        }
                     }
                     DoStmt::Stmt(e) => {
                         // `e >> rest`: the action takes no continuation, so the

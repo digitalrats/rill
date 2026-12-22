@@ -3692,38 +3692,20 @@ impl<'a> Parser<'a> {
             if self.peek().tok == Tok::RBrace {
                 break;
             }
-            // `Wire` is `_`: a legal bind TARGET (`_ <- e` binds nothing,
-            // Haskell 2010 §3.17). It is not an expression, so the branch below
-            // must accept it here rather than fall through to `parse_expr`.
-            if matches!(self.peek().tok, Tok::Ident(_) | Tok::Wire) {
-                // `x <- e` (bind) or a bare expression.
+            // A `do` statement whose left side is a PATTERN: `pat <- e`
+            // (Haskell 2010 §3.14). `_ <- e` binds nothing; `x <- e` a variable;
+            // `Just x <- e`, `(a, b) <- e`, `[a] <- e`, `r@(x : _) <- e` any
+            // other pattern. Try a pattern first; if no `<-` follows, rewind
+            // and parse the statement as an ordinary expression.
+            if is_pattern_start(&self.peek().tok)
+                || matches!(self.peek().tok, Tok::Ident(_) | Tok::Wire)
+            {
                 let save = self.pos();
-                // `_ <- e` binds NOTHING and is legal (Haskell 2010 §3.17 makes
-                // `_` a pattern, and a `do` statement's left side is a pattern —
-                // measured on GHC 9.10.3, `do { _ <- return 5; print "ok" }`
-                // runs). `_` is a reserved identifier, so `Param { name: "_" }`
-                // is the existing spelling for "binds nothing" and every
-                // consumer already skips it.
-                let wire = self.peek().tok == Tok::Wire;
-                if wire {
-                    let t = self.bump();
+                if let Ok(pat) = self.parse_pattern() {
                     if self.peek().tok == Tok::LArrow {
                         self.bump();
                         let e = self.parse_expr(0, true)?;
-                        stmts.push(DoStmt::Bind(crate::ast::Pattern::Wild, e));
-                        if braced {
-                            self.eat(&Tok::Semi)?;
-                        }
-                        continue;
-                    }
-                    self.seek(save);
-                    let _ = t;
-                }
-                if let Ok((n, _)) = self.expect_ident() {
-                    if self.peek().tok == Tok::LArrow {
-                        self.bump();
-                        let e = self.parse_expr(0, true)?;
-                        stmts.push(DoStmt::Bind(crate::ast::Pattern::Var(n), e));
+                        stmts.push(DoStmt::Bind(pat, e));
                         if braced {
                             self.eat(&Tok::Semi)?;
                         }

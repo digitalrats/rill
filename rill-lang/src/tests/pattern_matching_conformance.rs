@@ -406,13 +406,16 @@ fn where_on_case_alternatives_and_guarded_equations() {
 
 #[test]
 fn do_pattern_binds_translate_through_fail() {
-    let ok = "case (do { Just x <- Just 3.0; return x }) of { Just v -> v; Nothing -> 0.0 }";
+    // GHC 9.10.3: a `do` pattern binds against the UNWRAPPED element of the
+    // monadic action (`Just x <- Just (Just 3.0)`), so the inner value is the
+    // `Maybe Double` here.
+    let ok = "case (do { Just x <- Just (Just (3.0 :: Double)); return x }) of { Just v -> v; Nothing -> 0.0 }";
     assert_float("", ok, 3.0);
-    let fail = "case (do { Just x <- (Nothing :: Maybe Double); return x }) of { Just v -> v; Nothing -> 9.0 }";
+    let fail = "case (do { Just x <- (Nothing :: Maybe (Maybe Double)); return x }) of { Just v -> v; Nothing -> 9.0 }";
     assert_float("", fail, 9.0);
-    let tup = "case (do { (a, b) <- Just (1.0, 2.0); return (a + b) }) of { Just v -> v; Nothing -> 0.0 }";
+    let tup = "case (do { (a, b) <- Just ((1.0 :: Double), 2.0); return (a + b) }) of { Just v -> v; Nothing -> 0.0 }";
     assert_float("", tup, 3.0);
-    let list = "do { Just x <- [Just 1.0, Nothing, Just 2.0]; return x }";
+    let list = "do { Just x <- [Just (1.0 :: Double), Nothing, Just 2.0]; return x }";
     assert_float_list("", list, &[1.0, 2.0]);
 }
 

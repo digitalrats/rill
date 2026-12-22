@@ -3832,6 +3832,7 @@ instance Applicative Maybe where {
 instance Monad Maybe where {
     return x = Just x;
     (>>=) m f = case m of { Nothing -> Nothing; Just x -> f x; };
+    fail s = Nothing;
 }
 instance Applicative [] where {
     pure x = x : [];
@@ -3840,6 +3841,7 @@ instance Applicative [] where {
 instance Monad [] where {
     return x = x : [];
     (>>=) xs f = concatMap f xs;
+    fail s = [];
 }
 
 -- A transactional variable: shared between threads by design, so it carries NO
@@ -4205,8 +4207,13 @@ class (Applicative m) => Monad m where {
     return :: a -> m a;
     (>>=) :: m a -> (a -> m b) -> m b;
     (>>) :: m a -> m b -> m b;
+    --  Haskell 2010 §4.3.2: `fail :: String -> m a`, with the default
+    --  `fail s = error s`. Used by the `do` pattern-bind translation (§3.14)
+    --  when a bound pattern fails to match (`Just x <- Nothing`).
+    fail :: String -> m a;
     --  GHC 9.10.3 class default :: `m >> k = m >>= \_ -> k`.
     (>>) m k = (>>=) m (\_ -> k);
+    fail s = error s;
 }
 
 class Monoid m where { mempty :: m; mappend :: m -> m -> m; }
