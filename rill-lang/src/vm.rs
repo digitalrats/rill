@@ -16,8 +16,8 @@ use rill_core::traits::{Algorithm, ParamValue};
 
 use crate::arena::{Arena, ArenaRef, BufferPool, Value};
 use crate::error::CompileError;
-use crate::ir::{BuiltinSpec, Ir};
-use crate::program::{build_builtin, BuiltinInst, Heap, Machine, WorldConfig, WorldState};
+use crate::ir::Ir;
+use crate::program::{Heap, Machine, WorldConfig, WorldState};
 
 /// The execution state: memory manager, value machine, and the external world.
 pub(crate) struct Vm<T: Transcendental, const BUF: usize> {
@@ -118,6 +118,7 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
         self.heap.st_cells.clear();
         self.heap.states.clear();
         self.heap.states.push(crate::program::StateKind::World);
+        self.heap.world_handle = crate::program::WORLD_TOKEN;
         self.heap.world_region_stack.clear();
         self.heap.block_len = BUF;
         self.world.params_meta = ir.params.clone();
@@ -155,27 +156,6 @@ impl<T: Transcendental, const BUF: usize> Vm<T, BUF> {
     /// The buffer pool for this seat: a view over the world's page source.
     fn alloc_page_budget(&self, _ir: &Ir) -> PagePool<T> {
         PagePool::new(std::rc::Rc::clone(&self.heap.pages), BUF)
-    }
-
-    /// Create the built-in described by `recipe` and return its table index.
-    pub(crate) fn create_builtin(&mut self, recipe: &BuiltinSpec) -> Result<u32, CompileError> {
-        let sample_rate = self.world.params.sample_rate;
-        let Self { heap, world, .. } = self;
-        let algo = build_builtin(
-            recipe,
-            world.config.ffi.as_ref(),
-            sample_rate,
-            Some(&mut heap.page_pool),
-        )?;
-        let id = world.builtins.len() as u32;
-        world.builtins.push(Some(BuiltinInst {
-            algo,
-            refs: crate::arena::BuiltinRefCount::fresh(),
-        }));
-        if let Some(region) = heap.regions.last_mut() {
-            region.builtins.push(id);
-        }
-        Ok(id)
     }
 
     /// Free every instance no value refers to any more.

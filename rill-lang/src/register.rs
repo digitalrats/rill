@@ -177,7 +177,7 @@ pub fn register_foreign_generators<T: Transcendental + 'static>(
         ("square", Waveform::Square),
         ("triangle", Waveform::Triangle),
     ] {
-        ffi.register_block(name, move |_p: &[f64], sr: f32, _alloc| {
+        ffi.register_block_generator(name, 3, move |_p: &[f64], sr: f32, _alloc| {
             let mut osc = BasicOscillator::<T>::new(wave, 440.0, T::ZERO);
             Algorithm::init(&mut osc, sr);
             Box::new(OscBuiltin { osc })
@@ -192,7 +192,7 @@ pub fn register_foreign_generators<T: Transcendental + 'static>(
         ("noise_pink", NoiseType::Pink),
         ("noise_brown", NoiseType::Brown),
     ] {
-        ffi.register_block(name, move |_p: &[f64], _sr: f32, _alloc| {
+        ffi.register_block_generator(name, 1, move |_p: &[f64], _sr: f32, _alloc| {
             Box::new(NoiseGenBuiltin {
                 gen: NoiseGenerator::<T>::new(colour, T::ZERO),
             })

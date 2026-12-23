@@ -12,7 +12,7 @@ use rill_core::math::Transcendental;
 
 use crate::arena::{ArenaRef, ThunkState, Value};
 use crate::backend::stg::ir::{
-    CoreBlock, CoreBody, CoreFragment, CoreProgram, FuncId, FuncKind, Prim, StgOp, StgStmt,
+    CoreBlock, CoreBody, CoreFragment, CoreProgram, FuncId, FuncKind, StgOp, StgStmt,
 };
 use crate::backend::stg::prim;
 use crate::backend::stg::runtime::{self, PrimResult};
@@ -862,6 +862,27 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                 let b = alloc_bottom(self.vm)?;
                 self.deliver(cont, Some(b))
             }
+            Some(Value::Builtin { instance, .. }) => {
+                let forced_arg = match arg {
+                    Some(a) => Some(force_whnf_top(self.prog, self.vm, a)?),
+                    None => None,
+                };
+                let out = crate::backend::stg::prim::run_builtin_instance(
+                    self.vm,
+                    instance as usize,
+                    forced_arg,
+                );
+                self.vm.heap.arena.drop_ref(callee);
+                if let Some(a) = arg {
+                    if Some(a) != forced_arg {
+                        self.vm.heap.arena.drop_ref(a);
+                    }
+                }
+                match out {
+                    Ok(v) => self.deliver(cont, Some(v)),
+                    Err(f) => Err(f),
+                }
+            }
             Some(Value::BuiltinCallable { .. }) => {
                 self.vm.heap.arena.drop_ref(callee);
                 if let Some(a) = arg {
@@ -1392,7 +1413,8 @@ impl<'a, T: Transcendental, const BUF: usize> Driver<'a, T, BUF> {
                         }
                     }
                 }
-                let remaining = crate::types::ty::flatten_thunk(&frag.ty).0.len();
+                let remaining = crate::backend::registry::host_arity(&symbol, self.vm)
+                    .unwrap_or_else(|| crate::types::ty::flatten_thunk(&frag.ty).0.len());
                 if vals.len() < remaining {
                     let env = match prim::make_env(self.vm, &vals) {
                         Ok(e) => e,

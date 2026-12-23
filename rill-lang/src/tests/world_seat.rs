@@ -105,29 +105,31 @@ fn unregistered_foreign_builtin_fails_when_executed() {
         Mode::Complete,
     );
     assert!(
-        ir.builtins.iter().any(|b| b.name == "gain"),
-        "the declaration must lower to a builtin RECIPE"
+        ir.fragments
+            .iter()
+            .any(|f| f.builtin_symbol() == Some("gain")),
+        "the declaration must lower to a builtin fragment"
     );
 
-    // Seating records RECIPES; it builds nothing, so it succeeds.
+    // Seating resolves layouts only; it builds nothing, so it succeeds.
     let mut world = WorldState::<f32, 256>::new(WorldConfig {
         ffi: Some(ForeignRegistry::<f32>::new()),
         ..Default::default()
     });
     world
         .seat(&ir)
-        .expect("seat records recipes, it does not build instances");
+        .expect("seat records layouts, it does not build instances");
     assert!(
         world.builtin_instance_count() == 0,
         "seat must leave the instance table empty"
     );
 
-    // EXECUTING the program reaches the creation site, which is where the
-    // missing factory is reported.
+    // EXECUTING the program reaches the host call, which is where the missing
+    // entry is reported.
     let err = crate::test_eval::<f32, 256>(&ir, &mut world)
         .expect_err("reaching an unregistered built-in must fail the run");
     assert!(
-        format!("{err:?}").contains("is not registered"),
+        format!("{err:?}").contains("foreign built-in 'gain' is not registered"),
         "the run must report the unresolvable built-in, got: {err:?}"
     );
 }

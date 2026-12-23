@@ -1,7 +1,7 @@
 # rill-lang: new execution system (explicit-frame interpreter now, Cranelift JIT later)
 
 Date: 2026-12-18
-Status: design draft, pending builder check and approval
+Status: in progress; Tasks 1-6 of the unified builtin/foreign path are implemented (see 2026-12-20-stg-unified-builtins-design.md), STG-only cutover and Cranelift JIT pending
 Branch: `feature/rill-lang-haskell2010-conformance`
 
 ## Context

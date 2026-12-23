@@ -45,9 +45,11 @@ fn counts(src: &str) -> (usize, usize) {
 fn a_fully_applied_builtin_releases_its_instance() {
     assert_eq!(
         counts("main = onepole 200.0 (square 0.0 1.0 0.0);"),
-        (0, 2),
+        (0, 1),
         "the call returns a buffer, so no handle survives: the instance is \
-         collected and only free slots remain (2 were created: square + onepole)"
+         collected and only free slots remain (onepole's block algorithm is \
+         created and then applied; the square generator returns its buffer \
+         directly from the host entry)"
     );
 }
 

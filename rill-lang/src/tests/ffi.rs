@@ -3,6 +3,7 @@
 mod common;
 
 use crate::ffi::ForeignRegistry;
+use crate::mode::Mode;
 use crate::types::ty::{ModuleId, TypeEnv, ValueTy};
 use common::*;
 
@@ -392,6 +393,31 @@ fn foreign_fn_wrong_arity_is_error() {
     }
 }
 
+/// Whether some instruction block contains `values` as a contiguous run of
+/// `Double` literals (used to pin flattened record argument order).
+fn ir_has_literal_sequence(ir: &crate::ir::Ir, values: &[f64]) -> bool {
+    ir.entry_body()
+        .map(|t| t.blocks_ref())
+        .unwrap_or(&[])
+        .iter()
+        .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref()))
+        .any(|block| {
+            let lits: Vec<f64> = block
+                .instrs
+                .iter()
+                .filter_map(|i| match i {
+                    crate::ir::Stmt::Let {
+                        rhs: crate::ir::Rhs::Atom(crate::ir::Atom::Lit(crate::ir::Lit::Double(v))),
+                        ..
+                    } => Some(*v),
+                    _ => None,
+                })
+                .collect();
+            lits.windows(values.len())
+                .any(|w| w.iter().zip(values).all(|(a, b)| (a - b).abs() < 1e-9))
+        })
+}
+
 #[test]
 fn foreign_fn_lowers_to_callblock() {
     // Lower `gain 0.5 _` and assert the IR contains a CallBlock referencing the
@@ -413,27 +439,16 @@ fn foreign_fn_lowers_to_callblock() {
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = lower_with_cafs(&typed).unwrap();
-    let gain = ir
-        .builtins
-        .iter()
-        .find(|b| b.name == "gain")
-        .expect("gain builtin");
-    assert_eq!(
-        gain.params,
-        vec![0.5],
-        "scalar param folds into the builtin at build (currying)"
+    assert!(
+        ir.fragments
+            .iter()
+            .any(|f| f.builtin_symbol() == Some("gain")),
+        "the foreign declaration must lower to a builtin fragment"
     );
-    // The FFI arrow is a Callable fragment: it CREATES its instance (a recipe
-    // index) and then calls it with the Buffer input as its src. Scalar params
-    // are folded into the recipe, not passed as arguments.
-    let gain_idx = ir
-        .builtins
-        .iter()
-        .position(|b| b.name == "gain")
-        .expect("gain builtin index");
-    // The creation lives wherever the call is materialised: on the entry track
-    // for a fully-applied call, or inside the arrow fragment for a partial one.
-    let creates = ir
+    // The application is an ordinary closure + Apply chain: the scalar and
+    // the signal input are arguments in application order, not folded into a
+    // build-time recipe.
+    let has_gain_closure = ir
         .entry_body()
         .expect("entry track")
         .blocks_ref()
@@ -442,52 +457,10 @@ fn foreign_fn_lowers_to_callblock() {
         .chain(ir.fragments.iter().flat_map(|f| {
             f.blocks_ref().iter().flat_map(|b| &b.instrs)
         }))
-        .any(|i| {
-            matches!(i, crate::ir::Stmt::Let { rhs: crate::ir::Rhs::Prim { op: crate::ir::Op::CreateBuiltin(recipe), .. }, .. } if *recipe == gain_idx)
-        });
+        .any(|i| matches!(i, crate::ir::Stmt::Let { rhs: crate::ir::Rhs::Closure { fragment, .. }, .. } if ir.fragments[*fragment as usize].builtin_symbol() == Some("gain")));
     assert!(
-        creates,
-        "the program must CREATE the `gain` instance by execution"
-    );
-
-    // The APPLIED call is the arrow fragment whose `arg` is the caller's Buffer
-    // register; the fully-applied arrow the entry derives has NO operand (its
-    // buffer parameter is the call frame's first register, so `arg` names
-    // register 0 of the frame).
-    //
-    // One operand, never a vector: n-ary application is reserved for
-    // CONSTRUCTORS, and a foreign arrow has at most one buffer parameter (a
-    // filter); a GENERATOR has none and its `arg` is `None`.
-    let call = ir
-        .fragments
-        .iter()
-        .flat_map(|f| f.blocks_ref().iter().flat_map(|b| &b.instrs))
-        .find(|i| {
-            matches!(
-                i,
-                crate::ir::Stmt::Let {
-                    rhs: crate::ir::Rhs::Prim { op: crate::ir::Op::CallForeign, args },
-                    ..
-                } if args.len() > 1
-            )
-        })
-        .expect("the applied call carries the Buffer input");
-    let crate::ir::Stmt::Let {
-        rhs:
-            crate::ir::Rhs::Prim {
-                op: crate::ir::Op::CallForeign,
-                args,
-            },
-        ..
-    } = call
-    else {
-        unreachable!()
-    };
-    assert_eq!(
-        args.get(1),
-        Some(&crate::ir::Atom::Reg(0)),
-        "one Buffer input, bound to the fragment's leading register; the scalar \
-         params are folded into the instance by currying"
+        has_gain_closure,
+        "the program must reference the `gain` builtin fragment through a closure"
     );
 }
 
@@ -734,10 +707,10 @@ fn combinator_sugar_lowers_positionally() {
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = lower_with_cafs(&typed).unwrap();
-    let bi = ir.builtins.iter().find(|b| b.name == "onepole").unwrap();
-    // A one-pole filter has ONE control (its cutoff); the `q` slot was a
-    // phantom that reached nothing and has been removed.
-    assert_eq!(bi.params, vec![200.0]);
+    assert!(ir
+        .fragments
+        .iter()
+        .any(|f| f.builtin_symbol() == Some("onepole")));
 }
 
 #[test]
@@ -900,12 +873,14 @@ fn record_default_ffi_applies() {
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = crate::lower::lower_with_cafs(&typed).unwrap();
-    let bi = ir
-        .builtins
+    assert!(ir
+        .fragments
         .iter()
-        .find(|b| b.name == "eq_parametric")
-        .unwrap();
-    assert_eq!(bi.params, vec![1000.0, 2.0, 0.0, 0.0]);
+        .any(|f| f.builtin_symbol() == Some("eq_parametric")));
+    assert!(
+        ir_has_literal_sequence(&ir, &[1000.0, 2.0, 0.0, 0.0]),
+        "flattened record arguments must reach the host call in schema order"
+    );
 }
 
 #[test]
@@ -922,12 +897,14 @@ fn band_list_flattens_band_fields() {
     let prog = crate::parser::parse(&toks, src.as_bytes()).unwrap();
     let typed = crate::types::infer::infer_module(&prog, prog.mode).unwrap();
     let ir = crate::lower::lower_with_cafs(&typed).unwrap();
-    let bi = ir
-        .builtins
+    assert!(ir
+        .fragments
         .iter()
-        .find(|b| b.name == "eq_parametric")
-        .unwrap();
-    assert_eq!(bi.params, vec![1000.0, 1.0, 0.0, 0.0]);
+        .any(|f| f.builtin_symbol() == Some("eq_parametric")));
+    assert!(
+        ir_has_literal_sequence(&ir, &[1000.0, 1.0, 0.0, 0.0]),
+        "band fields must flatten into the host call in schema order"
+    );
 }
 
 // --- SP-3b Task 9: rill-core-model FFI E2E (analog_moog) ---
@@ -1573,10 +1550,10 @@ fn a_thunked_buffer_operand_still_reaches_a_complete_mode_foreign_call() {
 
 #[test]
 fn an_exhausted_page_pool_latches_a_fault_instead_of_panicking() {
-    // 8192 bytes lets seating finish (arena slots + payload pages) but not a
-    // 1024-byte buffer page on top: creating the foreign built-in takes a
-    // buffer page, so the pool's refusal must surface as a clean error, not a
-    // panic.
+    // 4096 bytes lets seating finish (arena slots + payload pages) but not a
+    // 1024-byte output buffer page on top: applying the foreign built-in takes
+    // a buffer page, so the pool's refusal must surface as a clean error, not
+    // a panic.
     let mut ffi = ForeignRegistry::<f32>::new();
     ffi.register_block("idb", |_p, _sr, _alloc| Box::new(TestIdentity));
     let src = "module Test where\nimport Rill;\nforeign idb : FixedBuffer Double -> FixedBuffer Double;\nmain = idb (bufferFromDouble 0.0);";
@@ -1586,14 +1563,247 @@ fn an_exhausted_page_pool_latches_a_fault_instead_of_panicking() {
         crate::compile_eval::<f32, 256>(decls, expr, crate::mode::Mode::Complete).expect("lowers");
     let mut world = crate::vm::Vm::<f32, 256>::new(crate::WorldConfig {
         ffi: Some(ffi),
-        page_limit_bytes: 8192,
+        page_limit_bytes: 4096,
         ..Default::default()
     });
     let err = crate::test_eval(&ir, &mut world)
         .expect_err("an exhausted page source must report a clean error");
     let msg = err.to_string();
     assert!(
-        msg.contains("resource exhausted") || msg.contains("capacity"),
+        msg.contains("exhausted") || msg.contains("capacity"),
         "expected a resource-exhaustion error, got: {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Host FFI capability context (Task 6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn host_fn_receives_capability_context_and_returns_values() {
+    use crate::ffi::{ForeignRegistry, HostResult};
+    use rill_core::traits::ParamValue;
+
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_fn("host_level", 0, |call| {
+        let level = call
+            .params
+            .get("level")
+            .and_then(ParamValue::as_f32)
+            .unwrap_or(0.0);
+        Ok(HostResult::Scalar(level as f64))
+    });
+    let src = r#"
+        module Test where
+        import Rill;
+        foreign "host_level" host_level : Double;
+        main = do { write (Just (show host_level)) stdout; return () };
+    "#;
+    let mut runner = crate::ProgramRunner::<f32, 256>::from_source(
+        src,
+        crate::WorldConfig {
+            ffi: Some(ffi),
+            params: rill_core::Params::new(44_100.0).with("level", ParamValue::Float(2.5)),
+            ..Default::default()
+        },
+    )
+    .expect("compile host function");
+    runner.run().expect("run host function");
+    assert_eq!(runner.stdout(), ["2.5"]);
+}
+
+#[test]
+fn host_ctor_returning_builtin_applies_to_buffer() {
+    use crate::ffi::{ForeignRegistry, HostResult};
+    use rill_core::traits::{Algorithm, ParameterWrite};
+
+    struct Gain(f64);
+    impl<T: rill_core::math::Transcendental> Algorithm<T> for Gain {
+        fn process(
+            &mut self,
+            input: Option<&[T]>,
+            output: &mut [T],
+        ) -> rill_core::ProcessResult<()> {
+            let x = input.unwrap_or(&[]);
+            for (o, &i) in output.iter_mut().zip(x.iter()) {
+                *o = i * T::from_f64(self.0);
+            }
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+    impl ParameterWrite for Gain {
+        fn write_parameter(
+            &mut self,
+            _name: &str,
+            _value: rill_core::traits::ParamValue,
+        ) -> rill_core::ProcessResult<()> {
+            Ok(())
+        }
+    }
+
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_ctor("host_gain", 1, |call| {
+        let gain = match call.args.first() {
+            Some(crate::ffi::HostArg::Scalar(v)) => *v,
+            _ => {
+                return Err(crate::ir::Fault::User {
+                    message: "host_gain expects a scalar".into(),
+                })
+            }
+        };
+        Ok(HostResult::Builtin(Box::new(Gain(gain))))
+    });
+    crate::register::register_foreign_generators(&mut ffi);
+    let src = r#"
+        module Test where
+        import Rill;
+        foreign "host_gain" host_gain : Double -> FixedBuffer Double -> FixedBuffer Double;
+        main = host_gain 0.5 (square 0.0 1.0 0.0);
+    "#;
+    let (decls, expr) = src.rsplit_once("main = ").expect("main binding");
+    let expr = expr.trim().trim_end_matches(';');
+    let prog = eval_with(decls, expr, ffi).expect("compile host ctor");
+    let r = prog.result().expect("whole-buffer result expected");
+    let mut out = [0.0f32; 4];
+    assert!(prog.copy_buffer(r, &mut out));
+    assert_eq!(out, [0.5, 0.5, 0.5, 0.5]);
+}
+
+#[test]
+fn off_rill_heap_resource_is_owned_and_freed() {
+    use crate::backend::registry::{invoke, ProgramView};
+    use crate::ffi::{ForeignRegistry, HostResult};
+    use crate::program::WorldConfig;
+    use crate::vm::Vm;
+    use std::sync::Arc;
+
+    struct Resource {
+        _bytes: Vec<u8>,
+    }
+    let resource = Arc::new(Resource {
+        _bytes: vec![1, 2, 3, 4],
+    });
+    let held = Arc::clone(&resource);
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_fn("host_resource", 0, move |_| {
+        Ok(HostResult::Opaque(
+            Arc::clone(&held) as Arc<dyn std::any::Any + Send + Sync>
+        ))
+    });
+    let ir =
+        crate::compile_eval::<f32, 256>("", "1.0", crate::mode::Mode::Complete).expect("compile");
+    let mut vm = Vm::<f32, 256>::new(WorldConfig {
+        ffi: Some(ffi),
+        ..Default::default()
+    });
+    vm.seat(&ir).expect("seat");
+    let out = invoke("host_resource", ProgramView::Legacy(&ir), &mut vm, &[]);
+    let r = match out {
+        crate::backend::stg::runtime::PrimResult::Value(r) => r,
+        _ => panic!("host_resource must return a value"),
+    };
+    assert!(
+        matches!(
+            vm.heap.arena.get(r),
+            Some(crate::arena::Value::HostOpaque(_))
+        ),
+        "a host Opaque result must be an ordinary arena value owning its Arc"
+    );
+    drop(vm);
+    assert_eq!(
+        Arc::strong_count(&resource),
+        1,
+        "dropping the world/value must release the off-rill-heap resource"
+    );
+}
+
+#[test]
+fn pure_entry_has_no_io_capability() {
+    use crate::backend::registry::{invoke, ProgramView};
+    use crate::ffi::{Capabilities, ForeignRegistry, HostResult};
+    use crate::program::WorldConfig;
+    use crate::vm::Vm;
+
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_fn_with_capabilities("pure_probe", 0, Capabilities::Pure, |call| {
+        assert_eq!(call.capabilities, Capabilities::Pure);
+        assert!(call.io.is_none(), "a pure entry must not receive io");
+        assert!(
+            call.memory.is_none(),
+            "a pure entry must not receive memory"
+        );
+        Ok(HostResult::Scalar(3.0))
+    });
+    let ir =
+        crate::compile_eval::<f32, 256>("", "1.0", crate::mode::Mode::Realtime).expect("compile");
+    let mut vm = Vm::<f32, 256>::new(WorldConfig {
+        ffi: Some(ffi),
+        ..Default::default()
+    });
+    vm.seat(&ir).expect("seat");
+    let out = invoke("pure_probe", ProgramView::Legacy(&ir), &mut vm, &[]);
+    let r = match out {
+        crate::backend::stg::runtime::PrimResult::Value(r) => r,
+        _ => panic!("pure_probe must return a value"),
+    };
+    assert_eq!(
+        crate::backend::stg::prim::un_double(&vm.heap.arena, r),
+        Some(3.0)
+    );
+}
+
+#[test]
+fn host_fn_runs_through_stg_machine() {
+    use crate::backend::stg::materialize::double_payload;
+    use crate::ffi::{ForeignRegistry, HostResult};
+    use crate::mode::Mode;
+    use crate::test_runner::TestRunner;
+    use rill_core::traits::ParamValue;
+
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_fn("host_level", 0, |call| {
+        let level = call
+            .params
+            .get("level")
+            .and_then(ParamValue::as_f32)
+            .unwrap_or(0.0);
+        Ok(HostResult::Scalar(level as f64))
+    });
+    let decls = r#"foreign "host_level" host_level : Double;"#;
+    let mut runner = TestRunner::<f32, 256>::from_source(
+        decls,
+        "host_level + 1.0",
+        Mode::Complete,
+        crate::WorldConfig {
+            ffi: Some(ffi),
+            params: rill_core::Params::new(44_100.0).with("level", ParamValue::Float(2.5)),
+            ..Default::default()
+        },
+    )
+    .expect("compile host call");
+    let v = runner.eval("entry").expect("evaluate host call");
+    let m = runner.materialize(v).expect("materialize");
+    assert_eq!(double_payload(&m), Some(3.5));
+}
+
+#[test]
+fn host_block_registration_removed_or_unified() {
+    use crate::ffi::{Capabilities, ForeignRegistry};
+
+    // The compatibility block registration is an Env host entry through the
+    // unified `register_fn`/`HostCall` path, not a separate factory table.
+    let mut ffi = ForeignRegistry::<f32>::new();
+    ffi.register_block("block_probe", |_p, _sr, _alloc| Box::new(TestIdentity));
+    assert!(ffi.is_host_entry("block_probe"));
+    assert_eq!(
+        ffi.host_capabilities("block_probe"),
+        Some(Capabilities::Env),
+        "a block factory is an env-capability host entry"
+    );
+    assert_eq!(
+        ffi.host_arity("block_probe"),
+        None,
+        "the declaration's arity drives block registration"
     );
 }

@@ -201,6 +201,16 @@ impl Drop for BuiltinRefCount {
     }
 }
 
+/// An off-rill-heap host resource carried as an ordinary arena value.
+#[derive(Clone)]
+pub struct HostOpaque(pub std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl std::fmt::Debug for HostOpaque {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostOpaque(..)")
+    }
+}
+
 /// A heap value stored in an [`Arena`] slot.
 #[derive(Debug, Clone)]
 pub enum Value<T: rill_core::math::Transcendental> {
@@ -323,6 +333,8 @@ pub enum Value<T: rill_core::math::Transcendental> {
     /// can name opaque types but never construct, project, or match a value of
     /// one — so an `Opaque` payload never escapes into user-visible structure.
     Opaque(u32),
+    /// An off-rill-heap host resource; its `Arc` drops with the arena slot.
+    HostOpaque(HostOpaque),
     /// A first-class EFFECT closure: a primitive effect (`newSTRef`, …) applied
     /// to its captured arguments. `env` is the arena record holding those
     /// arguments in application order (like [`Value::Callable`]'s env, the
@@ -469,7 +481,7 @@ impl<T: rill_core::math::Transcendental> Value<T> {
             Value::Bottom => ValueKind::Bottom,
             Value::Cons(_, _) => ValueKind::Cons,
             Value::Nil => ValueKind::Nil,
-            Value::Opaque(_) => ValueKind::Opaque,
+            Value::Opaque(_) | Value::HostOpaque(_) => ValueKind::Opaque,
             Value::BuiltinCallable { .. } => ValueKind::Callable,
             Value::Retry => ValueKind::Callable,
             Value::Builtin { .. } => ValueKind::Callable,

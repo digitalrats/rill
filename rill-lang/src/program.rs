@@ -10,14 +10,12 @@
 
 use std::collections::HashMap;
 
-use crate::builtin::{Builtin, BuiltinFactoryKind};
+use crate::builtin::Builtin;
 use rill_core::math::Transcendental;
-use rill_core::memory::PagePool;
-use rill_core::traits::{Algorithm, ParamValue, ProcessError};
+use rill_core::traits::{ParamValue, ProcessError};
 
-use crate::arena::{Arena, BufferPool, Value};
-use crate::error::CompileError;
-use crate::ir::{BuiltinSpec, Ir, ParamDef, ValueBlock};
+use crate::arena::{Arena, Value};
+use crate::ir::{Ir, ParamDef, ValueBlock};
 
 /// Tag distinguishing a stream handle from an `ST` region/cell handle in the
 /// shared `Value::Opaque(u32)` payload space. Stream handles occupy the high
@@ -319,6 +317,9 @@ pub(crate) struct Heap<T: Transcendental, const BUF: usize> {
     /// The current world's region stack: index 0 is the world's root region,
     /// later entries are child regions opened on demand by nested IO actions.
     pub(crate) world_region_stack: Vec<u32>,
+    /// The state-handle index naming this world's moniker. Parent and child
+    /// worlds each own a distinct moniker in their state table.
+    pub(crate) world_handle: u32,
 }
 
 impl<T: Transcendental, const BUF: usize> Heap<T, BUF> {
@@ -341,6 +342,7 @@ impl<T: Transcendental, const BUF: usize> Heap<T, BUF> {
             st_cells: Vec::new(),
             states: vec![StateKind::World],
             world_region_stack: Vec::new(),
+            world_handle: WORLD_TOKEN,
         }
     }
 
@@ -472,13 +474,6 @@ pub struct WorldState<T: Transcendental, const BUF: usize> {
     /// A `retry` simply drops it, which is why an abandoned attempt leaves no
     /// trace.
     pub(crate) tx: Option<crate::stm::TxLog>,
-    /// Actions forked by `forkIO` that have not run yet.
-    ///
-    /// A fork is a REGION that runs later, not a world: the forked action is a
-    /// first-class value, and running it enters its own region in THIS world. The
-    /// queue holds its OWN claim on the action's arena ref, so the region that
-    /// forked cannot release it when it exits — the fork outlives its parent.
-    pub(crate) forked: Vec<crate::arena::ArenaRef>,
 }
 
 impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
@@ -513,7 +508,6 @@ impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
             params_meta: Vec::new(),
             param_names: HashMap::new(),
             tx: None,
-            forked: Vec::new(),
         }
     }
 
@@ -667,49 +661,6 @@ pub(crate) enum StCell {
     },
 }
 
-/// Build a single runtime built-in instance for `bi`, resolving the factory
-/// from the world's FFI [`ForeignRegistry`](crate::ffi::ForeignRegistry).
-///
-/// The runtime `BuiltinInst` variant is selected by the registered FACTORY KIND,
-/// not by the signal arity: a `Block` factory builds the `Block` variant even
-/// for a multi-channel arity — the interpreter's interleaved `Block` path serves
-/// those channels. Selecting by arity instead routed a multi-channel `Block`
-/// factory into `build_multichannel_block`, which has no matching variant and
-/// `.expect` panics.
-pub(crate) fn build_builtin<T: Transcendental>(
-    bi: &BuiltinSpec,
-    foreign: Option<&crate::ffi::ForeignRegistry<T>>,
-    sample_rate: f32,
-    pool: Option<&mut PagePool<T>>,
-) -> Result<Box<dyn Builtin<T>>, CompileError> {
-    let kind = foreign.and_then(|f| f.kind(&bi.name));
-    match kind {
-        // No registered factory produces a multichannel instance (measured:
-        // nothing in the workspace calls `register_multichannel_block`), and a
-        // foreign call returns ONE value, so the multi-channel shape has no
-        // representation to dispatch to. It is reported rather than silently
-        // built as a SISO block.
-        Some(BuiltinFactoryKind::Block) | None => {
-            let mut b: Box<dyn Builtin<T>> = if let Some(ffi) = foreign {
-                ffi.build_block(&bi.name, &bi.params, sample_rate, pool)
-                    .ok_or_else(|| {
-                        CompileError::Unsupported(format!(
-                            "foreign built-in '{}' is not registered",
-                            bi.name
-                        ))
-                    })?
-            } else {
-                return Err(CompileError::Unsupported(format!(
-                    "unknown built-in '{}'",
-                    bi.name
-                )));
-            };
-            Algorithm::init(b.as_mut(), sample_rate);
-            Ok(b)
-        }
-    }
-}
-
 impl<T: Transcendental, const BUF: usize> WorldState<T, BUF> {
     /// Set a parameter by name. RT-safe for a declared name: an in-place map
     /// write plus a dirty flag.
@@ -811,7 +762,6 @@ mod program_value_tests {
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
-            builtins: Vec::new(),
             params: Vec::new(),
             num_value_regs: 0,
             fragments: Vec::new(),
@@ -844,7 +794,6 @@ mod program_value_tests {
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
-            builtins: Vec::new(),
             params: vec![ParamDef {
                 name: "level".to_string(),
                 default: 0.0,
@@ -899,7 +848,6 @@ mod program_value_tests {
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
-            builtins: Vec::new(),
             params: vec![ParamDef {
                 name: "cutoff".to_string(),
                 default: 1.0,
@@ -950,7 +898,6 @@ mod program_value_tests {
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
-            builtins: Vec::new(),
             params: vec![ParamDef {
                 name: "level".to_string(),
                 default: 1.0,
@@ -1000,7 +947,6 @@ mod program_value_tests {
             decls: Vec::new(),
             exports: Vec::new(),
             state: StateLayout::default(),
-            builtins: Vec::new(),
             params: Vec::new(),
             num_value_regs: 0,
             fragments: Vec::new(),

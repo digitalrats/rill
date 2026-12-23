@@ -37,18 +37,20 @@ fn an_unknown_builtin_compiles_but_fails_at_seat() {
     let ir = compile_eval::<f32, 256>(decls, "mystery 0.5 (square 0.0 1.0 0.0)", Mode::Complete)
         .expect("lowering does not resolve built-in names, so this must compile");
     assert!(
-        ir.builtins.iter().any(|b| b.name == "mystery"),
-        "the foreign declaration must lower to a built-in instance"
+        ir.fragments
+            .iter()
+            .any(|f| f.builtin_symbol() == Some("mystery")),
+        "the foreign declaration must lower to a builtin fragment"
     );
 
     let mut world = world_with_generators();
     let err = crate::test_eval(&ir, &mut world)
-        .expect_err("seating a world must reject the unresolvable built-in");
+        .expect_err("executing an unregistered built-in must fail the run");
 
     let message = err.to_string();
     assert!(
         matches!(err, CompileError::Unsupported(_)),
-        "the unknown built-in is a seat-time `Unsupported`, got: {err:?}"
+        "the unknown built-in is a run-time `Unsupported`, got: {err:?}"
     );
     assert!(
         message.contains("foreign built-in 'mystery' is not registered"),

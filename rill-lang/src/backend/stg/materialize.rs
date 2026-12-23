@@ -328,6 +328,11 @@ pub(crate) fn materialize_ref<T: Transcendental, const BUF: usize>(
                     Some(Value::Opaque(id)) => {
                         slots[slot] = Some(MaterializedValue::Opaque(id));
                     }
+                    Some(Value::HostOpaque(_)) => {
+                        return Err(Fault::NotMaterializable {
+                            what: "host opaque",
+                        });
+                    }
                     Some(Value::Bottom) => {
                         slots[slot] = Some(MaterializedValue::Bottom);
                     }

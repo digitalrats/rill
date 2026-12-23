@@ -91,7 +91,7 @@ fn sine_registry() -> (ForeignRegistry<f32>, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ForeignRegistry::<f32>::new();
     let shared = calls.clone();
-    registry.register_block("sine", move |params, sample_rate, _alloc| {
+    registry.register_block_generator("sine", 3, move |params, sample_rate, _alloc| {
         Box::new(SineOsc::new(params, sample_rate, shared.clone()))
     });
     (registry, calls)

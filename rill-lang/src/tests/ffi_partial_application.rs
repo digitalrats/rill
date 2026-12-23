@@ -73,21 +73,27 @@ fn partial_application_keeps_scalars_folded() {
     // site, so `main = fp (…)` is an ordinary buffer application.
     typed.ast = crate::reduce::reduce(&typed.ast, &typed.type_env, typed.module);
     let ir = lower_with_cafs(&typed).unwrap();
-    let bi = ir
-        .builtins
-        .iter()
-        .find(|b| b.name == "onepole")
-        .expect("onepole builtin");
-    assert_eq!(bi.params, vec![200.0], "scalars fold into the builtin");
-    // The FFI arrow is a Callable fragment producing exactly ONE result. There
-    // is no arity field to read: a foreign call returns one value, and its
-    // argument count is the caller's list. `Halt` carries no result any more,
-    // so "yields a value" is read off the body's shape.
-    let yields = |f: &crate::ir::FragmentIr| f.result_of_entry().is_some();
+    assert!(
+        ir.fragments
+            .iter()
+            .any(|f| f.builtin_symbol() == Some("onepole")),
+        "onepole must lower to its registry builtin fragment"
+    );
+    // The scalar argument is an ordinary value argument in the application
+    // chain: the fragment is the one builtin body and the closure over it is
+    // applied to the cutoff first, leaving a Buffer -> Buffer closure.
     let one = ir
         .fragments
         .iter()
-        .find(|f| yields(f))
-        .expect("arrow fragment");
-    assert!(yields(one), "the arrow fragment yields a value");
+        .find(|f| f.builtin_symbol() == Some("onepole"))
+        .expect("onepole fragment");
+    assert!(
+        ir.fragments
+            .iter()
+            .filter(|f| f.builtin_symbol() == Some("onepole"))
+            .count()
+            == 1,
+        "one shared onepole fragment: {:?}",
+        one.ty
+    );
 }

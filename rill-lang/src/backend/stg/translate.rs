@@ -148,7 +148,6 @@ fn translate_prim_stmt(
     ir: &Ir,
     interner: &mut FuncInterner,
 ) -> StgStmt {
-    use crate::arena::PrimOp;
     let (op, args) = match op {
         Op::Apply { lazy } => (StgOp::Apply { lazy: *lazy }, args.to_vec()),
         Op::Move => (StgOp::Move, args.to_vec()),
@@ -212,16 +211,8 @@ fn translate_prim_stmt(
             let func = interner.op(Prim::BufferScan);
             (StgOp::Call(func), args.to_vec())
         }
-        Op::CreateBuiltin(i) => {
-            let func = interner.op(Prim::CreateBuiltin(*i));
-            (StgOp::Call(func), args.to_vec())
-        }
         Op::ReadParam(i) => {
             let func = interner.op(Prim::ReadParam(*i));
-            (StgOp::Call(func), args.to_vec())
-        }
-        Op::CallForeign => {
-            let func = interner.op(Prim::CallForeign);
             (StgOp::Call(func), args.to_vec())
         }
     };

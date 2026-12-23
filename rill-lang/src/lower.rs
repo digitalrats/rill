@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{Decl, Expr, MatchArm, Module, Param, Pattern};
 use crate::error::{CompileError, Span};
 use crate::ir::{
-    Alt, Atom, BinArith, BuiltinSpec, FragmentIr, Ir, Lit, Op, ParamDef, Rhs, StateLayout, Stmt,
-    Term, UnOp, ValueBlock, ValueBuiltinOp, ValueLayout,
+    Alt, Atom, FragmentIr, Ir, Lit, Op, ParamDef, Rhs, StateLayout, Stmt, Term, UnOp, ValueBlock,
+    ValueBuiltinOp, ValueLayout,
 };
 use crate::mode::Mode;
 use crate::types::infer::TypedModule;
@@ -831,7 +831,6 @@ struct Lowerer<'a> {
     /// is accepted — the fingerprint only narrows the search, `PartialEq`
     /// decides.
     fragment_intern: HashMap<u64, Vec<u32>>,
-    builtins: Vec<BuiltinSpec>,
     params: Vec<ParamDef>,
     param_names: HashMap<String, usize>,
     /// Value-track blocks, executed once per run by
@@ -5310,19 +5309,18 @@ impl<'a> Lowerer<'a> {
                         return Ok((cur, ty));
                     }
                 }
-                // Foreign (FFI) application: `onepole 200.0 0.7 i1` — an ordinary
-                // `Buffer -> … -> Buffer` arrow. Buffer args lower through the
-                // value track (ValueReadInput / buffer arithmetic) into `srcs`;
-                // scalar params are folded into the builtin (currying): a
-                // constant → `BuiltinSpec.params`, a `?name`/param ref →
-                // `param_bindings` (pushed via `set_param` before `process`).
-                // The `Algorithm` stays a pure function over its baked params.
+                // Host FFI application: a `Decl::Foreign` whose symbol is not a
+                // compiler registry builtin lowers as ordinary applications over
+                // its builtin fragment (the world's `ForeignRegistry` supplies
+                // its explicit arity and capability context at execution).
                 let foreign = self
                     .lookup(name, self.module)
                     .cloned()
                     .and_then(|d| match d {
                         Decl::Foreign { body, sig, .. } => {
-                            if crate::backend::registry::meta(body.symbol()).is_some() {
+                            if crate::backend::registry::meta(body.symbol()).is_some()
+                                || crate::ir::legacy_symbol_op(body.symbol()).is_some()
+                            {
                                 return None;
                             }
                             let o = self
@@ -5338,35 +5336,34 @@ impl<'a> Lowerer<'a> {
                     if let Some(sig) =
                         crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, fowner)
                     {
-                        let mut param_values = Vec::new();
-                        let mut param_bindings = Vec::new();
-                        let mut signal_srcs = Vec::new();
+                        let mut regs: Vec<usize> = Vec::new();
                         let mut pos = 0usize;
-                        // Signal slots with no explicit call arg: a first-class
-                        // partial application (`onepole 200.0 0.7` → the scalars
-                        // fold at build, the Buffer stays open). The resulting
-                        // FFI arrow is a `Func` value applied on call.
-                        let mut missing_signals = 0usize;
+                        let mut scalar_seen = 0usize;
+                        let scalar_slots = sig
+                            .params
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| {
+                                matches!(
+                                    sig.role_of(self.env, *i),
+                                    Some(crate::types::ffi::FfiSlot::Scalar)
+                                )
+                            })
+                            .count();
                         for (slot_idx, p) in sig.params.iter().enumerate() {
-                            let role = sig.role_of(self.env, slot_idx).ok_or_else(|| {
-                                CompileError::Type {
+                            if pos >= call_args.len() {
+                                break;
+                            }
+                            let Some(role) = sig.role_of(self.env, slot_idx) else {
+                                return Err(CompileError::Type {
                                     msg: format!(
-                                        "foreign `{name}` has a parameter type lowering \
-                                         does not accept"
+                                        "foreign `{name}` has a parameter type lowering does not accept"
                                     ),
                                     span: *span,
-                                }
-                            })?;
-                            match (&role, p) {
-                                (crate::types::ffi::FfiSlot::Buffer, _) => {
-                                    if pos >= call_args.len() {
-                                        // Partial application: the scalar params
-                                        // before this slot were consumed; the
-                                        // Buffer stays open for a later call.
-                                        missing_signals += 1;
-                                        pos += 1;
-                                        continue;
-                                    }
+                                });
+                            };
+                            match role {
+                                crate::types::ffi::FfiSlot::Buffer => {
                                     let (r, ty) = self.lower_value_expected(
                                         &call_args[pos],
                                         Some(&self.env.buffer_vty()),
@@ -5379,127 +5376,45 @@ impl<'a> Lowerer<'a> {
                                             span: call_args[pos].span(),
                                         });
                                     }
-                                    signal_srcs.push(r);
+                                    regs.push(r);
                                     pos += 1;
                                 }
-                                (crate::types::ffi::FfiSlot::Scalar, _) => {
-                                    if pos >= call_args.len() {
-                                        // Missing scalar before a trailing
-                                        // signal slot — a partial application
-                                        // gap; the arity check above rejected
-                                        // this shape, so it is unreachable.
-                                        break;
-                                    }
-                                    // An actor param / named
-                                    // param ref is a LIVE value: record a
-                                    // param binding (set_param per tick). A
-                                    // constant folds into the builtin's params.
-                                    if let Expr::Ref(ref_name, _, _) = &call_args[pos] {
-                                        if let Some(&pidx) = self.param_names.get(ref_name) {
-                                            param_values.push(0.0);
-                                            param_bindings.push((param_values.len() - 1, pidx));
-                                            pos += 1;
-                                            continue;
-                                        }
-                                    }
-                                    if let Expr::ActorParam {
-                                        name: aname,
-                                        default,
-                                        span: aspan,
-                                    } = &call_args[pos]
-                                    {
-                                        let default_val = if let Some(d) = default {
-                                            const_f64(d).unwrap_or(0.0)
-                                        } else {
-                                            0.0
-                                        };
-                                        let idx = self.intern_param(
-                                            aname.clone(),
-                                            default_val,
-                                            f64::NEG_INFINITY,
-                                            f64::INFINITY,
-                                            *aspan,
+                                crate::types::ffi::FfiSlot::Scalar => {
+                                    let (r, _) =
+                                        self.lower_value_expected(&call_args[pos], Some(p))?;
+                                    regs.push(r);
+                                    scalar_seen += 1;
+                                    pos += 1;
+                                }
+                                crate::types::ffi::FfiSlot::Record => {
+                                    let mut values = Vec::new();
+                                    if let ValueTy::Con(rec_ty, _, _) = p {
+                                        self.flatten_record_params(
+                                            &rec_ty.as_str(&self.env),
+                                            &call_args[pos],
+                                            name,
+                                            &mut values,
                                         )?;
-                                        param_values.push(0.0);
-                                        param_bindings.push((param_values.len() - 1, idx));
-                                        pos += 1;
-                                        continue;
                                     }
-                                    let v = self.caf_const(&call_args[pos]).ok_or_else(|| {
-                                        CompileError::Type {
-                                            msg: format!(
-                                                "param at position {pos} of `{name}` must be a constant or parameter reference"
-                                            ),
-                                            span: call_args[pos].span(),
-                                        }
-                                    })?;
-                                    param_values.push(v);
+                                    for v in values {
+                                        let r = self.fresh_value_reg();
+                                        self.emit_value(Stmt::Let {
+                                            dst: Some(r),
+                                            rhs: Rhs::Atom(Atom::Lit(Lit::Double(v))),
+                                        });
+                                        regs.push(r);
+                                        scalar_seen += 1;
+                                    }
                                     pos += 1;
                                 }
-                                (
-                                    crate::types::ffi::FfiSlot::Record,
-                                    ValueTy::Con(rec_ty, _, _),
-                                ) => {
-                                    if pos >= call_args.len() {
-                                        break;
-                                    }
-                                    // Flatten the record literal's schema
-                                    // fields into `param_values` (the factory
-                                    // reads its config from the flat list),
-                                    // mirroring the signal path.
-                                    self.flatten_record_params(
-                                        &rec_ty.as_str(&self.env),
-                                        &call_args[pos],
-                                        name,
-                                        &mut param_values,
-                                    )?;
-                                    pos += 1;
-                                }
-                                // `role_of` returned a record role, so the type IS
-                                // a record constructor; the arm above binds it.
-                                _ => unreachable!("a Record role implies Con(name, [])"),
                             }
                         }
-                        let instance = self.builtins.len();
-                        self.builtins.push(BuiltinSpec {
-                            name: symbol,
-                            params: param_values,
-                            kind: crate::builtin::BuiltinKind::Block,
-                            param_bindings,
-                        });
-                        // Partial application: the trailing Buffer slots are
-                        // open (`onepole 200.0 0.7 : Buffer -> Buffer`). The
-                        // scalars are baked into the instance; the FFI arrow is
-                        // returned as a first-class `Func` value — its fragment
-                        // reads the missing Buffer(s) from the call frame and
-                        // runs the single `ValueCallForeign` on call.
-                        if missing_signals > 0 {
-                            let (callee_reg, _) =
-                                self.build_ffi_arrow(instance, missing_signals)?;
-                            return Ok((callee_reg, {
-                                // The FFI arrow is a NEST of unary arrows,
-                                // one per input buffer; its result is the
-                                // single buffer output.
-                                let bufs = self.env.buffer_vty().clone();
-                                nest_value_thunk(
-                                    &vec![bufs; missing_signals],
-                                    self.env.buffer_vty().clone(),
-                                )
-                            }));
-                        }
-                        // Build the FFI arrow as a Callable fragment: its body
-                        // extracts the Buffer args from the call frame and runs
-                        // one `ValueCallForeign`. Applying it (ValueCallFunc)
-                        // dispatches through run_call like any user function, so
-                        // the arrow is a first-class value (HOF works for FFI).
-                        let (callee_reg, call_reg) =
-                            self.build_ffi_arrow(instance, signal_srcs.len())?;
-                        // Apply the arrow to its Buffer args. A foreign call
-                        // produces ONE value, so there is no multi-output shape
-                        // to assemble: a `Tuple2` of buffers is one buffer-typed
-                        // value built by ordinary code, not by the call.
-                        self.emit_call(call_reg, callee_reg, signal_srcs);
-                        return Ok((call_reg, self.env.buffer_vty()));
+                        let fallback_arity = scalar_seen.max(scalar_slots);
+                        let dst = self.emit_builtin_apply(&symbol, &regs, fallback_arity);
+                        let ty = self
+                            .value_ty_at((span.start, span.end))
+                            .unwrap_or_else(|| sig.ret.clone());
+                        return Ok((dst, ty));
                     }
                 }
                 // Value-function application: `add2 = adder 2.0` — the callee
@@ -11391,12 +11306,18 @@ impl<'a> Lowerer<'a> {
             });
             return Ok((dst, ty));
         }
-        let foreign = self
+        // A host FFI declaration used as a value is a closure over its builtin
+        // fragment (or, for a nullary host function, a niladic call). Its
+        // explicit arity comes from the world's registry at execution; the
+        // scalar count is the compile-time fallback.
+        let host_foreign = self
             .lookup(name, self.module)
             .cloned()
             .and_then(|d| match d {
                 Decl::Foreign { body, sig, .. } => {
-                    if crate::backend::registry::meta(body.symbol()).is_some() {
+                    if crate::backend::registry::meta(body.symbol()).is_some()
+                        || crate::ir::legacy_symbol_op(body.symbol()).is_some()
+                    {
                         return None;
                     }
                     let o = self
@@ -11408,39 +11329,31 @@ impl<'a> Lowerer<'a> {
                 }
                 _ => None,
             });
-        if let Some((fowner, symbol, fsig)) = foreign {
+        if let Some((fowner, symbol, fsig)) = host_foreign {
             if let Some(sig) =
                 crate::types::ffi::ffi_sig_from_typeexpr(self.env, name, &fsig, fowner)
             {
-                // NO "are all parameters buffers" test. A scalar parameter is
-                // ORDINARY partial application (`onepole 200.0 0.7` of
-                // `Double -> Double -> Buffer -> Buffer`), which the shared
-                // closure mechanism already expresses; requiring the scalars to
-                // be pre-applied here made a bare reference to a builtin with
-                // scalars fail for a reason that has nothing to do with the
-                // language. Measured: removing the test changes no test outcome,
-                // because the general "unknown identifier" path already reports
-                // a reference the lowering cannot materialize.
-                {
-                    // A bare FFI ref (`integrator`) is a first-class Buffer
-                    // arrow (`Buffer -> … -> Buffer`): bake an instance with no
-                    // scalars, all Buffer slots open, and return the Callable.
-                    let instance = self.builtins.len();
-                    self.builtins.push(BuiltinSpec {
-                        name: symbol,
-                        params: Vec::new(),
-                        kind: crate::builtin::BuiltinKind::Block,
-                        param_bindings: Vec::new(),
-                    });
-                    let (callee_reg, _) = self.build_ffi_arrow(instance, sig.params.len())?;
-                    return Ok((callee_reg, {
-                        let bufs = self.env.buffer_vty().clone();
-                        nest_value_thunk(
-                            &vec![bufs; sig.params.len()],
-                            self.env.buffer_vty().clone(),
-                        )
-                    }));
+                let vty = self
+                    .env
+                    .vty_of_expr(&fsig, self.module)
+                    .unwrap_or_else(|| ValueTy::double_ty(&self.env));
+                if sig.params.is_empty() {
+                    let dst = self.emit_builtin_apply(&symbol, &[], 0);
+                    return Ok((dst, vty));
                 }
+                let scalar_slots = sig
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        matches!(
+                            sig.role_of(self.env, *i),
+                            Some(crate::types::ffi::FfiSlot::Scalar)
+                        )
+                    })
+                    .count();
+                let dst = self.emit_builtin_value(&symbol, scalar_slots);
+                return Ok((dst, vty));
             }
         }
         if let Some(&idx) = self.param_names.get(name) {
@@ -13786,115 +13699,6 @@ impl<'a> Lowerer<'a> {
     ///
     /// Mirrors `lower_fragment`'s register scheme: fragment-local registers
     /// `0..num_value_regs`, offset by the interpreter per call.
-    /// Build the FFI arrow as a first-class `Value::Callable`: a fragment whose
-    /// body reads the Buffer argument registers from the call frame and runs one
-    /// `ValueCallForeign`. Returns `(callee_reg, call_dst, first_out_reg)`.
-    ///
-    /// The fragment is built in a temporary block context (like `apply_partial`),
-    /// then restored. Applying the arrow through `ValueCallFunc` dispatches via
-    /// `run_call`, so FFI arrows are ordinary values (HOF: `map (onepole 200.0
-    /// 0.7) buffers`).
-    fn build_ffi_arrow(
-        &mut self,
-        instance: usize,
-        operands: usize,
-    ) -> Result<(usize, usize), CompileError> {
-        let saved_blocks = std::mem::take(&mut self.value_blocks);
-        let saved_cur = self.cur_value_block;
-        self.cur_value_block = self.new_value_block();
-        let saved_next = self.next_value_reg;
-        let saved_locals = std::mem::take(&mut self.value_locals);
-        let saved_captures = std::mem::take(&mut self.fragment_captures);
-
-        // Fragment-local registers: the call's ARGUMENTS occupy 0..operands
-        // (that is the frame convention), the built-in handle from capture 0
-        // goes just after them, and the ONE result after that. An operand is an
-        // ordinary value — a Buffer, but any value the boundary can unbox — so
-        // there is no "buffer count" to honour.
-        let callee = operands;
-        self.emit_value(Stmt::Let {
-            dst: Some(callee),
-            rhs: Rhs::Prim {
-                op: Op::ReadCell(0),
-                args: vec![],
-            },
-        });
-        let fst = operands + 1;
-        // AT MOST ONE operand: a FILTER takes one buffer, a GENERATOR takes
-        // none (its buffers are the result), and the scalars are bound by
-        // currying — so the call is unary or niladic, never n-ary (n-ary is
-        // reserved for constructors).
-        debug_assert!(
-            operands <= 1,
-            "a foreign call takes at most one buffer operand, got {operands}"
-        );
-        let args = if operands == 1 {
-            vec![Atom::Reg(callee), Atom::Reg(0)]
-        } else {
-            vec![Atom::Reg(callee)]
-        };
-        self.emit_prim(fst, Op::CallForeign, args);
-        // The body's result terminates it. Without this the block kept the
-        // `Default` (`Halt { result: None }`), which now means "yields no value"
-        // — so every FFI arrow returned nothing and its callers faulted with
-        // "unary numeric operand is absent".
-        self.set_value_term(self.cur_value_block, Term::Halt);
-        let frag = FragmentIr::blocks(
-            std::mem::take(&mut self.value_blocks),
-            {
-                let mut t = ValueTy::Con(
-                    self.env.intern("Buffer"),
-                    self.env.builtin_owner("Buffer"),
-                    Vec::new(),
-                );
-                for _ in 0..operands {
-                    t = ValueTy::thunk(
-                        ValueTy::Con(
-                            self.env.intern("Buffer"),
-                            self.env.builtin_owner("Buffer"),
-                            Vec::new(),
-                        ),
-                        t,
-                    );
-                }
-                t
-            },
-            fst + 1,
-            1,
-        );
-        let fid = self.intern_fragment(frag) as usize;
-
-        self.value_blocks = saved_blocks;
-        self.cur_value_block = saved_cur;
-        self.next_value_reg = saved_next;
-        self.value_locals = saved_locals;
-        self.fragment_captures = saved_captures;
-
-        // Allocate the closure on the OUTER track. Its env record carries the
-        // built-in handle the fragment reads as capture 0: an instance is a
-        // VALUE created by execution, so the arrow captures it like any other
-        // free variable.
-        let builtin_reg = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(builtin_reg),
-            rhs: Rhs::Prim {
-                op: Op::CreateBuiltin(instance),
-                args: vec![],
-            },
-        });
-        let callee_reg = self.fresh_value_reg();
-        self.emit_value(Stmt::Let {
-            dst: Some(callee_reg),
-            rhs: Rhs::Closure {
-                fragment: fid as u32,
-                captures: vec![Atom::Reg(builtin_reg)],
-                lazy: false,
-            },
-        });
-        let call_dst = self.fresh_value_reg();
-        Ok((callee_reg, call_dst))
-    }
-
     fn apply_partial(
         &mut self,
         applied: usize,
@@ -17365,7 +17169,6 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
     let mut lw = Lowerer {
         decls,
         fragment_intern: HashMap::new(),
-        builtins: Vec::new(),
         params: Vec::new(),
         param_names: HashMap::new(),
         value_blocks: vec![ValueBlock::default()],
@@ -17973,7 +17776,6 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
         decls: decl_irs,
         exports: export_names,
         state: StateLayout { _reserved: () },
-        builtins: lw.builtins,
         params: lw.params,
         num_value_regs: widest_track,
         fragments: lw.fragments,
@@ -17992,7 +17794,6 @@ fn lower_module(tp: &TypedModule, mode: Mode, exports: &[String]) -> Result<Ir, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builtin::BuiltinKind;
     use crate::ir::{Atom, Op, Rhs, Stmt};
     use crate::lexer::tokenize;
     use crate::parser::parse;
@@ -18105,7 +17906,6 @@ mod tests {
             decls: HashMap::new(),
             decl_schemes: &no_schemes,
             fragment_intern: HashMap::new(),
-            builtins: Vec::new(),
             params: Vec::new(),
             param_names: HashMap::new(),
             value_blocks: vec![ValueBlock::default()],
@@ -18300,60 +18100,31 @@ entry = ?gain * 1.0;",
     }
 
     #[test]
-    fn onepole_lowers_to_callblock() {
+    fn onepole_lowers_to_builtin_fragment() {
         let ir = ir_of(
             r"module Test where
 entry = onepole 200.0 (sine 440.0 1.0 0.0);",
         );
         assert!(
-            has_instr(&ir, |i| matches!(
-                i,
-                Stmt::Let {
-                    rhs: Rhs::Prim {
-                        op: Op::CallForeign,
-                        ..
-                    },
-                    ..
-                }
-            )),
-            "expected a CallBlock instruction"
+            ir.fragments
+                .iter()
+                .any(|f| f.builtin_symbol() == Some("onepole")),
+            "onepole must lower to its registry builtin fragment"
         );
-        let bi = ir
-            .builtins
-            .iter()
-            .find(|b| b.name == "onepole")
-            .expect("onepole builtin");
-        assert_eq!(bi.kind, BuiltinKind::Block);
-        // One scalar: `onepole`'s only control is its cutoff.
-        assert_eq!(bi.params, vec![200.0]);
     }
 
     #[test]
-    fn block_builtin_lowers_to_callblock() {
+    fn block_builtin_lowers_to_builtin_fragment() {
         let ir = ir_of(
             r"module Test where
 entry = lowpass 1000.0 0.7 (sine 440.0 1.0 0.0);",
         );
         assert!(
-            has_instr(&ir, |i| matches!(
-                i,
-                Stmt::Let {
-                    rhs: Rhs::Prim {
-                        op: Op::CallForeign,
-                        ..
-                    },
-                    ..
-                }
-            )),
-            "expected a CallBlock instruction"
+            ir.fragments
+                .iter()
+                .any(|f| f.builtin_symbol() == Some("lowpass")),
+            "lowpass must lower to its registry builtin fragment"
         );
-        let bi = ir
-            .builtins
-            .iter()
-            .find(|b| b.name == "lowpass")
-            .expect("lowpass builtin");
-        assert_eq!(bi.kind, BuiltinKind::Block);
-        assert_eq!(bi.params, vec![1000.0, 0.7]);
     }
 
     #[test]
@@ -18404,25 +18175,30 @@ entry = smooth (smooth (sine 440.0 1.0 0.0) 10.0 44100.0) 20.0 44100.0;",
     }
 
     #[test]
-    fn caf_const_param_still_folds() {
-        // cutoff = 1000.0; lowpass cutoff 0.7 -> param 1000.0
+    fn caf_const_param_still_lowers() {
+        // cutoff = 1000.0; lowpass cutoff 0.7 -> the CAF resolves and the call
+        // lowers through the ordinary builtin fragment application.
         let ir = ir_with_cafs(
             r"module Test where
 cutoff = 1000.0; entry = lowpass cutoff 0.7 (sine 440.0 1.0 0.0);",
         );
-        let lp = ir.builtins.iter().find(|b| b.name == "lowpass").unwrap();
-        assert!((lp.params[0] - 1000.0).abs() < 1e-9);
+        assert!(ir
+            .fragments
+            .iter()
+            .any(|f| f.builtin_symbol() == Some("lowpass")));
     }
 
     #[test]
-    fn transitive_caf_const_fold() {
-        // b = 1000.0; a = b; entry = lowpass a 0.7 -> a resolves through b to 1000.0
+    fn transitive_caf_const_lowers() {
+        // b = 1000.0; a = b; entry = lowpass a 0.7 -> a resolves through b.
         let ir = ir_with_cafs(
             r"module Test where
 b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
         );
-        let lp = ir.builtins.iter().find(|b| b.name == "lowpass").unwrap();
-        assert!((lp.params[0] - 1000.0).abs() < 1e-9);
+        assert!(ir
+            .fragments
+            .iter()
+            .any(|f| f.builtin_symbol() == Some("lowpass")));
     }
 
     #[test]
@@ -18501,7 +18277,10 @@ b = 1000.0; a = b; entry = lowpass a 0.7 (sine 440.0 1.0 0.0);",
             // is a different question.
             "module Test (entry) where\ndead = sine 440.0 0.5 0.0; entry = 0.5 * 0.5;",
         );
-        assert!(!ir.builtins.iter().any(|b| b.name == "sine"));
+        assert!(!ir
+            .fragments
+            .iter()
+            .any(|f| f.builtin_symbol() == Some("sine")));
     }
 
     #[test]

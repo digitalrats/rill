@@ -12,9 +12,7 @@ use crate::backend::registry::ProgramView;
 use crate::backend::stg::prim;
 use crate::backend::stg::runtime::PrimResult;
 use crate::ir::Fault;
-use crate::program::{
-    RegionState, StCell, StateKind, StreamHandle, STREAM_HANDLE_TAG, WORLD_TOKEN,
-};
+use crate::program::{RegionState, StCell, StateKind, StreamHandle, STREAM_HANDLE_TAG};
 use crate::vm::Vm;
 
 type Res<T> = Result<T, Fault>;
@@ -1075,8 +1073,15 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
                 .ok_or_else(|| user("__fork_io needs an action"))?;
             let state = *args.get(1).ok_or_else(|| user("__fork_io needs a state"))?;
             check_world(vm, state)?;
-            let owned = copy_to_root(vm, action)?;
-            vm.world.forked.push(owned);
+            let job = crate::fork::ForkJob::capture_typed(vm, action)?;
+            match prog {
+                ProgramView::Legacy(ir) => {
+                    crate::backend::interp::run_child_world(ir, vm, job)?;
+                }
+                ProgramView::Core(_) => {
+                    return Err(user("forkIO is not executable on the core backend yet"))
+                }
+            }
             pair_unit(vm, state)
         })(),
         "__stream_new_input" => (|| {

@@ -30,6 +30,7 @@ pub mod error;
 /// FFI factory registry: foreign-declared builtins' Rust implementations.
 pub mod ffi;
 pub mod fixity;
+mod fork;
 pub mod ir;
 pub mod layout;
 pub mod lexer;
@@ -610,35 +611,20 @@ entry = lofi 8 44100 0.75 1.0 1 0 1 (ay38910 1750000.0 1.0);";
             ir.num_value_regs > 0,
             "the entry's IO action must have been lowered"
         );
-        // Each block call is instantiated in a callable fragment of the value
-        // track (the block arguments are curried closures), so the foreign
-        // call lives in one of the program's fragments rather than the main
-        // value block.
-        assert!(
-            ir.entry_body()
-                .map(|t| t.blocks_ref())
-                .unwrap_or(&[])
-                .iter()
-                .chain(ir.fragments.iter().flat_map(|f| f.blocks_ref()))
-                .flat_map(|b| &b.instrs)
-                .any(|i| matches!(
-                    i,
-                    ir::Stmt::Let {
-                        rhs: ir::Rhs::Prim {
-                            op: ir::Op::CallForeign,
-                            ..
-                        },
-                        ..
-                    }
-                )),
-            "the block calls must instantiate their foreign builtins"
-        );
+        // Foreign declarations lower as ordinary references to builtin
+        // fragments: the block arguments are curried applications of those
+        // fragments, so the symbols appear in the program's fragment table.
+        let mut symbols: Vec<&str> = ir
+            .fragments
+            .iter()
+            .filter_map(|f| f.builtin_symbol())
+            .filter(|s| matches!(*s, "ay38910" | "lofi"))
+            .collect();
+        symbols.sort_unstable();
         assert_eq!(
-            ir.builtins
-                .iter()
-                .map(|b| b.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["ay38910", "lofi"]
+            symbols,
+            vec!["ay38910", "lofi"],
+            "the foreign calls must reference their builtin fragments"
         );
     }
 

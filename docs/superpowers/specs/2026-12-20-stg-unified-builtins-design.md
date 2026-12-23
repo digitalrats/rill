@@ -1,8 +1,34 @@
 # rill-lang: STG unified builtin/foreign path and explicit state values
 
 Date: 2026-12-20
-Status: design proposed for approval
+Status: implemented through Task 6 (2026-12-23); Tasks 7-8 (arrays over registry, executable/meta split and legacy executor removal) pending
 Branch: `feature/rill-lang-haskell2010-conformance`
+
+## Implementation status (2026-12-23)
+
+Tasks 1-6 are implemented on `feature/rill-lang-haskell2010-conformance`:
+
+- The symbol registry (`backend/registry.rs`) dispatches compiler builtins and
+  host entries through one `PrimResult::{Value, Fault}` leaf protocol; the
+  capability class is `Capabilities::{Pure, Env}` shared with the public FFI
+  API (`ffi::{HostCall, HostArg, HostResult, WorldIo}`).
+- `ForeignRegistry` exposes `register_fn`/`register_fn_with_capabilities` and
+  `register_ctor`; `register_block` remains as a compatibility constructor that
+  is itself an Env host entry. Host results can be scalars, buffers, opaque
+  Rust-owned resources (`Value::HostOpaque`, released with its arena slot) or
+  first-class `Value::Builtin` block algorithms applied to buffers.
+- Foreign declarations lower as ordinary closures over builtin fragments and
+  `Op::Apply` chains; `BuiltinSpec`, `Ir::builtins`, `Op::CreateBuiltin` and
+  `Op::CallForeign` are gone.
+- `State#` is an explicit value threaded through unboxed tuples; `forkIO`
+  materializes its action into an owned image and runs it in a child world
+  (distinct world moniker, heap, machine, root region, stream/console/params
+  copy) inside the same singleton `Vm`, with only the STM store shared. The
+  old arena-ref fork queue is removed.
+- The legacy operation enum bridge (`ValueBuiltinOp`, `ValueEffectOp`,
+  `PrimOp`, `Prim`, `Op::Builtin`/`Op::Effect`) and the recursive interpreter
+  remain until Task 8, where the STG machine reaches full parity and replaces
+  them.
 
 ## Context
 

@@ -8,9 +8,6 @@
 //! The interpreter executes this per sample. The future Cranelift backend
 //! consumes the same structure.
 
-use crate::builtin::BuiltinKind;
-use num_bigint::BigInt;
-
 /// A register index into the per-sample scratch file.
 pub type Reg = usize;
 
@@ -1235,10 +1232,6 @@ pub enum Op {
     },
     /// Structural comparison (literal pattern tests).
     Compare(CmpOp),
-    /// Whole-buffer foreign built-in call: callee atom, optional input atom.
-    CallForeign,
-    /// Create a built-in instance from the IR recipe at this index.
-    CreateBuiltin(usize),
     /// Read a named parameter by its IR declaration index.
     ReadParam(usize),
     /// Read a variable cell (capture index inside a fragment, register otherwise).
@@ -1373,23 +1366,6 @@ pub struct StateLayout {
     /// `ValueBufferScan` whose accumulator lives in the instruction's own loop,
     /// so the run no longer keeps per-site state between executions.
     pub _reserved: (),
-}
-
-/// A built-in CONSTRUCTION RECIPE, not a live instance.
-///
-/// The IR records WHAT to build where the program builds it; the instance
-/// itself is created by execution ([`Op::CreateBuiltin`]), so a
-/// call site the program never reaches creates nothing.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BuiltinSpec {
-    /// Registered built-in name.
-    pub name: String,
-    /// Folded constant params (the STRUCTURAL configuration, if any).
-    pub params: Vec<f64>,
-    /// Sample vs block.
-    pub kind: BuiltinKind,
-    /// (arg_position, param_idx) dynamic param drivers.
-    pub param_bindings: Vec<(usize, usize)>,
 }
 
 /// A named runtime parameter definition (a mutable control slot).
@@ -1569,8 +1545,6 @@ pub struct Ir {
     pub names: crate::types::symbol::Interner,
     /// Persistent state layout.
     pub state: StateLayout,
-    /// Built-in construction RECIPES, indexed by [`Op::CreateBuiltin`].
-    pub builtins: Vec<BuiltinSpec>,
     /// Named parameter definitions, indexed by [`Instr::ReadParam::idx`].
     pub params: Vec<ParamDef>,
     /// Every top-level declaration of `module Main`.

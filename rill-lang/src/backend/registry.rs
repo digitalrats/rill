@@ -16,23 +16,16 @@
 
 use rill_core::math::Transcendental;
 
-use crate::arena::{ArenaRef, Value};
+use crate::arena::{ArenaRef, HostOpaque, Value};
 use crate::backend::stg::ir::{CoreProgram, Prim};
 use crate::backend::stg::prim;
 use crate::backend::stg::runtime::PrimResult;
+use crate::ffi::{HostArg, HostCall, HostResult, WorldIo};
 use crate::ir::Fault;
 use crate::vm::Vm;
 
-/// What an entry is ALLOWED to reach: a pure builtin gets no world state;
-/// an `Env` entry receives the explicit capability context (I/O, state,
-/// parameters, memory) from the machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Capabilities {
-    /// No I/O, no world, no state — operates on its arguments alone.
-    Pure,
-    /// May read or mutate the world/state (ST regions, IO streams, STM, params).
-    Env,
-}
+/// Re-export of the shared capability class.
+pub(crate) use crate::ffi::Capabilities;
 
 /// One registry entry's metadata.
 #[derive(Debug, Clone, Copy)]
@@ -1022,6 +1015,9 @@ pub(crate) fn invoke<T: Transcendental, const BUF: usize>(
     if let Some(out) = crate::backend::stg::state::run_symbol(symbol, prog, vm, args) {
         return out;
     }
+    if let Some(out) = invoke_host_entry(symbol, vm, args) {
+        return out;
+    }
     if let Some(p) = legacy_prim(symbol) {
         let core = prog.core();
         return prim::run(&core, vm, &p, args);
@@ -1030,11 +1026,143 @@ pub(crate) fn invoke<T: Transcendental, const BUF: usize>(
         PrimResult::Fault(Fault::User {
             message: format!("builtin symbol `{symbol}` has no implementation yet"),
         })
+    } else if vm.world.config.ffi.is_some() {
+        PrimResult::Fault(Fault::User {
+            message: format!("foreign built-in '{symbol}' is not registered"),
+        })
     } else {
         PrimResult::Fault(Fault::User {
             message: format!("unknown builtin symbol `{symbol}`"),
         })
     }
+}
+
+/// The explicit arity of a host entry registered in the world's FFI registry.
+pub(crate) fn host_arity<T: Transcendental, const BUF: usize>(
+    symbol: &str,
+    vm: &Vm<T, BUF>,
+) -> Option<usize> {
+    vm.world.config.ffi.as_ref()?.host_arity(symbol)
+}
+
+/// Invoke a host entry from the world's [`ForeignRegistry`](crate::ffi::ForeignRegistry)
+/// with its explicit capability context, converting the result into an ordinary
+/// arena value.
+fn invoke_host_entry<T: Transcendental, const BUF: usize>(
+    symbol: &str,
+    vm: &mut Vm<T, BUF>,
+    args: &[ArenaRef],
+) -> Option<PrimResult> {
+    if !vm
+        .world
+        .config
+        .ffi
+        .as_ref()
+        .is_some_and(|ffi| ffi.is_host_entry(symbol))
+    {
+        return None;
+    }
+    let mut host_args: Vec<HostArg<T>> = Vec::with_capacity(args.len());
+    for &r in args {
+        match vm.heap.arena.get(r) {
+            Some(Value::Buffer(h)) => host_args.push(HostArg::Buffer(h.clone())),
+            Some(Value::HostOpaque(h)) => host_args.push(HostArg::Opaque(h.0.clone())),
+            _ => {
+                if let Some(d) = prim::un_double(&vm.heap.arena, r) {
+                    host_args.push(HostArg::Scalar(d));
+                } else if let Some(i) = prim::un_int(&vm.heap.arena, r) {
+                    host_args.push(HostArg::Scalar(i as f64));
+                } else {
+                    return Some(PrimResult::Fault(Fault::User {
+                        message: format!(
+                            "host entry `{symbol}` received an unsupported argument value"
+                        ),
+                    }));
+                }
+            }
+        }
+    }
+    let ffi = vm.world.config.ffi.take();
+    let Some(ffi_ref) = ffi.as_ref() else {
+        return None;
+    };
+    let capabilities = ffi_ref
+        .host_capabilities(symbol)
+        .unwrap_or(Capabilities::Pure);
+    let result = {
+        let Vm { heap, world, .. } = vm;
+        let mut io = if capabilities == Capabilities::Env {
+            Some(WorldIo {
+                stdout: &mut world.stdout,
+                stderr: &mut world.stderr,
+            })
+        } else {
+            None
+        };
+        let memory = if capabilities == Capabilities::Env {
+            Some(&mut heap.page_pool)
+        } else {
+            None
+        };
+        let call = HostCall {
+            args: &host_args,
+            params: &world.params,
+            memory,
+            io: io.as_mut(),
+            capabilities,
+        };
+        ffi_ref.invoke_host(symbol, call)
+    };
+    vm.world.config.ffi = ffi;
+    let result = result?;
+    Some(match result {
+        Ok(HostResult::Scalar(v)) => match prim::alloc_double(vm, v) {
+            Ok(r) => PrimResult::Value(r),
+            Err(f) => PrimResult::Fault(f),
+        },
+        Ok(HostResult::Buffer(handle)) => match vm.heap.arena.alloc(Value::Buffer(handle)) {
+            Ok(r) => PrimResult::Value(r),
+            Err((_, v)) => {
+                prim::drop_children(vm, &v);
+                PrimResult::Fault(Fault::Exhausted {
+                    what: "value arena capacity",
+                })
+            }
+        },
+        Ok(HostResult::Opaque(arc)) => {
+            match vm.heap.arena.alloc(Value::HostOpaque(HostOpaque(arc))) {
+                Ok(r) => PrimResult::Value(r),
+                Err((_, v)) => {
+                    prim::drop_children(vm, &v);
+                    PrimResult::Fault(Fault::Exhausted {
+                        what: "value arena capacity",
+                    })
+                }
+            }
+        }
+        Ok(HostResult::Builtin(mut algo)) => {
+            rill_core::traits::Algorithm::init(algo.as_mut(), vm.world.params.sample_rate);
+            let id = vm.world.builtins.len() as u32;
+            let refs = crate::arena::BuiltinRefCount::fresh();
+            vm.world.builtins.push(Some(crate::program::BuiltinInst {
+                algo,
+                refs: refs.clone(),
+            }));
+            if let Some(region) = vm.heap.regions.last_mut() {
+                region.builtins.push(id);
+            }
+            match vm.heap.arena.alloc(Value::Builtin { instance: id, refs }) {
+                Ok(r) => PrimResult::Value(r),
+                Err((_, v)) => {
+                    prim::drop_children(vm, &v);
+                    PrimResult::Fault(Fault::Exhausted {
+                        what: "value arena capacity",
+                    })
+                }
+            }
+        }
+        Err(f) => PrimResult::Fault(f),
+    })
 }
 
 /// Temporary bridge for the families not yet migrated into this module: maps a

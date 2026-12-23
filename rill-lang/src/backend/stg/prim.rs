@@ -4,7 +4,7 @@
 //! [`PrimResult`]: a value or a fault.
 
 use num_bigint::BigInt;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::ToPrimitive;
 use rill_core::math::Transcendental;
 
 use crate::arena::{ArenaRef, ThunkState, Value};
@@ -851,6 +851,57 @@ pub(crate) fn alloc_literal<T: Transcendental, const BUF: usize>(
 /// The numeric, comparison, conversion, show, integer and fault entries live
 /// here as one symbol-dispatched implementation; `None`/unknown symbols fall
 /// through to the fault arm (the caller checks `registry::meta` first).
+/// Apply a first-class `Value::Builtin` block algorithm to one buffer operand
+/// (or run it with `None` for a generator). Returns a fresh buffer value.
+pub(crate) fn run_builtin_instance<T: Transcendental, const BUF: usize>(
+    vm: &mut Vm<T, BUF>,
+    instance: usize,
+    input: Option<crate::arena::ArenaRef>,
+) -> Result<crate::arena::ArenaRef, Fault> {
+    let n = vm.heap.block_len;
+    let input_handle = match input {
+        None => None,
+        Some(r) => match vm.heap.arena.get(r) {
+            Some(Value::Buffer(h)) => Some(h.clone()),
+            _ => {
+                return Err(Fault::User {
+                    message: "builtin operand is not a buffer value".into(),
+                })
+            }
+        },
+    };
+    let out_handle = vm.heap.page_pool.take().ok_or(Fault::Exhausted {
+        what: "buffer page pool exhausted",
+    })?;
+    let Some(inst) = vm.world.builtins.get_mut(instance).and_then(|s| s.as_mut()) else {
+        return Err(Fault::User {
+            message: "builtin instance has been released".into(),
+        });
+    };
+    if let Some(input_handle) = input_handle.as_ref() {
+        input_handle.with_data(|i| {
+            out_handle.with_data_mut(|o| {
+                let len = n.min(i.len()).min(o.len());
+                let _ = inst.algo.process(Some(&i[..len]), &mut o[..len]);
+            });
+        });
+    } else {
+        out_handle.with_data_mut(|o| {
+            let len = n.min(o.len());
+            let _ = inst.algo.process(None, &mut o[..len]);
+        });
+    }
+    match vm.heap.arena.alloc(Value::Buffer(out_handle)) {
+        Ok(r) => Ok(r),
+        Err((_, v)) => {
+            drop_children(vm, &v);
+            Err(Fault::Exhausted {
+                what: "value arena capacity",
+            })
+        }
+    }
+}
+
 pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
     symbol: &str,
     vm: &mut Vm<T, BUF>,

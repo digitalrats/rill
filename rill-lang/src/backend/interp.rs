@@ -2,7 +2,7 @@
 
 use num_bigint::{BigInt, BigUint};
 use num_rational::BigRational;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::ToPrimitive;
 use rill_core::math::vector::ScalarVector4;
 use rill_core::math::Transcendental;
 use rill_core::traits::ProcessError;
@@ -12,7 +12,7 @@ use crate::ir::{
     Alt, Atom, BinArith, CmpOp, Fault, FragmentIr, Ir, Lit, Op, Rhs, Stmt, Term, UnOp, ValueBlock,
     ValueBuiltinOp,
 };
-use crate::program::{StCell, StreamHandle, STREAM_HANDLE_TAG, WORLD_TOKEN};
+use crate::program::{StCell, StreamHandle, STREAM_HANDLE_TAG};
 use crate::vm::Vm;
 
 pub(crate) fn param_to_f64(pv: &rill_core::traits::ParamValue) -> f64 {
@@ -50,36 +50,6 @@ pub(crate) fn param_at<T: Transcendental, const BUF: usize>(
 /// STRUCTURAL (`eq_parametric`: the band list sizes the coefficient/history
 /// vectors) declares no names and was configured by its factory, so there is
 /// nothing to write.
-pub(crate) fn apply_builtin_params<T: Transcendental, const BUF: usize>(
-    ir: &Ir,
-    world: &mut Vm<T, BUF>,
-    instance: u32,
-    recipe: usize,
-) {
-    let spec = &ir.builtins[recipe];
-    let names = crate::types::ffi::foreign_param_names(&spec.name);
-    let idx = instance as usize;
-
-    for (arg_pos, v) in spec.params.iter().enumerate() {
-        let Some(name) = names.get(arg_pos) else {
-            continue;
-        };
-        let pv = rill_core::traits::ParamValue::Float(*v as f32);
-        if let Some(inst) = world.builtins.get_mut(idx).and_then(|s| s.as_mut()) {
-            let _ = inst.algo.write_parameter(name, pv);
-        }
-    }
-    for &(arg_pos, param_idx) in &spec.param_bindings {
-        let Some(name) = names.get(arg_pos) else {
-            continue;
-        };
-        let v = world.param_value(&ir.params[param_idx].name);
-        if let Some(inst) = world.builtins.get_mut(idx).and_then(|s| s.as_mut()) {
-            let _ = inst.algo.write_parameter(name, v);
-        }
-    }
-}
-
 /// Run a program: execute its top-level value track at base 0 once to
 /// completion and capture the result register into [`world.main`].
 ///
@@ -494,7 +464,7 @@ fn world_token_ref<T: Transcendental, const BUF: usize>(
     // `State# World` carries the world's moniker, not a region id. The world
     // value owns its root region (and child regions opened on demand); the
     // token is allocated in the current region for this action's duration.
-    alloc_owned(ir, world, Value::Opaque(WORLD_TOKEN))
+    alloc_owned(ir, world, Value::Opaque(world.heap.world_handle))
 }
 
 /// A program whose `main` is not an executable `IO` value, or whose effects
@@ -616,16 +586,6 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
     }
     world.machine.drops_scratch = drops;
 
-    // Run whatever `forkIO` queued: each fork is its own region, and a fork may
-    // fork again. The scratch is taken out of the world for the duration so the
-    // walker can borrow it mutably (same discipline as the entry walk above).
-    let mut fork_drops = std::mem::take(&mut world.machine.drops_scratch);
-    run_forked(ir, world, &mut fork_drops);
-    for r in fork_drops.drain(..) {
-        world.heap.arena.drop_ref(r);
-    }
-    world.machine.drops_scratch = fork_drops;
-
     // The run is one IO REGION: close it now, after the whole action (and every
     // continuation it built) has executed. Everything the action allocated —
     // cells, built-in instances, program-owned streams — is released here.
@@ -641,6 +601,135 @@ pub(crate) fn run_main_io<T: Transcendental, const BUF: usize>(
             "`main` is not an executable `IO ()` action",
         ))
     }
+}
+
+/// Run a materialized `forkIO` action in a fresh child world inside this same
+/// singleton [`Vm`]. The parent world is suspended for the duration; the child
+/// gets its own heap, machine, world moniker, root region, stream table and
+/// console copy, while the STM store is shared through the `Arc` in
+/// `WorldConfig::stm`. Everything the child allocates dies with its world.
+pub(crate) fn run_child_world<T: Transcendental, const BUF: usize>(
+    ir: &Ir,
+    vm: &mut Vm<T, BUF>,
+    job: crate::fork::ForkJob,
+) -> Result<(), Fault> {
+    let page_limit = vm.world.config.page_limit_bytes;
+    let mut child_heap = crate::program::Heap::<T, BUF>::new(page_limit);
+    let growable = vm.world.config.growable || ir.suspends_calls();
+    let mut arena = Arena::with_source(
+        ir.value_state.capacity,
+        std::rc::Rc::clone(&child_heap.pages),
+    );
+    arena.pool = crate::arena::BufferPool::new(ir.value_state.buffer_budget, growable);
+    child_heap.arena = arena;
+    child_heap.page_pool =
+        rill_core::memory::PagePool::new(std::rc::Rc::clone(&child_heap.pages), BUF);
+    child_heap.block_len = BUF;
+    child_heap.regions.clear();
+    child_heap.region_ids.clear();
+    child_heap.st_cells.clear();
+    child_heap.next_region = 0;
+    // The child world owns a distinct moniker handle (1) in its own state
+    // table; index 0 is closed so no parent token can masquerade as the child.
+    child_heap.states = vec![
+        crate::program::StateKind::Closed,
+        crate::program::StateKind::World,
+    ];
+    child_heap.world_handle = 1;
+    child_heap.world_region_stack.clear();
+
+    let refs = job.rebuild_into(&mut child_heap.arena)?;
+    let action_ref = refs[job.action_root];
+    let streams: Vec<StreamHandle> = job.streams.iter().map(|s| s.rebuild::<T>(&refs)).collect();
+
+    let store = vm.world.stm_store();
+    let ffi = vm.world.config.ffi.take();
+    let mut child_world = crate::program::WorldState::<T, BUF>::new(crate::program::WorldConfig {
+        growable: vm.world.config.growable,
+        page_limit_bytes: page_limit,
+        ffi,
+        stm: Some(store),
+        params: job.params.clone(),
+    });
+    child_world.streams = streams;
+    child_world.stdout = job.stdout.clone();
+    child_world.stderr = job.stderr.clone();
+    child_world.builtins.clear();
+    child_world.params_dirty = job.params_dirty.clone();
+    child_world.params_meta = job.params_meta.clone();
+    child_world.param_names = job.param_names.clone();
+    child_world.tx = None;
+
+    // Open the child world's root region for the action.
+    let rid = 0u32;
+    child_heap.next_region = 1;
+    child_heap.region_ids.push(rid);
+    child_heap.regions.push(crate::program::RegionState {
+        id: rid,
+        ..Default::default()
+    });
+    child_heap.world_region_stack.push(rid);
+    child_heap.arena.set_region(rid);
+
+    let mut child_machine = crate::program::Machine::default();
+    child_machine.layout(ir);
+
+    let parent_heap = std::mem::replace(&mut vm.heap, child_heap);
+    let parent_machine = std::mem::replace(&mut vm.machine, child_machine);
+    let parent_world = std::mem::replace(&mut vm.world, child_world);
+    let parent_main = vm.main.take();
+    let parent_io_result = vm.io_result.take();
+
+    let mut drops: Vec<ArenaRef> = Vec::new();
+    let result = (|| -> Result<(), Fault> {
+        let head = force(ir, vm, action_ref, &mut drops);
+        let un_io = newtype_payload(vm, head);
+        let Some(un_io) = un_io else {
+            return Err(Fault::User {
+                message: "forkIO action is not an IO action".into(),
+            });
+        };
+        let token_ref =
+            alloc_owned(ir, vm, Value::Opaque(vm.heap.world_handle)).ok_or(Fault::Exhausted {
+                what: "value arena capacity",
+            })?;
+        let pair = apply_callable(ir, vm, un_io, token_ref, &mut drops);
+        vm.heap.arena.drop_ref(token_ref);
+        let Some(pair) = pair.and_then(|p| force_owned(ir, vm, p, &mut drops)) else {
+            return Err(Fault::User {
+                message: "forkIO action did not produce a result".into(),
+            });
+        };
+        if let Some(payload) = match vm.heap.arena.get(pair) {
+            Some(Value::UnboxedTuple2(_, b)) => Some(*b),
+            Some(Value::Sum(_, fields)) => fields.get(1).copied(),
+            _ => None,
+        } {
+            let _ = force(ir, vm, payload, &mut drops);
+        }
+        vm.heap.arena.drop_ref(pair);
+        if let Some(err) = vm.machine.value_error.take() {
+            return Err(Fault::User {
+                message: err.to_string(),
+            });
+        }
+        Ok(())
+    })();
+    for r in drops.drain(..) {
+        vm.heap.arena.drop_ref(r);
+    }
+    finish_region(ir, vm);
+
+    let child_heap = std::mem::replace(&mut vm.heap, parent_heap);
+    let child_machine = std::mem::replace(&mut vm.machine, parent_machine);
+    let mut child_world = std::mem::replace(&mut vm.world, parent_world);
+    vm.main = parent_main;
+    vm.io_result = parent_io_result;
+    vm.world.config.ffi = child_world.config.ffi.take();
+    drop(child_heap);
+    drop(child_machine);
+    drop(child_world);
+    result
 }
 
 /// Latch a value-track resource exhaustion as a user-facing `ProcessError`
@@ -1576,7 +1665,7 @@ fn kind_rank<T: Transcendental>(v: &Value<T>) -> i8 {
         Cons(..) => 14,
         Nil => 15,
         Buffer(_) => 16,
-        Opaque(_) => 17,
+        Opaque(_) | HostOpaque(_) => 17,
         // Array sits at the end rather than in the collection cluster: a fresh
         // variant, so appending preserves every existing rank and keeps all
         // previously-built values' cross-kind order stable.
@@ -3201,58 +3290,6 @@ fn exec_stmt<T: Transcendental, const BUF: usize>(
                         });
                         world.machine.value_regs[*dst + base] =
                             alloc_owned(ir, world, Value::Buffer(di));
-                    }
-                }
-                Op::CreateBuiltin(recipe) => {
-                    let dst_val = dst.expect("statement must bind a register");
-                    let dst = &dst_val;
-                    let recipe = recipe;
-                    {
-                        let spec = &ir.builtins[*recipe];
-                        match world.create_builtin(spec) {
-                            Ok(id) => {
-                                apply_builtin_params(ir, world, id, *recipe);
-                                let refs = world
-                                    .builtins
-                                    .get(id as usize)
-                                    .and_then(|s| s.as_ref())
-                                    .map(|i| i.refs.clone());
-                                world.machine.value_regs[*dst + base] = refs.and_then(|refs| {
-                                    alloc_owned(ir, world, Value::Builtin { instance: id, refs })
-                                });
-                            }
-                            Err(e) => {
-                                world.machine.value_regs[*dst + base] = None;
-                                latch_fault(ir, world, &format!("{e:?}"));
-                            }
-                        }
-                    }
-                }
-                Op::CallForeign => {
-                    let dst_val = dst.expect("statement must bind a register");
-                    let dst = &dst_val;
-                    let callee_val = args[0];
-                    let callee = &callee_val;
-                    let arg_val: Option<usize> = if args.len() > 1 { Some(args[1]) } else { None };
-                    let arg = &arg_val;
-                    {
-                        // The callee is a VALUE (a `Value::Builtin` handle), not a table
-                        // index: an instance exists because the program created it.
-                        let handle = world
-                            .machine
-                            .value_regs
-                            .get(*callee + base)
-                            .copied()
-                            .flatten();
-                        let Some(instance) = handle.and_then(|r| match world.heap.arena.get(r) {
-                            Some(Value::Builtin { instance, .. }) => Some(*instance as usize),
-                            _ => None,
-                        }) else {
-                            world.machine.value_regs[*dst + base] = None;
-                            latch_fault(ir, world, "foreign callee is not a built-in value");
-                            return;
-                        };
-                        exec_value_foreign(ir, world, *dst, *arg, instance, base, drops);
                     }
                 }
                 Op::Effect(eff) => {
@@ -5787,6 +5824,20 @@ fn apply_callable<T: Transcendental, const BUF: usize>(
     // A complete-mode `let` may hold the callee as a lazy thunk: force to WHNF
     // first (a no-op for an eager closure/effect).
     let head = force(ir, world, callee, drops);
+    if let Some(Value::Builtin { instance, .. }) = world.heap.arena.get(head).cloned() {
+        let arg_head = force(ir, world, arg, drops);
+        return match crate::backend::stg::prim::run_builtin_instance(
+            world,
+            instance as usize,
+            Some(arg_head),
+        ) {
+            Ok(v) => Some(v),
+            Err(f) => {
+                latch_fault(ir, world, &f.to_string());
+                None
+            }
+        };
+    }
     let kind = match world.heap.arena.get(head) {
         Some(Value::BuiltinCallable { op, env, .. }) => CallableKind::Effect(*op, *env),
         Some(Value::Callable {
@@ -6269,15 +6320,19 @@ fn exec_effect<T: Transcendental, const BUF: usize>(
             alloc_unit(ir, world)
         }
         // `orElse a b`: run `a`; if it raised `retry`, run `b` instead.
-        // `forkIO action`: take our OWN claim on the action and queue it. The
-        // claim is what lets the fork outlive the region that made it — region
-        // exit releases the region's claim, not ours.
+        // `forkIO action`: materialize the action into a child world and run it
+        // in that world (same singleton Vm, independent world state).
         crate::ir::ValueEffectOp::ForkIO => {
             let action = *args.first()?;
-            let action = force(ir, world, action, drops);
-            let owned = copy_owned(ir, world, action)?;
-            world.forked.push(owned);
-            alloc_unit(ir, world)
+            let job = crate::fork::ForkJob::capture_typed(world, action).ok()?;
+            match run_child_world(ir, world, job) {
+                Ok(()) => alloc_unit(ir, world),
+                Err(f) => {
+                    world.machine.value_error =
+                        Some(ProcessError::processing(format!("value-track fault: {f}")));
+                    None
+                }
+            }
         }
         // `orElse a b`: an STM-level choice. Run `a`'s transaction body; if it
         // reached `retry`, run `b`'s instead — in the SAME attempt, keeping the
@@ -7587,55 +7642,6 @@ fn rebuild_shared<T: Transcendental, const BUF: usize>(
 /// Blocking (waiting for a TVar to change) is NOT part of this prototype: the
 /// loop re-runs at once. `retry` without a TVar would spin, so the attempt bound
 /// below turns that into a loud error instead of a hang.
-/// Run every action `forkIO` queued, each in its OWN region.
-///
-/// This is where a fork actually runs: a thread here is a region, so the action
-/// enters a region in the same world, runs to completion, and that region is
-/// closed. Forks may fork again, so the queue is drained until it is empty.
-///
-/// The order is FIFO, which makes a program's output deterministic — a real
-/// scheduler would not promise that, but determinism is what makes this testable
-/// and what a single-threaded interpreter can honestly offer.
-fn run_forked<T: Transcendental, const BUF: usize>(
-    ir: &Ir,
-    world: &mut Vm<T, BUF>,
-    drops: &mut Vec<ArenaRef>,
-) {
-    loop {
-        // FIFO: the queue documents that order, and `pop` alone would be LIFO —
-        // measured, two forks that write then read a TVar saw the writer run
-        // SECOND, so the reader observed 0 instead of the written value.
-        let Some(action) = (!world.forked.is_empty()).then(|| world.forked.remove(0)) else {
-            return;
-        };
-        // The action is a first-class `IO ()`: project `unIO` and apply it to
-        // the world token, exactly as the entry driver does.
-        let head = force(ir, world, action, drops);
-        let un_io = newtype_payload(world, head);
-        if let Some(un_io) = un_io {
-            let region_id = world.heap.next_region;
-            world.heap.next_region += 1;
-            world.heap.region_ids.push(region_id);
-            world.heap.regions.push(crate::program::RegionState {
-                id: region_id,
-                ..Default::default()
-            });
-            world.heap.world_region_stack.push(region_id);
-            world.heap.arena.set_region(region_id);
-            if let Some(token_ref) = world_token_ref(ir, world) {
-                let pair = apply_callable(ir, world, un_io, token_ref, drops);
-                world.heap.arena.drop_ref(token_ref);
-                if let Some(pair) = pair.and_then(|p| force_owned(ir, world, p, drops)) {
-                    world.heap.arena.drop_ref(pair);
-                }
-            }
-            finish_region(ir, world);
-        }
-        // The queue's own claim: released after the action has run.
-        world.heap.arena.drop_ref(action);
-    }
-}
-
 /// Apply one `STM` value to the region token and yield its result.
 ///
 /// `STM a = { unSTM: State -> Tuple2 State a }`: field 0 is the computation, the
@@ -8057,7 +8063,8 @@ fn run_call<T: Transcendental, const BUF: usize>(
         if let Some(a) = args {
             fields.push(a);
         }
-        let remaining = crate::types::ty::flatten_thunk(&frag.ty).0.len();
+        let remaining = crate::backend::registry::host_arity(&symbol, world)
+            .unwrap_or_else(|| crate::types::ty::flatten_thunk(&frag.ty).0.len());
         if fields.len() < remaining {
             if args.is_none() {
                 // A niladic application cannot supply the missing argument.
@@ -8750,7 +8757,6 @@ mod closure_dispatch_tests {
             module: TEST_MODULE,
             names: Default::default(),
             state: Default::default(),
-            builtins: Vec::new(),
             params: Vec::new(),
             decls: __decls,
             exports: vec!["main".to_string()],
@@ -8801,7 +8807,6 @@ mod closure_dispatch_tests {
             module: TEST_MODULE,
             names: Default::default(),
             state: Default::default(),
-            builtins: Vec::new(),
             params: Vec::new(),
             decls: crate::backend::interp::entry_decl(
                 "main",
@@ -8941,7 +8946,6 @@ mod value_track_tests {
             decls,
             exports: vec!["main".to_string()],
             state: StateLayout::default(),
-            builtins: Vec::new(),
             params: Vec::new(),
             num_value_regs,
             fragments: Vec::new(),
@@ -9889,7 +9893,6 @@ mod lazy_track_tests {
             decls,
             exports,
             state: StateLayout::default(),
-            builtins: Vec::new(),
             params: Vec::new(),
             num_value_regs,
             fragments,

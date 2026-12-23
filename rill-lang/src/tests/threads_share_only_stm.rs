@@ -65,3 +65,45 @@ fn a_tvar_handle_is_usable_from_another_thread() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+/// `forkIO` creates a child world inside the same singleton `Vm`: the child
+/// owns its own moniker, region stack, stream table and console copy, while
+/// the `StmStore` is shared. The parent observes the child's committed TVar,
+/// and the child's console/stream allocations never appear in the parent.
+#[test]
+fn forkio_creates_child_world_and_shares_only_stm() {
+    use crate::program::WorldConfig;
+
+    let src = r#"main = do {
+        t <- atomically (newTVar 0.0);
+        forkIO (do {
+            write (Just "child-console") stdout;
+            atomically (writeTVar t 42.0);
+            s <- fromList ("x" : []);
+            r <- read s;
+            case r of { Nothing -> return (); Just _ -> return () }
+        });
+        x <- atomically (readTVar t);
+        write (Just (show (x :: Double))) stdout;
+        return ()
+    };"#;
+    let mut runner = crate::ProgramRunner::<f32, 256>::from_source(
+        src,
+        WorldConfig {
+            ffi: Some(crate::ffi::ForeignRegistry::new()),
+            ..Default::default()
+        },
+    )
+    .expect("compile forkIO program");
+    runner.run().expect("run forkIO program");
+    assert_eq!(
+        runner.stdout(),
+        ["42.0"],
+        "parent observes the child's STM commit and not the child's console copy"
+    );
+    assert_eq!(
+        runner.vm().world.streams.len(),
+        3,
+        "a stream created in the child world must not enter the parent stream table"
+    );
+}

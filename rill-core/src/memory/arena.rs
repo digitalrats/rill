@@ -124,6 +124,22 @@ pub struct Arena<V: ArenaValue> {
     pub pool: BufferPool,
 }
 
+impl<V: ArenaValue> Drop for Arena<V> {
+    fn drop(&mut self) {
+        // Carved pages are raw page-source memory whose elements' destructors
+        // do not run when the chunk vector is dropped. Drop every occupied
+        // slot explicitly so owning values (`Arc` host resources, payload
+        // buffers, handles) release their resources with the world.
+        for idx in 0..self.capacity as usize {
+            if let Some(Slot::Occupied { val, .. }) =
+                Self::slot_mut_in(&mut self.slots, idx as ArenaRef)
+            {
+                let _ = val.take();
+            }
+        }
+    }
+}
+
 impl<V: ArenaValue> Arena<V> {
     /// Create an arena with `capacity` pre-allocated slots linked into the
     /// embedded free list, owning its slot pages.

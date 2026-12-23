@@ -19,8 +19,6 @@
 //! and is the shared program image for the explicit-frame machine and the
 //! future Cranelift JIT.
 
-use num_bigint::BigInt;
-
 use crate::ir::{Atom, BinArith, CmpOp, Term, UnOp, ValueBuiltinOp, ValueEffectOp};
 
 /// Index into [`CoreProgram::funcs`].
@@ -480,12 +478,8 @@ pub(crate) enum Prim {
     BufferFill,
     /// One-pole buffer scan.
     BufferScan,
-    /// Create a built-in instance from an IR recipe.
-    CreateBuiltin(usize),
     /// Read a named parameter by its IR declaration index.
     ReadParam(usize),
-    /// Whole-buffer foreign built-in call.
-    CallForeign,
 }
 
 impl Prim {
@@ -747,9 +741,7 @@ impl Prim {
             Prim::BufferBin(_) => "bufferBin".into(),
             Prim::BufferFill => "bufferFill".into(),
             Prim::BufferScan => "bufferScan".into(),
-            Prim::CreateBuiltin(i) => format!("createBuiltin#{i}"),
             Prim::ReadParam(i) => format!("readParam#{i}"),
-            Prim::CallForeign => "callForeign".into(),
         }
     }
 
@@ -762,7 +754,6 @@ impl Prim {
             | Prim::BufferConst(_)
             | Prim::SetError
             | Prim::ArrayHoleFault
-            | Prim::CreateBuiltin(_)
             | Prim::ReadParam(_) => 0,
             Prim::Length
             | Prim::Head
@@ -803,8 +794,7 @@ impl Prim {
             | Prim::FromRationalBuffer
             | Prim::Fault
             | Prim::BufferUn(_)
-            | Prim::BufferFill
-            | Prim::CallForeign => 1,
+            | Prim::BufferFill => 1,
             Prim::Cons
             | Prim::Map
             | Prim::Filter

@@ -64,16 +64,19 @@ fn validate_result_typeexpr(
     _module: crate::types::ty::ModuleId,
 ) -> Option<()> {
     let expanded = env.expand_alias_expr(te);
-    // A result must be a buffer the host can produce, which is exactly: a
-    // `FixedBuffer elem` whose element the registry marks.
-    let elem = env
-        .vty_of_expr(&expanded, _module)?
-        .buffer_element_ty(env)
-        .cloned()?;
-    if !is_ffi_buffer_element(env, &elem) {
-        return None;
+    let vty = env.vty_of_expr(&expanded, _module)?;
+    if let Some(elem) = vty.buffer_element_ty(env) {
+        if !is_ffi_buffer_element(env, elem) {
+            return None;
+        }
+        return Some(());
     }
-    Some(())
+    // A host entry may also return a scalar (`Double`/`Int`/`String`); the
+    // capability API carries `HostResult::Scalar` (or a materialized string).
+    if env.is_double_ty(&vty) || env.is_int_ty(&vty) || vty.is_string_ty(env) {
+        return Some(());
+    }
+    None
 }
 
 /// A parsed foreign function signature.
