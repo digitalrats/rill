@@ -603,18 +603,9 @@ fn is_collection_op(name: &str) -> bool {
             | "concatMap"
             | "__append_list"
             | "__concat_string"
-            | "arrayFromList"
-            | "arrayBounds"
-            | "arrayElems"
-            | "arrayIndexFlat"
-            | "arrayUpdate"
-            | "arrayAccum"
             | "arrayFromBuffer"
             | "bufferFromArray"
             | "bufferFromDouble"
-            | "arrayFromAssocs"
-            | "arraySeed"
-            | "arrayFromListChecked"
     )
 }
 
@@ -5094,6 +5085,22 @@ impl<'a> Lowerer<'a> {
                             }
                             None => self.lower_value(&call_args[container_idx])?,
                         };
+                        // A higher-rank local (`runSTArray`'s action
+                        // `forall s. ST s (STArray s i e)`) is instantiated to
+                        // its body at this method use so the container is the
+                        // concrete `ST` application the class dispatch needs.
+                        let container_vty = match container_vty {
+                            ValueTy::Forall(p) if p.constraints.is_empty() => {
+                                let mut repl: HashMap<u32, ValueTy> = HashMap::new();
+                                for (id, _) in &p.vars {
+                                    let v = self.next_tyvar;
+                                    self.next_tyvar += 1;
+                                    repl.insert(*id, ValueTy::Var(v));
+                                }
+                                crate::types::infer::subst_bound_vars_pub(&p.body, &repl)
+                            }
+                            other => other,
+                        };
                         // Constraint instance: bind head args from the
                         // container's LEADING args and discharge the
                         // constraints before resolving the constructor.
@@ -5456,11 +5463,30 @@ impl<'a> Lowerer<'a> {
                         // at any chain length and through a λ indirection.
                         // Only when the callee has no scheme of this arity does
                         // the structural fallback run.
-                        let (arg_tys, ret_tys) =
+                        let (mut arg_tys, ret_tys) =
                             match self.scheme_pinned_params(name, arg_tys.len(), expected, *span) {
                                 Some(params) => (params, ret_tys),
                                 None => pin_ret_head_types(&arg_tys, &ret_tys, expected),
                             };
+                        // An unconstrained higher-rank parameter (`runSTArray`'s
+                        // `forall s. ST s (STArray s i e)`) meets the argument
+                        // as its instantiated body, so the outer variables
+                        // (`i`/`e`) can be solved from the argument's type. Raw
+                        // unification rejects `Forall` against a data type and
+                        // left the call's result `Array i e` generic.
+                        for t in arg_tys.iter_mut() {
+                            if let ValueTy::Forall(p) = t {
+                                if p.constraints.is_empty() {
+                                    let mut repl: HashMap<u32, ValueTy> = HashMap::new();
+                                    for (id, _) in &p.vars {
+                                        let v = self.next_tyvar;
+                                        self.next_tyvar += 1;
+                                        repl.insert(*id, ValueTy::Var(v));
+                                    }
+                                    *t = crate::types::infer::subst_bound_vars_pub(&p.body, &repl);
+                                }
+                            }
+                        }
                         // SURPLUS arguments apply to the RESULT. Haskell 2010
                         // §4.3.3: `f a b` IS `(f a) b`, so there is no such
                         // thing as "too many arguments" — the extra ones are
@@ -5587,8 +5613,23 @@ impl<'a> Lowerer<'a> {
                         let mut subst = Subst::default();
                         for (i, aty) in arg_vtys.iter().enumerate() {
                             if let Some(pt) = arg_tys.get(i) {
+                                // An actual polytype (`runSTArray`'s action) is
+                                // instantiated to its body so its result type
+                                // solves the callee's outer variables.
+                                let aty = match aty {
+                                    ValueTy::Forall(p) if p.constraints.is_empty() => {
+                                        let mut repl: HashMap<u32, ValueTy> = HashMap::new();
+                                        for (id, _) in &p.vars {
+                                            let v = self.next_tyvar;
+                                            self.next_tyvar += 1;
+                                            repl.insert(*id, ValueTy::Var(v));
+                                        }
+                                        crate::types::infer::subst_bound_vars_pub(&p.body, &repl)
+                                    }
+                                    other => other.clone(),
+                                };
                                 let _ = crate::types::unify::unify_value(
-                                    self.env, pt, aty, &mut subst, *span,
+                                    self.env, pt, &aty, &mut subst, *span,
                                 );
                             }
                         }
@@ -6187,7 +6228,6 @@ impl<'a> Lowerer<'a> {
             "not",
             "and",
             "or",
-            "arrayFromListChecked",
         ]
         .iter()
         .any(|n| name == s(n));
@@ -6273,15 +6313,6 @@ impl<'a> Lowerer<'a> {
             Some(Decl::Foreign { body, .. }) => crate::ir::legacy_symbol_op(body.symbol())?,
             _ => return None,
         };
-        // The two operations that build an array through a SHARED faulting hole
-        // fragment: the interpreter pads a short list with it, so lowering must
-        // emit the fragment. Read off the OPERATION, never off the spelling.
-        if matches!(
-            op,
-            ValueBuiltinOp::ArrayFromAssocs | ValueBuiltinOp::ArrayFromListChecked
-        ) {
-            self.uses_array_hole = true;
-        }
         Some(op)
     }
 
@@ -6603,93 +6634,6 @@ impl<'a> Lowerer<'a> {
                     vec![elem],
                 ))
             }
-            // Immutable array storage (flat, type-agnostic): the static types
-            // mirror the builtin signatures. Index types fall back to the
-            // builtin `Int` (never a numeric `Double`), element types to the
-            // runtime's numeric value type.
-            "arrayFromList" => {
-                let index = self.env.pair_index_ty(args.first());
-                let elem = args
-                    .get(1)
-                    .and_then(|t| self.env.list_type_args(t))
-                    .and_then(|i| i.first().cloned());
-                Ok(ValueTy::builtin_ty(
-                    &self.env,
-                    "Array",
-                    vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
-                ))
-            }
-            // Index-typed construction ops: the bounds pair gives the index
-            // type `i`; `arrayFromAssocs` reads the element type off the
-            // association-list element's `Tuple2` (second half), `arraySeed` off
-            // its seed operand directly.
-            "arrayFromAssocs" => {
-                // `(bounds, size, flat assocs)` — the ASSOCIATIONS are the third
-                // operand (the size is the second), so the element type is read
-                // from theirs. Reading `args[1]` (the `Int` size) produced
-                // `Array i Int` for a `Double` element and rejected the body
-                // with "has type `Array (Integer, Integer) Int`, but its
-                // signature declares `Array (Integer, Integer) Double`".
-                let index = self.env.pair_index_ty(args.first());
-                // The element type comes from the association list's `Tuple2`
-                // second component. When the list element is not a known
-                // `Tuple2` (a still-unresolved type), the element stays
-                // unknown: the caller's expected type / the numeric default
-                // decides it, never a fabricated `Int`.
-                let elem = args
-                    .get(2)
-                    .and_then(|t| self.env.list_type_args(t))
-                    .and_then(|i| i.first())
-                    .and_then(|first| self.env.pair_second_ty(Some(first)));
-                Ok(ValueTy::builtin_ty(
-                    &self.env,
-                    "Array",
-                    vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
-                ))
-            }
-            "arraySeed" => {
-                // `(bounds, size, seed)` — the SEED is the third operand.
-                let index = self.env.pair_index_ty(args.first());
-                let elem = args.get(2).cloned();
-                Ok(ValueTy::builtin_ty(
-                    &self.env,
-                    "Array",
-                    vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
-                ))
-            }
-            "arrayBounds" => {
-                let index = self.env.array_index_ty(args.first());
-                Ok(ValueTy::builtin_ty(
-                    &self.env,
-                    "Tuple2",
-                    vec![index.clone(), index],
-                ))
-            }
-            "arrayElems" => Ok(ValueTy::builtin_ty(
-                &self.env,
-                crate::types::ty::LIST_TY,
-                vec![self.env.array_elem_ty(args.first())],
-            )),
-            "arrayIndexFlat" | "arrayUpdate" | "arrayAccum" => {
-                // The three array-CONSUMING flat ops validate the first
-                // argument uniformly (defense-in-depth: inference already pins
-                // it). `arrayIndexFlat` then reads its element type from the
-                // same checked array type.
-                let arr = match args.first() {
-                    Some(ty @ ValueTy::Con(name, _, _)) if name.is(self.env, "Array") => ty.clone(),
-                    other => {
-                        return Err(CompileError::Type {
-                            msg: format!("{name} expects an Array, got {other:?}"),
-                            span,
-                        })
-                    }
-                };
-                if name == "arrayIndexFlat" {
-                    Ok(self.env.array_elem_ty(Some(&arr)))
-                } else {
-                    Ok(arr)
-                }
-            }
             "arrayFromBuffer" => Ok(ValueTy::builtin_ty(
                 &self.env,
                 "Array",
@@ -6700,22 +6644,6 @@ impl<'a> Lowerer<'a> {
             // argument is a scalar, so the result is the buffer type the rest of
             // the program already expects.
             "bufferFromDouble" => Ok(self.env.buffer_vty()),
-            // `arrayFromListChecked bounds rangeSize elems`: the element list is
-            // the THIRD operand (the size sits between bounds and elements), so
-            // the assembled type reads the index off the bounds and the element
-            // type off `args[2]`.
-            "arrayFromListChecked" => {
-                let index = self.env.pair_index_ty(args.first());
-                let elem = args
-                    .get(2)
-                    .and_then(|t| self.env.list_type_args(t))
-                    .and_then(|i| i.first().cloned());
-                Ok(ValueTy::builtin_ty(
-                    &self.env,
-                    "Array",
-                    vec![index, elem.unwrap_or(ValueTy::double_ty(&self.env))],
-                ))
-            }
             _ => Err(CompileError::Unsupported(format!(
                 "unknown collection op {name}"
             ))),
@@ -7136,10 +7064,29 @@ impl<'a> Lowerer<'a> {
         // A scheme is instantiated as a UNIT (Haskell 2010 §4.6): `forall a b. a
         // -> b` becomes `t1 -> t2`, never `t1 -> b`.
         let mut inst: HashMap<u32, u32> = HashMap::new();
-        let param_tys: Vec<ValueTy> = recorded
-            .iter()
-            .map(|t| self.instantiate_one(t, &mut inst))
-            .collect();
+        let mut param_tys: Vec<ValueTy> = Vec::with_capacity(recorded.len());
+        for t in &recorded {
+            let t = self.instantiate_one(t, &mut inst);
+            let t = match t {
+                // An unconstrained higher-rank parameter (`runSTArray`'s
+                // `forall s. ST s (STArray s i e)`) is instantiated to its
+                // body for this call so the outer signature variables `i`/`e`
+                // can be solved from the argument's type. Raw unification
+                // rejects `Forall` against a data type, which left the result
+                // `Array i e` generic at the call site.
+                ValueTy::Forall(p) if p.constraints.is_empty() => {
+                    let mut repl: HashMap<u32, ValueTy> = HashMap::new();
+                    for (id, _) in &p.vars {
+                        let v = self.next_tyvar;
+                        self.next_tyvar += 1;
+                        repl.insert(*id, ValueTy::Var(v));
+                    }
+                    crate::types::infer::subst_bound_vars_pub(&p.body, &repl)
+                }
+                other => other,
+            };
+            param_tys.push(t);
+        }
         // UNIFY BEFORE APPLYING.
         //
         // The order matters and is the whole point: the parameter type has to be
@@ -7171,7 +7118,9 @@ impl<'a> Lowerer<'a> {
             let _ = crate::types::unify::unify_value(self.env, pt, &arg_ty, &mut subst, span);
         }
         let ret_recorded = self.decl_result_tys(name).and_then(|v| v.first().cloned());
-        let ret = ret_recorded.map(|t| self.instantiate_one(&t, &mut inst));
+        let ret = ret_recorded
+            .clone()
+            .map(|t| self.instantiate_one(&t, &mut inst));
         if let (Some(r), Some(exp)) = (ret.as_ref(), expected) {
             let _ = crate::types::unify::unify_value(self.env, r, exp, &mut subst, span);
         }

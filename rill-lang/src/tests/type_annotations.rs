@@ -294,9 +294,9 @@ fn int_index_position_stays_int() {
     // annotated one behaves the same — the annotation adds no new resolution
     // path and removes none.
     let (world, plain) = run_world(
-        "{-# MODE complete #-}\nprobe = runST (do { \
-           a <- newArrayFlat ((0, 2)) 3 7.0; \
-           readArrayFlat a 1 \
+        "{-# MODE complete #-}\nimport Data.Array\nprobe = runST (do { \
+           a <- newArray ((0 :: Int, 2 :: Int)) 7.0; \
+           readArray a 1 \
          });",
     );
     assert_eq!(
@@ -306,9 +306,9 @@ fn int_index_position_stays_int() {
     );
 
     let (world, annotated) = run_world(
-        "{-# MODE complete #-}\nprobe = runST (do { \
-           a <- newArrayFlat ((0, 2)) 3 7.0; \
-           readArrayFlat a (1 :: Int) \
+        "{-# MODE complete #-}\nimport Data.Array\nprobe = runST (do { \
+           a <- newArray ((0 :: Int, 2 :: Int)) 7.0; \
+           readArray a (1 :: Int) \
          });",
     );
     assert_eq!(
@@ -332,9 +332,9 @@ fn int_index_position_rejects_a_float_offset() {
     // routes a declared-`Double` BINDING into the position instead: only the
     // type checker can reject that, and only an `Int` position rejects it.
     let msg = compile_err(
-        "{-# MODE complete #-}\nk :: Double = 1.0;\nprobe = runST (do { \
-           a <- newArrayFlat ((0, 2)) 3 7.0; \
-           readArrayFlat a k \
+        "{-# MODE complete #-}\nimport Data.Array\nk :: Double = 1.0;\nprobe = runST (do { \
+           a <- newArray ((0 :: Int, 2 :: Int)) 7.0; \
+           readArray a k \
          });",
     );
     assert!(
@@ -345,9 +345,9 @@ fn int_index_position_rejects_a_float_offset() {
     // The control: the SAME binding shape at `Int` compiles and reads element
     // 1, so the rejection above is the offset's type and not the shape.
     let (world, int_key) = run_world(
-        "{-# MODE complete #-}\nk :: Int = 1;\nprobe = runST (do { \
-           a <- newArrayFlat ((0, 2)) 3 7.0; \
-           readArrayFlat a k \
+        "{-# MODE complete #-}\nimport Data.Array\nk :: Int = 1;\nprobe = runST (do { \
+           a <- newArray ((0 :: Int, 2 :: Int)) 7.0; \
+           readArray a k \
          });",
     );
     assert_eq!(

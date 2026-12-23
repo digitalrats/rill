@@ -1,7 +1,15 @@
 //! GHC-representation arrays: hidden unlifted `Array#`/`MutableArray#` kinds
 //! and unboxed tuple values (compiler-only; `#` stays rejected in source).
 
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use crate::arena::Value32 as Value;
+use crate::ffi::ForeignRegistry;
+use crate::mode::Mode;
 use crate::types::ty::{TypeEnv, ValueTy};
+use crate::vm::Vm as WorldState;
+use common::*;
 
 #[test]
 fn hash_names_are_not_writable_in_source() {
@@ -111,4 +119,130 @@ fn hash_array_values_carry_their_region() {
     }
     a.drop_ref(imm);
     a.drop_ref(mutv);
+}
+
+/// Compile `expr` with `import Data.Array` and run it through the legacy
+/// value surface, returning the live world and the result value.
+fn run_array_expr(expr: &str) -> (WorldState<f32, 256>, Value) {
+    let ffi = ForeignRegistry::<f32>::new();
+    let prog = eval_importing_with(&["Data.Array"], "", expr, ffi)
+        .unwrap_or_else(|e| panic!("array program failed: {e}\nexpr: {expr}"));
+    let r = prog.result().expect("result");
+    let v = prog.arena().get(r).expect("result resolves").clone();
+    (prog, v)
+}
+
+/// The four GHC fields of an `Array` value: `l, u, n, Array#` refs.
+fn array_fields(prog: &mut WorldState<f32, 256>, v: &Value) -> (i64, i64, i64, Vec<f64>) {
+    let fields = match v {
+        Value::Sum(0, fields) => fields.clone(),
+        other => panic!("expected Array constructor Sum(0, ..), got {other:?}"),
+    };
+    assert_eq!(fields.len(), 4, "Array has GHC's four fields");
+    let read_int = |prog: &mut WorldState<f32, 256>, r| {
+        let r = prog.test_force(r);
+        let f = prog.arena().get(r).and_then(|v| match v {
+            Value::Sum(_, fs) => fs.first().copied(),
+            _ => None,
+        });
+        let f = prog.test_force(f.expect("Int field"));
+        match prog.arena().get(f) {
+            Some(Value::IntHash(i)) => *i,
+            other => panic!("expected Int field, got {other:?}"),
+        }
+    };
+    let lo = read_int(prog, fields[0]);
+    let hi = read_int(prog, fields[1]);
+    let n = read_int(prog, fields[2]);
+    let hash_ref = prog.test_force(fields[3]);
+    let raw = match prog.arena().get(hash_ref) {
+        Some(Value::ArrayHash { elems }) => elems.clone(),
+        other => panic!("expected ArrayHash payload, got {other:?}"),
+    };
+    let elems = raw
+        .iter()
+        .map(|&r| {
+            let r = prog.test_force(r);
+            let v = prog.arena().get(r).expect("element resolves");
+            un_double_hash(&prog.arena(), r)
+                .or_else(|| match v {
+                    Value::Sum(_, fs) if !fs.is_empty() => un_double_hash(&prog.arena(), fs[0]),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected Double element, got {v:?}"))
+        })
+        .collect();
+    (lo, hi, n, elems)
+}
+
+/// `un_double_hash` helper: the payload of a lifted or unlifted Double.
+fn un_double_hash(arena: &crate::arena::Arena<Value>, r: crate::arena::ArenaRef) -> Option<f64> {
+    match arena.get(r)? {
+        Value::DoubleHash(f) => Some(*f),
+        Value::Sum(_, fs) => fs.first().and_then(|&p| match arena.get(p) {
+            Some(Value::DoubleHash(f)) => Some(*f),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+#[test]
+fn ghc_shape_array_constructor_exposes_bounds_size_and_arrayhash() {
+    let (mut prog, v) = run_array_expr("listArray ((0, 2)) [10.0, 20.0, 30.0]");
+    let (lo, hi, n, elems) = array_fields(&mut prog, &v);
+    assert_eq!((lo, hi, n), (0, 2, 3));
+    assert_eq!(elems, vec![10.0, 20.0, 30.0]);
+}
+
+#[test]
+fn hidden_array_primitives_work_through_data_array_surface() {
+    let src = "runSTArray (do { a <- newArray ((0, 2)) 1.0; writeArray a 1 5.0; modifyArray a 2 (\\x -> x + 2.0); return a })";
+    let (mut prog, v) = run_array_expr(src);
+    let (lo, hi, n, elems) = array_fields(&mut prog, &v);
+    assert_eq!((lo, hi, n), (0, 2, 3));
+    assert_eq!(elems, vec![1.0, 5.0, 3.0]);
+}
+
+#[test]
+fn flat_array_primitives_are_unreachable_from_programs() {
+    for expr in [
+        "arrayFromList ((0, 2)) [1.0, 2.0]",
+        "arrayBounds (listArray ((0, 1)) [1.0, 2.0])",
+        "newArrayFlat ((0, 1)) 2 0.0",
+        "readArrayFlat",
+        "getBounds",
+    ] {
+        let ffi = ForeignRegistry::<f32>::new();
+        let err = eval_importing_with(&["Data.Array"], "", expr, ffi)
+            .err()
+            .unwrap_or_else(|| panic!("flat primitive `{expr}` must not be reachable"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unknown") || msg.contains("not in scope"),
+            "expected unknown-name error for `{expr}`, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn hash_array_primitives_are_not_nameable_from_programs() {
+    for expr in [
+        "__new_array 2 0.0",
+        "__read_array",
+        "__write_array",
+        "__index_array",
+        "__unsafe_freeze_array",
+        "__unsafe_thaw_array",
+        "__sizeof_array",
+        "__sizeof_mutable_array",
+    ] {
+        let err = lex_parse_infer(&format!(
+            "module Test where\nimport Data.Array;\nprobe = {expr};"
+        ));
+        assert!(
+            err.is_some(),
+            "hidden primitive `{expr}` must not be in scope"
+        );
+    }
 }

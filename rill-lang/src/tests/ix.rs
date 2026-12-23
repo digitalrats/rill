@@ -258,20 +258,31 @@ fn list_floats(prog: &mut WorldState<f32, 256>, v: &Value) -> Vec<f64> {
         .collect()
 }
 
-/// The stored bounds ref and flat element refs of an `Array` value.
-fn array_parts(v: &Value) -> (ArenaRef, Vec<ArenaRef>) {
-    match v {
-        Value::Array { bounds, elems } => (*bounds, elems.clone()),
-        other => panic!("expected an Array, got {other:?}"),
-    }
+/// Force the GHC `Array` fields and return the two bound values plus the
+/// `ArrayHash` element refs.
+fn array_parts_forced(
+    prog: &mut WorldState<f32, 256>,
+    v: &Value,
+) -> (ArenaRef, ArenaRef, Vec<ArenaRef>) {
+    let fields = match v {
+        Value::Sum(0, fields) if fields.len() == 4 => fields.clone(),
+        other => panic!("expected Array constructor Sum(0, ..), got {other:?}"),
+    };
+    let lo = prog.test_force(fields[0]);
+    let hi = prog.test_force(fields[1]);
+    let hash = prog.test_force(fields[3]);
+    let elems = match prog.arena().get(hash) {
+        Some(Value::ArrayHash { elems }) => elems.clone(),
+        other => panic!("expected ArrayHash payload, got {other:?}"),
+    };
+    (lo, hi, elems)
 }
 
 /// The flat Double elements of an `Array` value plus its bounds as Ints.
 fn array_1d(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
-    let (bounds, elems) = array_parts(v);
-    let fb = prog.test_force(bounds);
-    let bounds = prog.arena().get(fb).expect("bounds resolve").clone();
-    let (lo, hi) = pair_values(prog, &bounds);
+    let (lo_ref, hi_ref, elems) = array_parts_forced(prog, v);
+    let lo = prog.arena().get(lo_ref).expect("bounds resolve").clone();
+    let hi = prog.arena().get(hi_ref).expect("bounds resolve").clone();
     let (lo, hi) = (integral(prog, &lo), integral(prog, &hi));
     let values = elems
         .iter()
@@ -471,11 +482,11 @@ fn index_is_the_ix_offset_method_only() {
 fn bang_is_the_array_accessor() {
     // The accessor is `!` — an ELEMENT, whose body reaches the `Ix` METHOD
     // through `checkedOffset` for its offset.
-    let src = "main = (arrayFromList ((0, 2)) [10.0, 20.0, 30.0]) ! 1;";
+    let src = "main = (listArray ((0, 2)) [10.0, 20.0, 30.0]) ! 1;";
     let (mut prog, v) = run(src);
     assert_double(&prog, &v, 20.0);
     // The prefix spelling is the same function.
-    let src = "main = (!) (arrayFromList ((0, 2)) [10.0, 20.0, 30.0]) 1;";
+    let src = "main = (!) (listArray ((0, 2)) [10.0, 20.0, 30.0]) 1;";
     let (mut prog, v) = run(src);
     assert_double(&prog, &v, 20.0);
 }
@@ -486,7 +497,7 @@ fn bang_reaches_the_array_accessor_through_an_ix_computed_offset() {
     // chain stays on the Int track: the offset is `0 - (-1) = 1`, so the
     // element is the middle one — and `arrayIndexFlat` requires a real
     // `Value::Int` offset, so a Double offset would fault instead.
-    let src = "main = (arrayFromList ((-1, 1)) [10.0, 20.0, 30.0]) ! 0;";
+    let src = "main = (listArray ((-1, 1)) [10.0, 20.0, 30.0]) ! 0;";
     let (mut prog, v) = run(src);
     assert_double(&prog, &v, 20.0);
 }
@@ -539,10 +550,10 @@ fn list_array_pads_a_short_list_with_faulting_holes() {
     assert_double(&prog, &c0, 1.0);
     assert_double(&prog, &c1, 2.0);
 
-    // Forcing the padded tail faults cleanly (a fold over `arrayElems` forces
+    // Forcing the padded tail faults cleanly (a fold over `elems` forces
     // every element; position 2 is the hole).
     let msg = fault(&format!(
-        "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
+        "main = foldl (\\a -> \\b -> a + b) 0.0 (elems ({arr}));"
     ));
     assert!(
         msg.contains("array: undefined array element"),
@@ -570,7 +581,7 @@ fn array_leaves_unlisted_positions_as_faulting_holes() {
     // `0.0` fill.
     let arr = format!("array {} [(0, 1.5), (2, 3.5)]", bounds(0, 3));
     // Listed positions read their values through `!`; the bounds read back.
-    let src = format!("main = (\\a -> (arrayBounds a, (a ! 0, a ! 2))) ({arr});");
+    let src = format!("main = (\\a -> (bounds a, (a ! 0, a ! 2))) ({arr});");
     let (mut prog, v) = run(&src);
     let (b, cells) = pair_values(&mut prog, &v);
     let (lo, hi) = pair_values(&mut prog, &b);
@@ -580,10 +591,10 @@ fn array_leaves_unlisted_positions_as_faulting_holes() {
     assert_double(&prog, &c0, 1.5);
     assert_double(&prog, &c2, 3.5);
 
-    // Forcing an unlisted position faults cleanly (a fold over `arrayElems`
+    // Forcing an unlisted position faults cleanly (a fold over `elems`
     // forces every element; position 1 and 3 are holes).
     let msg = fault(&format!(
-        "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
+        "main = foldl (\\a -> \\b -> a + b) 0.0 (elems ({arr}));"
     ));
     assert!(
         msg.contains("array: undefined array element"),
@@ -695,7 +706,7 @@ fn list_cell_assocs(prog: &mut WorldState<f32, 256>, v: &Value) -> Vec<((i64, i6
 
 #[test]
 fn two_dimensional_indices_are_the_row_major_grid() {
-    // `indices` = `range (arrayBounds a)` read off the STORED bounds: for a 2x3
+    // `indices` = `range (bounds a)` read off the STORED bounds: for a 2x3
     // array the whole grid, last coordinate fastest (the same order `Ix.index`
     // flattens to and `listArray` stores in).
     let src = "main = indices (listArray \
@@ -808,13 +819,9 @@ fn ixmap_transposes_a_two_by_three_matrix() {
     // room and returns plain data (a `WorldState` owns `Rc`-backed arenas and is
     // not `Send`).
     let (l1, l2, u1, u2, values) = with_output(src, |prog: &mut WorldState<f32, 256>, v| {
-        let (bounds_ref, elems) = array_parts(v);
-        let bounds = prog
-            .arena()
-            .get(bounds_ref)
-            .expect("bounds resolve")
-            .clone();
-        let (l, u) = pair_values(prog, &bounds);
+        let (lo_ref, hi_ref, elems) = array_parts_forced(prog, v);
+        let l = prog.arena().get(lo_ref).expect("bounds resolve").clone();
+        let u = prog.arena().get(hi_ref).expect("bounds resolve").clone();
         let (l1, l2) = pair_values(prog, &l);
         let (u1, u2) = pair_values(prog, &u);
         let values: Vec<f64> = elems
@@ -890,7 +897,7 @@ fn st_new_list_array_pads_a_short_list_with_faulting_holes() {
     // GHC-faithful lenient construction: `newListArray (0,2) [1.0, 2.0]` has
     // rangeSize 3 — the missing position is one shared lazy hole, NOT a length
     // fault. Reads through `!` surface the padded slot unforced; only forcing
-    // it faults (a fold over `arrayElems` forces every element).
+    // it faults (a fold over `elems` forces every element).
     let arr = format!("runSTArray (newListArray {} [1.0, 2.0])", bounds(0, 2));
     let src = format!("{{-# MODE complete #-}}\nmain = (\\a -> (a ! 0, a ! 1)) ({arr});");
     let (mut prog, v) = run(&src);
@@ -899,7 +906,7 @@ fn st_new_list_array_pads_a_short_list_with_faulting_holes() {
     assert_double(&prog, &c1, 2.0);
 
     let msg = fault(&format!(
-        "{{-# MODE complete #-}}\nmain = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
+        "{{-# MODE complete #-}}\nmain = foldl (\\a -> \\b -> a + b) 0.0 (elems (runSTArray (newListArray (0 :: Int, 2) [1.0, 2.0])));"
     ));
     assert!(
         msg.contains("array: undefined array element"),

@@ -1181,10 +1181,17 @@ impl<'a> Parser<'a> {
                         let mut members: Vec<String> = Vec::new();
                         if self.peek().tok == Tok::LParen {
                             self.bump();
-                            if self.peek().tok == Tok::Dot {
-                                // `(..)`
-                                self.bump();
-                                self.bump();
+                            if self.peek().tok == Tok::Dot
+                                || matches!(&self.peek().tok, Tok::Symbol(s) if s == "..")
+                            {
+                                // `(..)` — accept both the single `..` symbol
+                                // and two `.` tokens.
+                                if self.peek().tok == Tok::Dot {
+                                    self.bump();
+                                    self.bump();
+                                } else {
+                                    self.bump();
+                                }
                                 all_members = true;
                                 self.eat(&Tok::RParen)?;
                             } else {
@@ -1368,10 +1375,17 @@ impl<'a> Parser<'a> {
                     // list is parsed and only `all_members` changes meaning.
                     if self.peek().tok == Tok::LParen {
                         self.bump();
-                        if self.peek().tok == Tok::Dot {
-                            // `(..)`
-                            self.bump();
-                            self.bump(); // second dot
+                        if self.peek().tok == Tok::Dot
+                            || matches!(&self.peek().tok, Tok::Symbol(s) if s == "..")
+                        {
+                            // `(..)` — the lexer may spell the two dots as one
+                            // symbol token `..` or as two `Dot` tokens.
+                            if self.peek().tok == Tok::Dot {
+                                self.bump();
+                                self.bump();
+                            } else {
+                                self.bump();
+                            }
                             all_members = true;
                             self.eat(&Tok::RParen)?;
                         } else {

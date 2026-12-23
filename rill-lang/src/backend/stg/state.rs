@@ -581,47 +581,6 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
             close_region_by_id(vm, token)?;
             Ok(out)
         })(),
-        "__close_starray" => (|| {
-            let state = *args
-                .first()
-                .ok_or_else(|| user("__close_starray needs a state"))?;
-            let payload = *args
-                .get(1)
-                .ok_or_else(|| user("__close_starray needs an array"))?;
-            let token = state_region(vm, state)?;
-            let cell_id = cell_id_of(vm, payload)? as usize;
-            let (bounds, elems) = match vm.heap.st_cells.get(cell_id).and_then(|s| s.as_ref()) {
-                Some(StCell::Array { bounds, elems }) => (*bounds, elems.clone()),
-                Some(StCell::Ref(_)) => {
-                    return Err(user("runSTArray: region result is not an STArray"))
-                }
-                None => return Err(user("runSTArray: region result is not an STArray")),
-            };
-            let bounds_copy = copy_ref(vm, bounds)?;
-            let mut elem_copies = Vec::with_capacity(elems.len());
-            for e in &elems {
-                match copy_ref(vm, *e) {
-                    Ok(c) => elem_copies.push(c),
-                    Err(f) => {
-                        vm.heap.arena.drop_ref(bounds_copy);
-                        for c in elem_copies {
-                            vm.heap.arena.drop_ref(c);
-                        }
-                        return Err(f);
-                    }
-                }
-            }
-            let arr = alloc_val(
-                vm,
-                Value::Array {
-                    bounds: bounds_copy,
-                    elems: elem_copies,
-                },
-            )?;
-            let arr = escape_to_enclosing(vm, arr);
-            close_region_by_id(vm, token)?;
-            Ok(arr)
-        })(),
         "__new_st_ref" => (|| {
             let init = *args
                 .first()
@@ -691,49 +650,32 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
             }
             pair_unit(vm, state)
         })(),
-        "__new_array_flat" => (|| {
-            let bounds_src = *args
+        "__new_array" => (|| {
+            let n_ref = *args
                 .first()
-                .ok_or_else(|| user("__new_array_flat needs bounds"))?;
-            let size_ref = *args
-                .get(1)
-                .ok_or_else(|| user("__new_array_flat needs a size"))?;
+                .ok_or_else(|| user("__new_array needs a size"))?;
             let init = *args
-                .get(2)
-                .ok_or_else(|| user("__new_array_flat needs an init"))?;
+                .get(1)
+                .ok_or_else(|| user("__new_array needs an init"))?;
             let state = *args
-                .get(3)
-                .ok_or_else(|| user("__new_array_flat needs a state"))?;
-            let token = state_region(vm, state)?;
-            let size = prim::un_int(&vm.heap.arena, size_ref)
-                .ok_or_else(|| user("newArrayFlat: flat size is not an integral number"))?;
-            if size < 0 {
-                return Err(user("newArrayFlat: negative flat size"));
+                .get(2)
+                .ok_or_else(|| user("__new_array needs a state"))?;
+            let region = state_region(vm, state)?;
+            let n = prim::un_int(&vm.heap.arena, n_ref)
+                .ok_or_else(|| user("__new_array: size is not an Int"))?;
+            if n < 0 {
+                return Err(user("__new_array: negative size"));
             }
-            let n = size as usize;
-            let free_slots = vm
+            let n = n as usize;
+            let mut elems = vm
                 .heap
                 .arena
-                .capacity()
-                .saturating_sub(vm.heap.arena.live());
-            if n > free_slots {
-                return Err(user(
-                    "newArrayFlat: flat size exceeds the value arena capacity",
-                ));
-            }
-            let bounds = copy_ref(vm, bounds_src)?;
-            let mut elems = match vm.heap.arena.take_buf(n) {
-                Ok(b) => b,
-                Err(_) => {
-                    vm.heap.arena.drop_ref(bounds);
-                    return Err(exhausted("value buffer pool"));
-                }
-            };
+                .take_buf(n)
+                .map_err(|_| exhausted("value buffer pool"))?;
             for _ in 0..n {
                 match copy_ref(vm, init) {
                     Ok(c) => elems.push(c),
                     Err(f) => {
-                        vm.heap.arena.drop_ref(bounds);
                         for e in &elems {
                             vm.heap.arena.drop_ref(*e);
                         }
@@ -742,133 +684,226 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
                     }
                 }
             }
-            let id = vm.heap.st_cells.len() as u32;
-            vm.heap.st_cells.push(Some(StCell::Array { bounds, elems }));
-            let region = vm
+            let arr = match vm
                 .heap
-                .region_mut(token)
-                .ok_or_else(|| user("state token does not name an open region"))?;
-            region.cells.push(id);
-            let handle = alloc_val(vm, Value::Opaque(id))?;
-            let pair = pair_with(vm, state, handle);
-            vm.heap.arena.drop_ref(handle);
+                .arena
+                .alloc(Value::MutableArrayHash { elems, region })
+            {
+                Ok(r) => r,
+                Err((_, v)) => {
+                    prim::drop_children(vm, &v);
+                    return Err(exhausted("value arena capacity"));
+                }
+            };
+            let pair = pair_with(vm, state, arr);
+            vm.heap.arena.drop_ref(arr);
             pair
         })(),
-        "__read_array_flat" => (|| {
-            let handle_ref = *args
+        "__read_array" => (|| {
+            let arr_ref = *args
                 .first()
-                .ok_or_else(|| user("__read_array_flat needs an array"))?;
-            let offset_ref = *args
+                .ok_or_else(|| user("__read_array needs an array"))?;
+            let idx_ref = *args
                 .get(1)
-                .ok_or_else(|| user("__read_array_flat needs an offset"))?;
+                .ok_or_else(|| user("__read_array needs an index"))?;
             let state = *args
                 .get(2)
-                .ok_or_else(|| user("__read_array_flat needs a state"))?;
-            let (_token, cell_id) = check_cell_token(vm, state, handle_ref)?;
-            let offset = prim::un_int(&vm.heap.arena, offset_ref)
-                .ok_or_else(|| user("readArrayFlat: flat offset is not an integral number"))?;
-            let (len, elem) = match vm.heap.st_cells.get(cell_id).and_then(|s| s.as_ref()) {
-                Some(StCell::Array { elems, .. }) => {
-                    (elems.len(), elems.get(offset.max(0) as usize).copied())
+                .ok_or_else(|| user("__read_array needs a state"))?;
+            let region = state_region(vm, state)?;
+            let idx = prim::un_int(&vm.heap.arena, idx_ref)
+                .ok_or_else(|| user("__read_array: index is not an Int"))?;
+            let (len, elem) = match vm.heap.arena.get(arr_ref) {
+                Some(Value::MutableArrayHash { elems, region: r }) => {
+                    if *r != region {
+                        return Err(user("__read_array: array does not belong to this region"));
+                    }
+                    (elems.len(), elems.get(idx.max(0) as usize).copied())
                 }
-                Some(StCell::Ref(_)) => return Err(user("STArray operation on an STRef handle")),
-                None => return Err(user("STArray operation on a released cell")),
+                Some(Value::ArrayHash { .. }) => {
+                    return Err(user("__read_array: expected a mutable array"))
+                }
+                _ => return Err(user("__read_array: operand is not a mutable array")),
             };
-            if offset < 0 || offset as usize >= len {
-                return Err(user(format!("readArrayFlat: index {offset} out of range")));
+            if idx < 0 || idx as usize >= len {
+                return Err(user(format!("__read_array: index {idx} out of range")));
             }
             let out = copy_ref(vm, elem.unwrap())?;
             let pair = pair_with(vm, state, out);
             vm.heap.arena.drop_ref(out);
             pair
         })(),
-        "__write_array_flat" => (|| {
-            let handle_ref = *args
+        "__write_array" => (|| {
+            let arr_ref = *args
                 .first()
-                .ok_or_else(|| user("__write_array_flat needs an array"))?;
-            let offset_ref = *args
+                .ok_or_else(|| user("__write_array needs an array"))?;
+            let idx_ref = *args
                 .get(1)
-                .ok_or_else(|| user("__write_array_flat needs an offset"))?;
+                .ok_or_else(|| user("__write_array needs an index"))?;
             let value = *args
                 .get(2)
-                .ok_or_else(|| user("__write_array_flat needs a value"))?;
+                .ok_or_else(|| user("__write_array needs a value"))?;
             let state = *args
                 .get(3)
-                .ok_or_else(|| user("__write_array_flat needs a state"))?;
-            let (_token, cell_id) = check_cell_token(vm, state, handle_ref)?;
-            let offset = prim::un_int(&vm.heap.arena, offset_ref)
-                .ok_or_else(|| user("writeArrayFlat: flat offset is not an integral number"))?;
-            let stored = copy_ref(vm, value)?;
-            match vm.heap.st_cells.get_mut(cell_id) {
-                Some(Some(StCell::Array { elems, .. })) => {
-                    if offset < 0 || offset as usize >= elems.len() {
-                        vm.heap.arena.drop_ref(stored);
-                        return Err(user(format!("writeArrayFlat: index {offset} out of range")));
+                .ok_or_else(|| user("__write_array needs a state"))?;
+            let region = state_region(vm, state)?;
+            let idx = prim::un_int(&vm.heap.arena, idx_ref)
+                .ok_or_else(|| user("__write_array: index is not an Int"))?;
+            let len = match vm.heap.arena.get(arr_ref) {
+                Some(Value::MutableArrayHash { elems, region: r }) => {
+                    if *r != region {
+                        return Err(user("__write_array: array does not belong to this region"));
                     }
-                    let old = std::mem::replace(&mut elems[offset as usize], stored);
-                    vm.heap.arena.drop_ref(old);
+                    elems.len()
                 }
-                Some(Some(StCell::Ref(_))) => {
-                    vm.heap.arena.drop_ref(stored);
-                    return Err(user("STArray operation on an STRef handle"));
+                Some(Value::ArrayHash { .. }) => {
+                    return Err(user("__write_array: expected a mutable array"))
+                }
+                _ => return Err(user("__write_array: operand is not a mutable array")),
+            };
+            if idx < 0 || idx as usize >= len {
+                return Err(user(format!("__write_array: index {idx} out of range")));
+            }
+            let stored = copy_ref(vm, value)?;
+            let mut old = None;
+            let _ = vm.heap.arena.mutate_slot(arr_ref, |v| {
+                if let Value::MutableArrayHash { elems, .. } = v {
+                    old = Some(std::mem::replace(&mut elems[idx as usize], stored));
+                }
+            });
+            if let Some(old) = old {
+                vm.heap.arena.drop_ref(old);
+            }
+            copy_ref(vm, state)
+        })(),
+        "__index_array" => (|| {
+            let arr_ref = *args
+                .first()
+                .ok_or_else(|| user("__index_array needs an array"))?;
+            let idx_ref = *args
+                .get(1)
+                .ok_or_else(|| user("__index_array needs an index"))?;
+            let idx = prim::un_int(&vm.heap.arena, idx_ref)
+                .ok_or_else(|| user("__index_array: index is not an Int"))?;
+            let (len, elem) = match vm.heap.arena.get(arr_ref) {
+                Some(Value::ArrayHash { elems }) => {
+                    (elems.len(), elems.get(idx.max(0) as usize).copied())
+                }
+                Some(Value::MutableArrayHash { .. }) => {
+                    return Err(user("__index_array: expected an immutable array"))
+                }
+                _ => return Err(user("__index_array: operand is not an array")),
+            };
+            if idx < 0 || idx as usize >= len {
+                return Err(user(format!("__index_array: index {idx} out of range")));
+            }
+            let owned = copy_ref(vm, elem.unwrap())?;
+            alloc_val(vm, Value::UnboxedTuple1(owned))
+        })(),
+        "__unsafe_freeze_array" => (|| {
+            let arr_ref = *args
+                .first()
+                .ok_or_else(|| user("__unsafe_freeze_array needs an array"))?;
+            let state = *args
+                .get(1)
+                .ok_or_else(|| user("__unsafe_freeze_array needs a state"))?;
+            let region = state_region(vm, state)?;
+            let src = match vm.heap.arena.get(arr_ref) {
+                Some(Value::MutableArrayHash { elems, region: r }) => {
+                    if *r != region {
+                        return Err(user(
+                            "__unsafe_freeze_array: array does not belong to this region",
+                        ));
+                    }
+                    elems.clone()
                 }
                 _ => {
-                    vm.heap.arena.drop_ref(stored);
-                    return Err(user("STArray operation on a released cell"));
+                    return Err(user(
+                        "__unsafe_freeze_array: operand is not a mutable array",
+                    ))
                 }
-            }
-            pair_unit(vm, state)
-        })(),
-        "__get_array_bounds" => (|| {
-            let handle_ref = *args
-                .first()
-                .ok_or_else(|| user("__get_array_bounds needs an array"))?;
-            let state = *args
-                .get(1)
-                .ok_or_else(|| user("__get_array_bounds needs a state"))?;
-            let (_token, cell_id) = check_cell_token(vm, state, handle_ref)?;
-            let bounds = match vm.heap.st_cells.get(cell_id).and_then(|s| s.as_ref()) {
-                Some(StCell::Array { bounds, .. }) => *bounds,
-                Some(StCell::Ref(_)) => return Err(user("STArray operation on an STRef handle")),
-                None => return Err(user("STArray operation on a released cell")),
             };
-            let out = copy_ref(vm, bounds)?;
-            let pair = pair_with(vm, state, out);
-            vm.heap.arena.drop_ref(out);
-            pair
-        })(),
-        "__get_array_elems" => (|| {
-            let handle_ref = *args
-                .first()
-                .ok_or_else(|| user("__get_array_elems needs an array"))?;
-            let state = *args
-                .get(1)
-                .ok_or_else(|| user("__get_array_elems needs a state"))?;
-            let (_token, cell_id) = check_cell_token(vm, state, handle_ref)?;
-            let elems = match vm.heap.st_cells.get(cell_id).and_then(|s| s.as_ref()) {
-                Some(StCell::Array { elems, .. }) => elems.clone(),
-                Some(StCell::Ref(_)) => return Err(user("STArray operation on an STRef handle")),
-                None => return Err(user("getElems on a released STArray cell")),
-            };
-            let mut owned = Vec::with_capacity(elems.len());
-            for e in &elems {
-                match copy_ref(vm, *e) {
-                    Ok(c) => owned.push(c),
+            let mut elems = Vec::with_capacity(src.len());
+            for e in src {
+                match copy_ref(vm, e) {
+                    Ok(c) => elems.push(c),
                     Err(f) => {
-                        for c in owned {
+                        for c in elems {
                             vm.heap.arena.drop_ref(c);
                         }
                         return Err(f);
                     }
                 }
             }
-            let mut tail = alloc_val(vm, Value::Nil)?;
-            while let Some(h) = owned.pop() {
-                tail = alloc_val(vm, Value::Cons(h, tail))?;
+            let arr = alloc_val(vm, Value::ArrayHash { elems })?;
+            // `unsafeFreeze` consumes the mutable array: transfer its element
+            // claims to the frozen hash by clearing the mutable payload, so
+            // the mutable array no longer retains the elements (nor keeps
+            // them alive after the region closes).
+            let mut old_elems = Vec::new();
+            let _ = vm.heap.arena.mutate_slot(arr_ref, |v| {
+                if let Value::MutableArrayHash { elems, .. } = v {
+                    old_elems = std::mem::take(elems);
+                }
+            });
+            for e in old_elems {
+                vm.heap.arena.drop_ref(e);
             }
-            let pair = pair_with(vm, state, tail);
-            vm.heap.arena.drop_ref(tail);
+            let pair = pair_with(vm, state, arr);
+            vm.heap.arena.drop_ref(arr);
             pair
+        })(),
+        "__unsafe_thaw_array" => (|| {
+            let arr_ref = *args
+                .first()
+                .ok_or_else(|| user("__unsafe_thaw_array needs an array"))?;
+            let state = *args
+                .get(1)
+                .ok_or_else(|| user("__unsafe_thaw_array needs a state"))?;
+            let region = state_region(vm, state)?;
+            let src = match vm.heap.arena.get(arr_ref) {
+                Some(Value::ArrayHash { elems }) => elems.clone(),
+                _ => return Err(user("__unsafe_thaw_array: operand is not an array")),
+            };
+            let mut elems = Vec::with_capacity(src.len());
+            for e in src {
+                match copy_ref(vm, e) {
+                    Ok(c) => elems.push(c),
+                    Err(f) => {
+                        for c in elems {
+                            vm.heap.arena.drop_ref(c);
+                        }
+                        return Err(f);
+                    }
+                }
+            }
+            let arr = alloc_val(vm, Value::MutableArrayHash { elems, region })?;
+            let pair = pair_with(vm, state, arr);
+            vm.heap.arena.drop_ref(arr);
+            pair
+        })(),
+        "__sizeof_array" => (|| {
+            let arr_ref = *args
+                .first()
+                .ok_or_else(|| user("__sizeof_array needs an array"))?;
+            let n = match vm.heap.arena.get(arr_ref) {
+                Some(Value::ArrayHash { elems }) => elems.len(),
+                _ => return Err(user("__sizeof_array: operand is not an array")),
+            };
+            prim::alloc_int(vm, n as i64)
+        })(),
+        "__sizeof_mutable_array" => (|| {
+            let arr_ref = *args
+                .first()
+                .ok_or_else(|| user("__sizeof_mutable_array needs an array"))?;
+            let n = match vm.heap.arena.get(arr_ref) {
+                Some(Value::MutableArrayHash { elems, .. }) => elems.len(),
+                _ => {
+                    return Err(user(
+                        "__sizeof_mutable_array: operand is not a mutable array",
+                    ))
+                }
+            };
+            prim::alloc_int(vm, n as i64)
         })(),
         "__new_st_buffer" => (|| {
             let n_ref = *args
@@ -1498,8 +1533,8 @@ pub(crate) fn demand_mask(symbol: &str, arity: usize) -> Option<Vec<bool>> {
     let lazy: &[usize] = match symbol {
         "__new_st_ref" => &[0],
         "__write_st_ref" => &[1],
-        "__new_array_flat" => &[2],
-        "__write_array_flat" => &[2],
+        "__new_array" => &[1],
+        "__write_array" => &[2],
         "__stm_end_attempt" => &[1],
         "__io_exit" => &[1],
         "__stream_append" => &[0],

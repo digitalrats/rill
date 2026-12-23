@@ -661,24 +661,8 @@ impl Compiler {
             span: crate::error::Span::new(0, 0),
         });
         let tv = |n: &str| crate::ast::TypeExpr::TName(n.to_string());
-        let forall_ie = |inner: crate::ast::TypeExpr| {
-            crate::ast::TypeExpr::TForall(vec!["i".to_string(), "e".to_string()], Box::new(inner))
-        };
         let array =
             |args: Vec<crate::ast::TypeExpr>| crate::ast::TypeExpr::TApp("Array".to_string(), args);
-        let pair = |args: Vec<crate::ast::TypeExpr>| {
-            crate::ast::TypeExpr::TApp("Tuple2".to_string(), args)
-        };
-        let list = |arg: crate::ast::TypeExpr| {
-            crate::ast::TypeExpr::TApp(crate::types::ty::LIST_TY.to_string(), vec![arg])
-        };
-        let arr_ie = || array(vec![tv("i"), tv("e")]);
-        // `List (Tuple2 Int e)`: the FLAT (offset, value) association list the
-        // language computes with `checkedOffset` (`Ix.index`); the interpreter
-        // never inspects the bounds' shape. (These are rill-internal storage
-        // primitives, not Haskell 2010 names; the array redesign replaces them
-        // with hidden primitives over `Array#`/`MutableArray#`.)
-        let assocs_flat = || list(pair(vec![tv("Int"), tv("e")]));
         // ---- The STORAGE primitives, as `Decl::Builtin` declarations ----
         //
         // These thirteen used to be `NameKind::Signature` entries ONLY. A
@@ -711,103 +695,16 @@ impl Compiler {
         };
         let mut storage_builtins: Vec<crate::ast::Decl> = Vec::new();
         for (name, sig) in [
-            (
-                "arrayFromList",
-                forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![pair(vec![tv("i"), tv("i")]), list(tv("e"))],
-                    Box::new(arr_ie()),
-                )),
-            ),
-            (
-                "arrayBounds",
-                forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![arr_ie()],
-                    Box::new(pair(vec![tv("i"), tv("i")])),
-                )),
-            ),
             // `bufferCompare :: FixedBuffer Double -> FixedBuffer Double ->
-            // Ordering`.
-            //
-            // A `Decl::Builtin`, not a bare SIGNATURE: a signature states a type
-            // but carries no operation, so lowering reports `unknown
-            // bufferCompare in value lowering` — measured. The `Eq`/`Ord
-            // (FixedBuffer a)` instances in the Prelude are its callers.
-            //
-            // It compares the SAMPLES in place and copies nothing, which is why
-            // it is a primitive rather than `arrayFromBuffer` + `==` (that round
-            // trip allocates an array per comparison).
+            // Ordering`. The `Eq`/`Ord (FixedBuffer a)` instances call it.
             (
                 "bufferCompare",
                 crate::ast::TypeExpr::TFunc(
-                    vec![
-                        crate::ast::TypeExpr::TApp(
-                            "FixedBuffer".to_string(),
-                            vec![crate::ast::TypeExpr::TName("Double".into())],
-                        ),
-                        crate::ast::TypeExpr::TApp(
-                            "FixedBuffer".to_string(),
-                            vec![crate::ast::TypeExpr::TName("Double".into())],
-                        ),
-                    ],
+                    vec![buf(), buf()],
                     Box::new(crate::ast::TypeExpr::TName("Ordering".into())),
                 ),
             ),
-            (
-                "arrayElems",
-                forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![arr_ie()],
-                    Box::new(list(tv("e"))),
-                )),
-            ),
-            (
-                "arrayIndexFlat",
-                forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![arr_ie(), tv("Int")],
-                    Box::new(tv("e")),
-                )),
-            ),
-            (
-                "arrayUpdate",
-                forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![arr_ie(), assocs_flat()],
-                    Box::new(arr_ie()),
-                )),
-            ),
-            (
-                "arrayAccum",
-                forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![
-                        arr_ie(),
-                        crate::ast::TypeExpr::TFunc(
-                            vec![tv("e")],
-                            Box::new(crate::ast::TypeExpr::TFunc(
-                                vec![tv("e")],
-                                Box::new(tv("e")),
-                            )),
-                        ),
-                        assocs_flat(),
-                    ],
-                    Box::new(arr_ie()),
-                )),
-            ),
-            (
-                "arrayFromAssocs",
-                forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![
-                        pair(vec![tv("i"), tv("i")]),
-                        tv("Int"),
-                        list(pair(vec![tv("Int"), tv("e")])),
-                    ],
-                    Box::new(arr_ie()),
-                )),
-            ),
-            (
-                "arraySeed",
-                forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![pair(vec![tv("i"), tv("i")]), tv("Int"), tv("e")],
-                    Box::new(arr_ie()),
-                )),
-            ),
+            // The FixedBuffer <-> Array Int Double bridge (a rill extension).
             (
                 "arrayFromBuffer",
                 crate::ast::TypeExpr::TFunc(
@@ -825,13 +722,6 @@ impl Compiler {
             (
                 "bufferFromDouble",
                 crate::ast::TypeExpr::TFunc(vec![tv("Double")], Box::new(buf())),
-            ),
-            (
-                "arrayFromListChecked",
-                forall_ie(crate::ast::TypeExpr::TFunc(
-                    vec![pair(vec![tv("i"), tv("i")]), tv("Int"), list(tv("e"))],
-                    Box::new(arr_ie()),
-                )),
             ),
         ] {
             storage_builtins.push(crate::ast::Decl::Foreign {
@@ -979,7 +869,6 @@ impl Compiler {
         // `data STRef s a;` / `data STArray s i e;` are opaque handles: nameable,
         // no constructor, so no program text can build or project one.
         kinds.push(("STRef".to_string(), NameKind::Handle { arity: 2 }));
-        kinds.push(("STArray".to_string(), NameKind::Handle { arity: 3 }));
         // `data STBuffer s e;` — a MUTABLE block of `e` samples living in an
         // `ST` region, the buffer counterpart of `STArray`.
         //
@@ -1425,6 +1314,13 @@ impl Compiler {
                 ),
             ),
             (
+                "__unbox1_first",
+                vec![crate::ast::TypeExpr::TUnboxedTuple1(Box::new(
+                    crate::ast::TypeExpr::TName("a".to_string()),
+                ))],
+                crate::ast::TypeExpr::TName("a".to_string()),
+            ),
+            (
                 "__unbox2_first",
                 vec![crate::ast::TypeExpr::TUnboxedTuple2(
                     Box::new(crate::ast::TypeExpr::TName("a".to_string())),
@@ -1507,12 +1403,6 @@ impl Compiler {
                 tn("a"),
             );
             add(
-                "__close_starray",
-                &["s", "i", "e"],
-                vec![st("s"), starray("s", tn("i"), tn("e"))],
-                ta("Array", vec![tn("i"), tn("e")]),
-            );
-            add(
                 "__new_st_ref",
                 &["s", "a"],
                 vec![tn("a"), st("s")],
@@ -1530,35 +1420,80 @@ impl Compiler {
                 vec![stref("s", tn("a")), tn("a"), st("s")],
                 ut2(st("s"), unit()),
             );
+            let array_hash = |e: TypeExpr| ta("Array#", vec![e]);
+            let mut_array_hash = |s: &str, e: TypeExpr| ta("MutableArray#", vec![tn(s), e]);
+            let ut1 = |a: TypeExpr| TypeExpr::TUnboxedTuple1(Box::new(a));
             add(
-                "__new_array_flat",
-                &["s", "i", "e"],
-                vec![pair_ty(tn("i"), tn("i")), tn("Int"), tn("e"), st("s")],
-                ut2(st("s"), starray("s", tn("i"), tn("e"))),
+                "__unbox2_first_array",
+                &["s", "a"],
+                vec![ut2(st("s"), array_hash(tn("a")))],
+                st("s"),
             );
             add(
-                "__read_array_flat",
-                &["s", "i", "e"],
-                vec![starray("s", tn("i"), tn("e")), tn("Int"), st("s")],
-                ut2(st("s"), tn("e")),
+                "__unbox2_first_mutable_array",
+                &["s", "a"],
+                vec![ut2(st("s"), mut_array_hash("s", tn("a")))],
+                st("s"),
             );
             add(
-                "__write_array_flat",
-                &["s", "i", "e"],
-                vec![starray("s", tn("i"), tn("e")), tn("Int"), tn("e"), st("s")],
-                ut2(st("s"), unit()),
+                "__unbox2_second_array",
+                &["s", "a"],
+                vec![ut2(st("s"), array_hash(tn("a")))],
+                array_hash(tn("a")),
             );
             add(
-                "__get_array_bounds",
-                &["s", "i", "e"],
-                vec![starray("s", tn("i"), tn("e")), st("s")],
-                ut2(st("s"), pair_ty(tn("i"), tn("i"))),
+                "__unbox2_second_mutable_array",
+                &["s", "a"],
+                vec![ut2(st("s"), mut_array_hash("s", tn("a")))],
+                mut_array_hash("s", tn("a")),
             );
             add(
-                "__get_array_elems",
-                &["s", "i", "e"],
-                vec![starray("s", tn("i"), tn("e")), st("s")],
-                ut2(st("s"), list(tn("e"))),
+                "__new_array",
+                &["s", "a"],
+                vec![tn("Int"), tn("a"), st("s")],
+                ut2(st("s"), mut_array_hash("s", tn("a"))),
+            );
+            add(
+                "__read_array",
+                &["s", "a"],
+                vec![mut_array_hash("s", tn("a")), tn("Int"), st("s")],
+                ut2(st("s"), tn("a")),
+            );
+            add(
+                "__write_array",
+                &["s", "a"],
+                vec![mut_array_hash("s", tn("a")), tn("Int"), tn("a"), st("s")],
+                st("s"),
+            );
+            add(
+                "__index_array",
+                &["a"],
+                vec![array_hash(tn("a")), tn("Int")],
+                ut1(tn("a")),
+            );
+            add(
+                "__unsafe_freeze_array",
+                &["s", "a"],
+                vec![mut_array_hash("s", tn("a")), st("s")],
+                ut2(st("s"), array_hash(tn("a"))),
+            );
+            add(
+                "__unsafe_thaw_array",
+                &["s", "a"],
+                vec![array_hash(tn("a")), st("s")],
+                ut2(st("s"), mut_array_hash("s", tn("a"))),
+            );
+            add(
+                "__sizeof_array",
+                &["a"],
+                vec![array_hash(tn("a"))],
+                tn("Int"),
+            );
+            add(
+                "__sizeof_mutable_array",
+                &["s", "a"],
+                vec![mut_array_hash("s", tn("a"))],
+                tn("Int"),
             );
             add(
                 "__new_st_buffer",

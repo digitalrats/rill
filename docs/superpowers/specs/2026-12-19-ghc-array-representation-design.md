@@ -1,7 +1,7 @@
 # rill-lang: GHC-representation arrays over hidden primitives
 
 Date: 2026-12-19
-Status: design draft, pending approval
+Status: implemented (Task 7)
 Branch: `feature/rill-lang-haskell2010-conformance`
 
 ## Context

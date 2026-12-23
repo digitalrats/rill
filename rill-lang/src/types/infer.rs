@@ -10830,11 +10830,16 @@ fn check_type_against(
     span: Span,
 ) -> Result<(), CompileError> {
     let actual = ctx.subst.resolve_value(actual);
-    let actual = match actual {
-        ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
-        other => other,
+    let expected_resolved = ctx.subst.resolve_value(expected);
+    let actual = match (&actual, &expected_resolved) {
+        // Higher-rank subsumption: a polymorphic argument checked against a
+        // polymorphic parameter is compared as polytypes, not instantiated
+        // into a monomorphic type first.
+        (ValueTy::Forall(_), ValueTy::Forall(_)) => actual,
+        (ValueTy::Forall(p), _) => instantiate_forall(ctx, p, span),
+        _ => actual,
     };
-    unify_value(&ctx.env, &actual, expected, &mut ctx.subst, span)
+    unify_value(&ctx.env, &actual, &expected_resolved, &mut ctx.subst, span)
 }
 
 fn infer_expr_expected(
@@ -16130,16 +16135,19 @@ fn apply_one(
         ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
         other => other,
     };
-    // An ACTUAL `Forall` passed to a monomorphic parameter is instantiated at
-    // the use.
     let resolved_arg = ctx.subst.resolve_value(&arg.vty);
-    let arg_vty = match resolved_arg {
-        ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
-        other => other,
-    };
     match callee_vty {
         ValueTy::Thunk(param, ret) => {
-            if matches!(ctx.subst.resolve_value(&param), ValueTy::Forall(_)) {
+            let resolved_param = ctx.subst.resolve_value(&param);
+            // A polymorphic formal is checked with the argument's polytype
+            // intact; an actual `Forall` passed to a monomorphic formal is
+            // instantiated at the use.
+            let arg_vty = match (&resolved_arg, &resolved_param) {
+                (ValueTy::Forall(_), ValueTy::Forall(_)) => resolved_arg.clone(),
+                (ValueTy::Forall(p), _) => instantiate_forall(ctx, p, span),
+                (other, _) => other.clone(),
+            };
+            if matches!(resolved_param, ValueTy::Forall(_)) {
                 check_type_against(ctx, &arg_vty, &param, span)?;
             } else {
                 unify_value(&ctx.env, &arg_vty, param.as_ref(), &mut ctx.subst, span)?;
@@ -16147,6 +16155,10 @@ fn apply_one(
             Ok(ArrowTy::value(ret.as_ref().clone()))
         }
         ValueTy::Var(_) => {
+            let arg_vty = match resolved_arg {
+                ValueTy::Forall(p) => instantiate_forall(ctx, &p, span),
+                other => other,
+            };
             let p = ctx.fresh_vty();
             let r = ctx.fresh_vty();
             unify_value(

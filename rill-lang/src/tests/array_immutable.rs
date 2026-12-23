@@ -126,18 +126,35 @@ fn int_pair(prog: &mut WorldState<f32, 256>, v: &Value) -> (i64, i64) {
     (integral(prog, &lo), integral(prog, &hi))
 }
 
-/// The element refs of an `Array` value.
-fn array_elems(v: &Value) -> Vec<ArenaRef> {
-    match v {
-        Value::Array { elems, .. } => elems.clone(),
-        other => panic!("expected an Array, got {other:?}"),
-    }
+/// Force the GHC `Array` fields `(l, u, n, Array#)` and return the bound
+/// values plus the `ArrayHash` element refs.
+fn array_parts_forced(
+    prog: &mut WorldState<f32, 256>,
+    v: &Value,
+) -> (ArenaRef, ArenaRef, Vec<ArenaRef>) {
+    let fields = match v {
+        Value::Sum(0, fields) if fields.len() == 4 => fields.clone(),
+        other => panic!("expected Array constructor Sum(0, ..), got {other:?}"),
+    };
+    let lo = prog.test_force(fields[0]);
+    let hi = prog.test_force(fields[1]);
+    let hash = prog.test_force(fields[3]);
+    let elems = match prog.arena().get(hash) {
+        Some(Value::ArrayHash { elems }) => elems.clone(),
+        other => panic!("expected ArrayHash payload, got {other:?}"),
+    };
+    (lo, hi, elems)
+}
+
+/// The element refs of an `Array` value (forced, without forcing elements).
+fn array_elems(prog: &mut WorldState<f32, 256>, v: &Value) -> Vec<ArenaRef> {
+    array_parts_forced(prog, v).2
 }
 
 /// `(flat elements, ((lo1, hi1), (lo2, hi2)))` of a matrix-shaped `Array`.
 #[allow(clippy::type_complexity)]
 fn matrix(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i64, i64))) {
-    let elems = array_elems(v);
+    let (lo_ref, hi_ref, elems) = array_parts_forced(prog, v);
     let values = elems
         .iter()
         .map(|r| {
@@ -151,34 +168,46 @@ fn matrix(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64),
             }
         })
         .collect();
-    let bounds = match v {
-        Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
-        _ => unreachable!(),
-    };
-    let (low, high) = pair_values(prog, &bounds);
+    let low = prog
+        .arena()
+        .get(lo_ref)
+        .expect("lower bound resolves")
+        .clone();
+    let high = prog
+        .arena()
+        .get(hi_ref)
+        .expect("upper bound resolves")
+        .clone();
     (values, (int_pair(prog, &low), int_pair(prog, &high)))
 }
 
 /// `(flat elements, (lo, hi))` of a 1-D `Array`.
 fn vector(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, (i64, i64)) {
-    let elems = array_elems(v);
+    let (lo_ref, hi_ref, elems) = array_parts_forced(prog, v);
     let values = elems
         .iter()
-        .map(
-            |r| match un_double(prog, prog.arena().get(*r).expect("element resolves")) {
+        .map(|r| {
+            let fr = prog.test_force(*r);
+            match un_double(prog, prog.arena().get(fr).expect("element resolves")) {
                 Some(f) => f,
                 None => panic!(
                     "expected a Double element, got : {:?}",
-                    prog.arena().get(*r)
+                    prog.arena().get(fr)
                 ),
-            },
-        )
+            }
+        })
         .collect();
-    let bounds = match v {
-        Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
-        _ => unreachable!(),
-    };
-    (values, int_pair(prog, &bounds))
+    let lo = prog
+        .arena()
+        .get(lo_ref)
+        .expect("lower bound resolves")
+        .clone();
+    let hi = prog
+        .arena()
+        .get(hi_ref)
+        .expect("upper bound resolves")
+        .clone();
+    (values, (integral(prog, &lo), integral(prog, &hi)))
 }
 
 /// A 2-D bounds expression `((r1, c1), (r2, c2))`, parenthesized so it stays
@@ -231,7 +260,7 @@ fn bang_out_of_range_is_a_clean_fault_not_a_panic() {
     for i in ["3", "-1"] {
         let msg = fault(&format!("main = {arr} ! {i};"));
         assert!(
-            msg.contains("arrayIndexFlat") && msg.contains("out of range"),
+            msg.contains("out of range"),
             "expected the clean out-of-range fault for `! {i}`, got: {msg}"
         );
     }
@@ -324,19 +353,21 @@ fn two_dimensional_list_array_pads_or_truncates_to_the_range_size() {
     let (mut prog, v) = run(&with_3);
     // The padded tail is a hole (a `Callable`), not a Double — assert the flat
     // element count without forcing it.
-    assert_eq!(array_elems(&v).len(), 4, "padded to the 4-cell size");
-    let bounds = match &v {
-        Value::Array { bounds, .. } => prog.arena().get(*bounds).expect("bounds resolve").clone(),
-        _ => unreachable!(),
-    };
-    let (low, high) = pair_values(&mut prog, &bounds);
+    assert_eq!(
+        array_elems(&mut prog, &v).len(),
+        4,
+        "padded to the 4-cell size"
+    );
+    let (lo_ref, hi_ref, _) = array_parts_forced(&mut prog, &v);
+    let low = prog.arena().get(lo_ref).expect("bounds resolve").clone();
+    let high = prog.arena().get(hi_ref).expect("bounds resolve").clone();
     assert_eq!(
         (int_pair(&mut prog, &low), int_pair(&mut prog, &high)),
         ((0, 0), (1, 1))
     );
-    // The padded tail is a hole: a fold over `arrayElems` forces every element.
+    // The padded tail is a hole: a fold over `elems` forces every element.
     let msg = fault(&format!(
-        "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems (listArray {} [0.0, 1.0, 2.0]));",
+        "main = foldl (\\a -> \\b -> a + b) 0.0 (elems (listArray {} [0.0, 1.0, 2.0]));",
         b2(0, 0, 1, 1)
     ));
     assert!(
@@ -362,8 +393,12 @@ fn two_dimensional_list_array_pads_or_truncates_to_the_range_size() {
         "main = listArray {} [0.0, 1.0, 2.0, 3.0, 4.0];",
         b2(0, 0, 2, 1)
     );
-    let (_, v) = run(&with_5_3x2);
-    assert_eq!(array_elems(&v).len(), 6, "padded to the 6-cell size");
+    let (mut prog, v) = run(&with_5_3x2);
+    assert_eq!(
+        array_elems(&mut prog, &v).len(),
+        6,
+        "padded to the 6-cell size"
+    );
 
     let with_6 = format!(
         "main = listArray {} [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];",
@@ -384,13 +419,13 @@ fn array_update_and_accum_array_reject_out_of_range_association_cells() {
         assoc(2, 0, 1.5)
     ));
     assert!(
-        msg.contains("arrayFromAssocs") && msg.contains("out of range"),
+        msg.contains("out of range"),
         "expected the clean out-of-range fault for an out-of-grid `array` assoc, got: {msg}"
     );
 
     let msg = fault(&format!("main = update {} [{}];", m3(), assoc(5, 0, 1.5)));
     assert!(
-        msg.contains("arrayUpdate") && msg.contains("out of range"),
+        msg.contains("out of range"),
         "expected the clean out-of-range fault for an out-of-grid `update` cell, got: {msg}"
     );
 
@@ -535,7 +570,7 @@ fn array_builds_a_matrix_with_undefined_holes_for_unlisted_cells() {
     );
     // Bounds read back; the listed cells read their values through `!`.
     let src = format!(
-        "main = (\\a -> (arrayBounds a, (a ! {}, a ! {}))) ({arr});",
+        "main = (\\a -> (bounds a, (a ! {}, a ! {}))) ({arr});",
         cell(0, 1),
         cell(1, 2)
     );
@@ -548,10 +583,10 @@ fn array_builds_a_matrix_with_undefined_holes_for_unlisted_cells() {
     assert_double(&prog, &c1, 1.5);
     assert_double(&prog, &c2, 3.5);
 
-    // Forcing an unlisted position faults cleanly (a fold over `arrayElems`
+    // Forcing an unlisted position faults cleanly (a fold over `elems`
     // forces every element; the unlisted holes latch on the first push).
     let msg = fault(&format!(
-        "main = foldl (\\a -> \\b -> a + b) 0.0 (arrayElems ({arr}));"
+        "main = foldl (\\a -> \\b -> a + b) 0.0 (elems ({arr}));"
     ));
     assert!(
         msg.contains("array: undefined array element"),

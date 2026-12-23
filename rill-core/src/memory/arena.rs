@@ -249,9 +249,6 @@ impl<V: ArenaValue> Arena<V> {
             Some(Slot::Occupied { region: sr, .. }) => *sr,
             _ => return,
         };
-        if source == region {
-            return;
-        }
         let mut stack = vec![r];
         let mut seen: Vec<ArenaRef> = Vec::new();
         while let Some(cur) = stack.pop() {
@@ -271,17 +268,21 @@ impl<V: ArenaValue> Arena<V> {
                 }
                 _ => continue,
             };
-            let move_slot = cur_region != region
-                && (region == NO_REGION || (cur_region != NO_REGION && cur_region > region));
-            if !move_slot {
-                continue;
-            }
-            if let Some(Slot::Occupied {
-                region: slot_region,
-                ..
-            }) = Self::slot_mut_in(&mut self.slots, cur)
-            {
-                *slot_region = region;
+            // Move the source region and any deeper region (ids grow with
+            // nesting); leave slots already in the target or in an enclosing
+            // region alone. Traverse even an unmoved slot's children: an
+            // outer-region thunk can capture a child allocated inside the
+            // escaping region (e.g. a lazy association element), and that
+            // child must still escape with the value.
+            let move_slot = cur_region != region && cur_region != NO_REGION && cur_region >= source;
+            if move_slot {
+                if let Some(Slot::Occupied {
+                    region: slot_region,
+                    ..
+                }) = Self::slot_mut_in(&mut self.slots, cur)
+                {
+                    *slot_region = region;
+                }
             }
             stack.extend(children);
         }

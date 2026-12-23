@@ -396,53 +396,8 @@ const BUILTINS: &[BuiltinMeta] = &[
         capabilities: Capabilities::Pure,
     },
     BuiltinMeta {
-        symbol: "arrayAccum",
-        arity: 3,
-        capabilities: Capabilities::Pure,
-    },
-    BuiltinMeta {
-        symbol: "arrayBounds",
-        arity: 1,
-        capabilities: Capabilities::Pure,
-    },
-    BuiltinMeta {
-        symbol: "arrayElems",
-        arity: 1,
-        capabilities: Capabilities::Pure,
-    },
-    BuiltinMeta {
-        symbol: "arrayFromAssocs",
-        arity: 3,
-        capabilities: Capabilities::Pure,
-    },
-    BuiltinMeta {
         symbol: "arrayFromBuffer",
         arity: 1,
-        capabilities: Capabilities::Pure,
-    },
-    BuiltinMeta {
-        symbol: "arrayFromList",
-        arity: 2,
-        capabilities: Capabilities::Pure,
-    },
-    BuiltinMeta {
-        symbol: "arrayFromListChecked",
-        arity: 3,
-        capabilities: Capabilities::Pure,
-    },
-    BuiltinMeta {
-        symbol: "arrayIndexFlat",
-        arity: 2,
-        capabilities: Capabilities::Pure,
-    },
-    BuiltinMeta {
-        symbol: "arraySeed",
-        arity: 3,
-        capabilities: Capabilities::Pure,
-    },
-    BuiltinMeta {
-        symbol: "arrayUpdate",
-        arity: 2,
         capabilities: Capabilities::Pure,
     },
     BuiltinMeta {
@@ -471,6 +426,71 @@ const BUILTINS: &[BuiltinMeta] = &[
         capabilities: Capabilities::Pure,
     },
     BuiltinMeta {
+        symbol: "__unbox2_first_array",
+        arity: 1,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__unbox2_first_mutable_array",
+        arity: 1,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__unbox2_second_array",
+        arity: 1,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__unbox2_second_mutable_array",
+        arity: 1,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__unbox1_first",
+        arity: 1,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__new_array",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__read_array",
+        arity: 3,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__write_array",
+        arity: 4,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__index_array",
+        arity: 2,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__unsafe_freeze_array",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__unsafe_thaw_array",
+        arity: 2,
+        capabilities: Capabilities::Env,
+    },
+    BuiltinMeta {
+        symbol: "__sizeof_array",
+        arity: 1,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
+        symbol: "__sizeof_mutable_array",
+        arity: 1,
+        capabilities: Capabilities::Pure,
+    },
+    BuiltinMeta {
         symbol: "__io_enter",
         arity: 1,
         capabilities: Capabilities::Env,
@@ -491,11 +511,6 @@ const BUILTINS: &[BuiltinMeta] = &[
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {
-        symbol: "__close_starray",
-        arity: 2,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
         symbol: "__new_st_ref",
         arity: 2,
         capabilities: Capabilities::Env,
@@ -508,31 +523,6 @@ const BUILTINS: &[BuiltinMeta] = &[
     BuiltinMeta {
         symbol: "__write_st_ref",
         arity: 3,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "__new_array_flat",
-        arity: 4,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "__read_array_flat",
-        arity: 3,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "__write_array_flat",
-        arity: 4,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "__get_array_bounds",
-        arity: 2,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "__get_array_elems",
-        arity: 2,
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {
@@ -776,16 +766,6 @@ const BUILTINS: &[BuiltinMeta] = &[
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {
-        symbol: "getBounds",
-        arity: 2,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "getElems",
-        arity: 2,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
         symbol: "head",
         arity: 1,
         capabilities: Capabilities::Pure,
@@ -811,23 +791,8 @@ const BUILTINS: &[BuiltinMeta] = &[
         capabilities: Capabilities::Pure,
     },
     BuiltinMeta {
-        symbol: "modifyArrayFlat",
-        arity: 4,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
         symbol: "modifySTRef",
         arity: 3,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "newArrayFlat",
-        arity: 4,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "newArrayFromListFlat",
-        arity: 4,
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {
@@ -858,11 +823,6 @@ const BUILTINS: &[BuiltinMeta] = &[
     BuiltinMeta {
         symbol: "readAll",
         arity: 2,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "readArrayFlat",
-        arity: 3,
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {
@@ -903,11 +863,6 @@ const BUILTINS: &[BuiltinMeta] = &[
     BuiltinMeta {
         symbol: "write",
         arity: 3,
-        capabilities: Capabilities::Env,
-    },
-    BuiltinMeta {
-        symbol: "writeArrayFlat",
-        arity: 4,
         capabilities: Capabilities::Env,
     },
     BuiltinMeta {

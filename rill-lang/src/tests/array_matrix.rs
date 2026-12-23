@@ -121,9 +121,16 @@ fn int_pair(prog: &mut WorldState<f32, 256>, v: &Value) -> (i64, i64) {
 /// `(flat elements, ((lo1, hi1), (lo2, hi2)))` of a matrix value.
 #[allow(clippy::type_complexity)]
 fn matrix(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64), (i64, i64))) {
-    let (bounds, elems) = match v {
-        Value::Array { bounds, elems } => (*bounds, elems.clone()),
-        other => panic!("expected an Array, got {other:?}"),
+    let fields = match v {
+        Value::Sum(0, fields) if fields.len() == 4 => fields.clone(),
+        other => panic!("expected Array constructor Sum(0, ..), got {other:?}"),
+    };
+    let lo_ref = prog.test_force(fields[0]);
+    let hi_ref = prog.test_force(fields[1]);
+    let hash = prog.test_force(fields[3]);
+    let elems = match prog.arena().get(hash) {
+        Some(Value::ArrayHash { elems }) => elems.clone(),
+        other => panic!("expected ArrayHash payload, got {other:?}"),
     };
     let values = elems
         .iter()
@@ -138,8 +145,8 @@ fn matrix(prog: &mut WorldState<f32, 256>, v: &Value) -> (Vec<f64>, ((i64, i64),
             }
         })
         .collect();
-    let bounds = prog.arena().get(bounds).expect("bounds resolve").clone();
-    let (low, high) = pair_values(prog, &bounds);
+    let low = prog.arena().get(lo_ref).expect("bounds resolve").clone();
+    let high = prog.arena().get(hi_ref).expect("bounds resolve").clone();
     (values, (int_pair(prog, &low), int_pair(prog, &high)))
 }
 

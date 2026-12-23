@@ -286,12 +286,13 @@ fn the_bang_marker_and_the_infix_index_operator_stay_distinct() {
     // carries the array type without a `::`. This sig-typed form still pins
     // the bang contract: its closure path lowers to exactly one `ValueForce`,
     // the count asserted below.
-    let src = "{-# MODE realtime #-}\n\
+    let src = "{-# MODE complete #-}\n\
                at !a i :: Array Int Double -> Int -> Double = a ! i;\n\
                main = at (listArray ((0, 2)) [10.0, 20.0, 30.0]) 1";
-    assert_eq!(run_strict(src).unwrap(), 20.0);
-    // The same definition in the lazy mode, where the call goes through the
-    // closure fragment instead of the strict inline path.
+    // `Data.Array`'s surface is written in the language over recursive ST
+    // helpers, so it is exercised in Complete mode (the Haskell 2010 path).
+    assert_eq!(run(src).unwrap(), 20.0);
+    // The same definition reads a second cell through the same accessor.
     assert_eq!(
         run(
             "{-# MODE complete #-}\nat !a i :: Array Int Double -> Int -> Double = a ! i;\n\

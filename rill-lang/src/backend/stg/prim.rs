@@ -947,6 +947,55 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
                 }
             }
         }
+        "__unbox1_first" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "unboxed tuple projection needs one operand".into(),
+                }));
+            };
+            let field = match vm.heap.arena.get(a) {
+                Some(Value::UnboxedTuple1(x)) => *x,
+                _ => {
+                    return Some(PrimResult::Fault(Fault::User {
+                        message: "projection needs an unboxed 1-tuple".into(),
+                    }))
+                }
+            };
+            match copy_owned(vm, field) {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
+        "__unbox2_first_array"
+        | "__unbox2_first_mutable_array"
+        | "__unbox2_second_array"
+        | "__unbox2_second_mutable_array" => {
+            let Some(&a) = args.first() else {
+                return Some(PrimResult::Fault(Fault::User {
+                    message: "unboxed tuple projection needs one operand".into(),
+                }));
+            };
+            let field = match vm.heap.arena.get(a) {
+                Some(Value::UnboxedTuple2(x, y)) => {
+                    if symbol.starts_with("__unbox2_first") {
+                        *x
+                    } else {
+                        *y
+                    }
+                }
+                other => {
+                    return Some(PrimResult::Fault(Fault::User {
+                        message: format!(
+                            "projection `{symbol}` needs an unboxed 2-tuple, got {other:?}"
+                        ),
+                    }))
+                }
+            };
+            match copy_owned(vm, field) {
+                Ok(r) => PrimResult::Value(r),
+                Err(f) => PrimResult::Fault(f),
+            }
+        }
         "__unbox2_first" | "__unbox2_second" => {
             let Some(&a) = args.first() else {
                 return Some(PrimResult::Fault(Fault::User {
@@ -961,9 +1010,11 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
                         *y
                     }
                 }
-                _ => {
+                other => {
                     return Some(PrimResult::Fault(Fault::User {
-                        message: "projection needs an unboxed 2-tuple".into(),
+                        message: format!(
+                            "projection `{symbol}` needs an unboxed 2-tuple, got {other:?}"
+                        ),
                     }))
                 }
             };

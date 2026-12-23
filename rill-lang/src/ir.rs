@@ -268,25 +268,6 @@ pub enum ValueBuiltinOp {
     /// `Double` (and `Float`), so an `Int` division arrives as `Integral`'s
     /// `quot`/`div`, not as `(/)`.
     DivDouble,
-    // ---- Immutable array storage (flat, type-agnostic primitives) ----
-    // Every index computation lives in the language (`Ix`); the interpreter
-    // only ever sees a stored `Tuple2 i i`, flat element lists and flat offsets.
-    /// Build an immutable array from its bounds and flat element list:
-    /// `arrayFromList bounds elems`.
-    ArrayFromList,
-    /// Read the stored bounds (`Tuple2 i i`) back out: `arrayBounds arr`.
-    ArrayBounds,
-    /// Read the flat elements back out as a `List e`: `arrayElems arr`.
-    ArrayElems,
-    /// Read the element at a FLAT offset (bounds-checked; an out-of-range
-    /// offset latches a clean runtime fault): `arrayIndexFlat arr i`.
-    ArrayIndexFlat,
-    /// Return a NEW array with the given flat `(offset, value)` pairs applied:
-    /// `arrayUpdate arr assocs`. The source array is never mutated.
-    ArrayUpdate,
-    /// Return a NEW array with a binary accumulator applied to the given flat
-    /// `(offset, value)` pairs: `arrayAccum arr f assocs`.
-    ArrayAccum,
     /// Copy a signal buffer into an immutable array of `Int`-indexed `Double`s
     /// (`lo = 0`, `hi = len - 1`): `arrayFromBuffer buf`.
     ArrayFromBuffer,
@@ -325,20 +306,6 @@ pub enum ValueBuiltinOp {
     /// and no `enumFromTo`, so `Ix.range` needs it to build its result. It takes
     /// a `Tuple2 Int Int`, so it is Int-only by construction.
     ListRange,
-    /// `arrayFromList` with the STRICT length check behind the language-level
-    /// `listArray`: `arrayFromListChecked bounds rangeSize elems`. A mismatch
-    /// between the element count and `rangeSize` (computed by the language from
-    /// the `Ix` instance) latches a clean fault instead of building a
-    /// mis-indexed array.
-    ArrayFromListChecked,
-    /// Build an immutable array from its bounds and an index-typed
-    /// `List (Tuple2 i e)` of associations: every unlisted position becomes one
-    /// shared lazy hole whose force latches a clean fault (Task 2 lands the
-    /// hole mechanism; the arm latches `not implemented yet` until then).
-    ArrayFromAssocs,
-    /// Build an immutable array whose every position is the given seed value:
-    /// `arraySeed bounds init`.
-    ArraySeed,
     /// Greatest common divisor of two `Integer`s (`gcd`, Haskell 2010 Prelude
     /// §6.4.2): binary GCD on the operands' magnitudes, so the result is
     /// non-negative (`gcd (-4) 6` is `2`) and exact at any width.
@@ -374,13 +341,13 @@ impl ValueEffectOp {
             // Unary: the region entry, the single-handle readers, and the
             // one-argument stream/STM constructors.
             RunST | RunSTArray | NewStRef | ReadStRef | NewTVar | ReadTVar | Atomically
-            | GetArrayBounds | GetArrayElems | StreamMakeInput | StreamMakeOutput
-            | StreamToList | StreamFromList | StreamRead | StreamUnread | StreamAtEnd | ForkIO => 1,
+            | StreamMakeInput | StreamMakeOutput | StreamToList | StreamFromList | StreamRead
+            | StreamUnread | StreamAtEnd | ForkIO => 1,
             // Binary.
             WriteStRef | ModifyStRef | WriteTVar | OrElse | StreamWrite | StreamConnect
-            | ReadArrayFlat | BufferFill => 2,
+            | BufferFill => 2,
             // Ternary.
-            NewArrayFlat | NewArrayFromListFlat | WriteArrayFlat | ModifyArrayFlat | NewBuffer => 3,
+            NewBuffer => 3,
         }
     }
 }
@@ -459,20 +426,11 @@ impl ValueBuiltinOp {
             MulBuffer,
             DivBuffer,
             DivDouble,
-            ArrayFromList,
-            ArrayBounds,
-            ArrayElems,
-            ArrayIndexFlat,
-            ArrayUpdate,
-            ArrayAccum,
             ArrayFromBuffer,
             BufferFromArray,
             BufferCompare,
             BufferFromDouble,
             ListRange,
-            ArrayFromListChecked,
-            ArrayFromAssocs,
-            ArraySeed,
             Gcd,
             RatioPercent,
         ]
@@ -490,13 +448,6 @@ impl ValueEffectOp {
             ReadStRef,
             WriteStRef,
             ModifyStRef,
-            NewArrayFlat,
-            ReadArrayFlat,
-            WriteArrayFlat,
-            ModifyArrayFlat,
-            GetArrayBounds,
-            GetArrayElems,
-            NewArrayFromListFlat,
             RunSTArray,
             NewBuffer,
             BufferFill,
@@ -556,16 +507,7 @@ impl ValueBuiltinOp {
             "concatMap" => ConcatMap,
             "__append_list" => AppendList,
             "__concat_string" => ConcatString,
-            "arrayFromList" => ArrayFromList,
-            "arrayBounds" => ArrayBounds,
-            "arrayElems" => ArrayElems,
-            "arrayIndexFlat" => ArrayIndexFlat,
-            "arrayUpdate" => ArrayUpdate,
-            "arrayAccum" => ArrayAccum,
-            "arrayFromAssocs" => ArrayFromAssocs,
-            "arraySeed" => ArraySeed,
             "listRange" => ListRange,
-            "arrayFromListChecked" => ArrayFromListChecked,
             // `bufferFromArray` forces each lazy array element, so it stays on
             // the legacy flat path until the Task 7 array redesign expresses
             // the bridge as a text loop over leaf array symbols.
@@ -587,8 +529,6 @@ impl ValueBuiltinOp {
             Length
             | Head
             | Tail
-            | ArrayBounds
-            | ArrayElems
             | ListRange
             | ArrayFromBuffer
             | BufferFromArray
@@ -616,19 +556,14 @@ impl ValueBuiltinOp {
             | ToIntegerInt
             | ToIntegerInteger => 1,
             // Binary.
-            Cons | Map | Filter | ConcatMap | AppendList | ConcatString | ArrayFromList
-            | ArrayIndexFlat | Gcd | RatioPercent | ArrayUpdate | AddInt | AddInteger
-            | AddDouble | SubInt | SubInteger | SubDouble | MulInt | MulInteger | MulDouble
-            | DivDouble | AddBuffer | SubBuffer | MulBuffer | DivBuffer | LtInt | LtInteger
-            | LtDouble | LtChar | EqInt | EqInteger | EqDouble | EqChar | QuotInt | QuotInteger
-            | RemInt | RemInteger | DivInt | DivInteger | ModInt | ModInteger | BufferCompare => 2,
+            Cons | Map | Filter | ConcatMap | AppendList | ConcatString | Gcd | RatioPercent
+            | AddInt | AddInteger | AddDouble | SubInt | SubInteger | SubDouble | MulInt
+            | MulInteger | MulDouble | DivDouble | AddBuffer | SubBuffer | MulBuffer
+            | DivBuffer | LtInt | LtInteger | LtDouble | LtChar | EqInt | EqInteger | EqDouble
+            | EqChar | QuotInt | QuotInteger | RemInt | RemInteger | DivInt | DivInteger
+            | ModInt | ModInteger | BufferCompare => 2,
             FromIntegerInt | FromIntegerInteger | FromIntegerDouble | FromRationalDouble
             | FromIntegerBuffer | FromRationalBuffer => 1,
-            // Ternary. `arraySeed`/`arrayFromAssocs` take the bounds, the SIZE
-            // (computed in the language by `rangeSize b`) and the seed/flat
-            // assocs — the shape `Data.Array.Base` gives `unsafeArray`, which
-            // receives `[(Int, e)]` and never inspects the bounds' shape.
-            ArrayFromListChecked | ArrayAccum | ArraySeed | ArrayFromAssocs => 3,
         }
     }
 }
@@ -673,13 +608,6 @@ pub fn effect_op_of(name: &str) -> Option<ValueEffectOp> {
         "readSTRef" => ValueEffectOp::ReadStRef,
         "writeSTRef" => ValueEffectOp::WriteStRef,
         "modifySTRef" => ValueEffectOp::ModifyStRef,
-        "newArrayFlat" => ValueEffectOp::NewArrayFlat,
-        "readArrayFlat" => ValueEffectOp::ReadArrayFlat,
-        "writeArrayFlat" => ValueEffectOp::WriteArrayFlat,
-        "modifyArrayFlat" => ValueEffectOp::ModifyArrayFlat,
-        "getBounds" => ValueEffectOp::GetArrayBounds,
-        "getElems" => ValueEffectOp::GetArrayElems,
-        "newArrayFromListFlat" => ValueEffectOp::NewArrayFromListFlat,
         "newBuffer" => ValueEffectOp::NewBuffer,
         "bufferFillInPlace" => ValueEffectOp::BufferFill,
         "fromList" => ValueEffectOp::StreamFromList,
@@ -729,28 +657,6 @@ pub enum ValueEffectOp {
     WriteStRef,
     /// `modifySTRef r f`: overwrite the cell value with `f` applied to it.
     ModifyStRef,
-    /// `newArrayFlat bounds n init`: allocate a mutable array cell in the
-    /// current region. `bounds` is the stored `Tuple2 i i` value, `n` the flat
-    /// element count (the language computes it via `rangeSize`), and `init`
-    /// the initial value of every element.
-    NewArrayFlat,
-    /// `readArrayFlat a i`: read the element at the flat offset `i`.
-    ReadArrayFlat,
-    /// `writeArrayFlat a i v`: overwrite the element at the flat offset `i`.
-    WriteArrayFlat,
-    /// `modifyArrayFlat a i f`: overwrite the element at the flat offset `i`
-    /// with `f` applied to its current value.
-    ModifyArrayFlat,
-    /// `getBounds a`: read the cell's stored bounds back out as a `Tuple2 i i`.
-    GetArrayBounds,
-    /// `getElems a`: read the cell's current elements back out as a `List e`.
-    GetArrayElems,
-    /// `newArrayFromListFlat bounds n xs`: allocate a mutable array cell in
-    /// the current region and seed its elements from `xs` (the strict
-    /// `newListArray` counterpart of [`Self::NewArrayFlat`]). `n` is the
-    /// language-computed `rangeSize`; a list whose length differs latches a
-    /// clean fault.
-    NewArrayFromListFlat,
     /// `runSTArray st`: like [`Self::RunST`], but FREEZE the region's
     /// `STArray` result into an immutable `Array` (a refcount transfer — no
     /// element copies).
@@ -1952,19 +1858,10 @@ mod value_builtin_tests {
             ValueBuiltinOp::IntegerTag,
             ValueBuiltinOp::IntegerMagnitudeBytes,
             ValueBuiltinOp::Fault,
-            ValueBuiltinOp::ArrayFromList,
-            ValueBuiltinOp::ArrayBounds,
-            ValueBuiltinOp::ArrayElems,
-            ValueBuiltinOp::ArrayIndexFlat,
-            ValueBuiltinOp::ArrayUpdate,
-            ValueBuiltinOp::ArrayAccum,
             ValueBuiltinOp::ArrayFromBuffer,
             ValueBuiltinOp::BufferFromArray,
             ValueBuiltinOp::BufferFromDouble,
             ValueBuiltinOp::ListRange,
-            ValueBuiltinOp::ArrayFromListChecked,
-            ValueBuiltinOp::ArrayFromAssocs,
-            ValueBuiltinOp::ArraySeed,
             ValueBuiltinOp::Gcd,
             ValueBuiltinOp::RatioPercent,
             ValueBuiltinOp::NegateInt,
@@ -2066,6 +1963,6 @@ mod value_builtin_tests {
         // kernel's signature names a LIST — and shadowed the method at every
         // call site. The remaining 65 are the operations that have no
         // language-level body (66 before `LazyCons` merged into `Cons`).
-        assert_eq!(ops.len(), 65);
+        assert_eq!(ops.len(), 56);
     }
 }

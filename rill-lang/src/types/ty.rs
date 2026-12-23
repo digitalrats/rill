@@ -2645,10 +2645,8 @@ module Prelude (
     asTypeOf, (.), ($), ($!), print,
     --  State-threading library (ST/STM/IO and streams): ordinary Prelude
     --  definitions over the hidden state-taking leaf builtins.
-    runST, runSTArray,
+    runST,
     newSTRef, readSTRef, writeSTRef, modifySTRef,
-    newArrayFlat, readArrayFlat, writeArrayFlat, modifyArrayFlat,
-    getBounds, getElems, newArrayFromListFlat,
     newBuffer, bufferFillInPlace,
     atomically, retry, orElse, forkIO,
     newTVar, readTVar, writeTVar,
@@ -3898,9 +3896,6 @@ runIO act = IO (\w -> case __io_enter w of { s -> case act of { IO run -> case r
 runST :: (forall s. ST s a) -> a;
 runST act = case act of { ST run -> case __new_state () of { s -> case run s of { p -> __close_state (__unbox2_first p) (__unbox2_second p) } } };
 
-runSTArray :: forall i e. (forall s. ST s (STArray s i e)) -> Array i e;
-runSTArray act = case act of { ST run -> case __new_state () of { s -> case run s of { p -> __close_starray (__unbox2_first p) (__unbox2_second p) } } };
-
 newSTRef :: forall s a. a -> ST s (STRef s a);
 newSTRef x = ST (\s -> __new_st_ref x s);
 readSTRef :: forall s a. STRef s a -> ST s a;
@@ -3909,38 +3904,6 @@ writeSTRef :: forall s a. STRef s a -> a -> ST s ();
 writeSTRef r x = ST (\s -> __write_st_ref r x s);
 modifySTRef :: forall s a. STRef s a -> (a -> a) -> ST s ();
 modifySTRef r f = ST (\s -> case readSTRef r of { ST run -> case run s of { p -> case writeSTRef r (f (__unbox2_second p)) of { ST run2 -> run2 (__unbox2_first p) } } });
-
-newArrayFlat :: forall s e i. Tuple2 i i -> Int -> e -> ST s (STArray s i e);
-newArrayFlat b n x = ST (\s -> __new_array_flat b n x s);
-readArrayFlat :: forall s e i. STArray s i e -> Int -> ST s e;
-readArrayFlat a i = ST (\s -> __read_array_flat a i s);
-writeArrayFlat :: forall s e i. STArray s i e -> Int -> e -> ST s ();
-writeArrayFlat a i x = ST (\s -> __write_array_flat a i x s);
-modifyArrayFlat :: forall s e i. STArray s i e -> Int -> (e -> e) -> ST s ();
-modifyArrayFlat a i f = ST (\s -> case readArrayFlat a i of { ST run -> case run s of { p -> case writeArrayFlat a i (f (__unbox2_second p)) of { ST run2 -> run2 (__unbox2_first p) } } });
-getBounds :: forall s i e. STArray s i e -> ST s (Tuple2 i i);
-getBounds a = ST (\s -> __get_array_bounds a s);
-getElems :: forall s e i. STArray s i e -> ST s [e];
-getElems a = ST (\s -> __get_array_elems a s);
-
-newArrayFromListFlat :: forall s e i. Tuple2 i i -> Int -> [e] -> ST s (STArray s i e);
-newArrayFromListFlat b n xs = ST (\s -> case __new_array_flat b n (__array_hole) s of {
-    p -> case fillArray (__unbox2_second p) n 0 xs of {
-        ST run -> case run (__unbox2_first p) of {
-            q -> __mk_unboxed_tuple2 (__unbox2_first q) (__unbox2_second p)
-        }
-    }
-});
-fillArray :: forall s e i. STArray s i e -> Int -> Int -> [e] -> ST s ();
-fillArray a n i xs = ST (\s ->
-    if i >= n then __mk_unboxed_tuple2 s () else case xs of {
-        [] -> __mk_unboxed_tuple2 s ();
-        (y : ys) -> case __write_array_flat a i y s of {
-            p -> case fillArray a n (i + 1) ys of {
-                ST run -> run (__unbox2_first p)
-            }
-        }
-    });
 
 newBuffer :: forall s e. Int -> e -> ST s (STBuffer s e);
 newBuffer n x = ST (\s -> __new_st_buffer n x s);
@@ -5022,239 +4985,152 @@ instance (Ix a, Ix b) => Ix (Tuple2 a b) where {
 pub(crate) const DATA_ARRAY: &str = r#"
 module Data.Array (
     module Data.Ix,
-    bounds, array, listArray, elems, assocs, accumArray, ixmap, (!),
-    -- THE FLAT STORAGE PRIMITIVES THIS MODULE IS WRITTEN OVER.
-    --
-    -- §5.2: an export entry may name "an entity that it declares, or that it
-    -- IMPORTS from some other module". These are `RLC.base`'s declarations
-    -- (`Decl::Builtin`, assembled in Rust), and `Data.Array`'s surface —
-    -- `bounds`, `listArray`, `(!)` — is written over them. Naming them is what
-    -- makes them reachable through THIS module, one step, exactly as §5.5.2
-    -- describes: a program that imports `Data.Array` reaches the operation its
-    -- library surface is built on, without importing the representation.
-    --
-    -- MEASURED why they must be named rather than auto-derived: an omitted
-    -- export list exports what the module DECLARES (§5.2), and these are not
-    -- `Data.Array`'s declarations — so `arrayFromList` resolved to `Unknown`
-    -- from this module and the library's own bodies could not lower.
-    arrayFromList, arrayBounds, arrayElems, arrayIndexFlat, arrayUpdate,
-    arrayAccum, arrayFromAssocs, arraySeed, arrayFromListChecked,
-    -- The buffer bridge: `Array Int Double` <-> `FixedBuffer Double`.
-    arrayFromBuffer, bufferFromArray, bufferFromDouble,
-    -- The `STArray` wrappers' primitives (`newArray b e`, `readArray`,
-    -- `writeArray`, `modifyArray`) are written over these.
-    newArrayFlat, newArrayFromListFlat, getBounds, getElems, readArrayFlat,
-    writeArrayFlat, modifyArrayFlat
+    Array(..), STArray(..),
+    bounds, array, listArray, elems, assocs, indices, accumArray, ixmap,
+    update, accum, (!),
+    newArray, newListArray, readArray, writeArray, modifyArray, runSTArray,
+    arrayFromBuffer, bufferFromArray, bufferFromDouble
 ) where
 import RLC.base;
 import RLC.Internal.ST;
 import Data.Ix;
 
---  ---------------------------------------------------------------------------
---  Data.Array — the constrained language-level array surface.
---
---  IT RE-EXPORTS `Data.Ix` (Haskell 2010 chapter 14). Measured against GHC
---  (`-package array`): a module that writes only `import Data.Array` compiles
---  `rangeSize (1,4)`, because `Data.Array`'s own export list includes
---  `module Ix`. Without the re-export a program had to import both.
---
---  It is written entirely against `Ix` (declared in this prelude), on top
---  of the flat storage primitives (`arrayFromList`, `arrayIndexFlat`,
---  `arrayUpdate`, `arrayAccum`, `arrayFromAssocs`, `arraySeed`, the `STArray`
---  effects, and the buffer bridge).
---
---  OFFSETS for construction/update/accum (`arrayFromAssocs`, `arrayUpdate`,
---  `arrayAccum`) are now resolved BY THE PRIMITIVES against the stored bounds
---  for the two prelude index shapes (`Int`, `Tuple2 Int Int`) — a structural
---  limitation: building an array over a user-defined index type faults
---  "unsupported index type". READS stay language-side, through
---  `checkedOffset`/`(!)`, so user `Ix` instances keep working for `!`
---  and the ST wrappers; only `array`-construction over a non-prelude index
---  shape is out of reach.
---
---  Construction details worth spelling out:
---    * `array`'s unlisted positions are UNDEFINED elements — one shared lazy
---      callable that latches the clean fault "array: undefined array element"
---      when forced (GHC's `undefined`), which makes `array` generic in the
---      element type. Associations are applied in order; a repeated index
---      leaves the last value. `accumArray` seeds every position with its
---      initial value and therefore has no holes.
---
---  `listArray` / `newListArray` follow GHC's lenient construction (no length
---  check): a list SHORTER than `rangeSize` pads the tail with the same shared
---  lazy hole as `array`'s unlisted positions (forcing it faults "array:
---  undefined array element"); a list LONGER than `rangeSize` is silently
---  truncated to the array's size. This is exactly GHC's `arrEleBottom` model
---  shared by `array`, `listArray`, and `newListArray`.
---
---  Fault policy: every CELL reference is bounds-checked, not just the flat
---  offset. `checkedOffset` turns an out-of-range cell into `-1`, which the flat
---  primitives reject with their own clean out-of-range fault — so `!`
---  and every association's index fault instead of wrapping into a neighbouring
---  row (a flat offset cannot tell the storage layer which cell it came from).
---
---  `range` enumerates ROW-MAJOR (last coordinate fastest), which is exactly the
---  order `Ix.index` flattens to, so `indices`/`assocs` and the element list of
---  a 2-D `listArray` all agree.
---  ---------------------------------------------------------------------------
+bounds :: Array i e -> Tuple2 i i;
+bounds a = case a of { Array l u n arr -> (l, u) };
 
---  --- Immutable arrays ------------------------------------------------------
---  `bounds` and `elems` are plain definitions (not builtins) :: the ST read-backs
---  `getBounds`/`getElems` are the mutable-handle counterparts and stay distinct.
+unsafeFreezeSTArray :: STArray s i e -> ST s (Array i e);
+unsafeFreezeSTArray a = case a of { STArray l u n m -> ST (\s -> case __unsafe_freeze_array m s of { p -> __mk_unboxed_tuple2 (__unbox2_first_array p) (Array l u n (__unbox2_second_array p)) }) };
 
---  Both carry EXPLICIT signatures: without one the inferred parameter type is
---  the numeric fallback, so `arrayBounds` inside the body saw a non-array and
---  typed the bounds as a flat `Tuple2 Int Int` (right by accident for 1-D, wrong
---  for a nested index). With the signature the index type is a signature
---  variable, which never solves an `Ix` instance — a caller that indexes with
---  `bounds a` therefore routes to the array definition, never to a bogus
---  `Ix Int` method.
-bounds a :: Array i e -> Tuple2 i i = arrayBounds a;
-elems a :: Array i e -> [e] = arrayElems a;
+unsafeThawSTArray :: Array i e -> ST s (STArray s i e);
+unsafeThawSTArray a = case a of { Array l u n arr -> ST (\s -> case __unsafe_thaw_array arr s of { p -> __mk_unboxed_tuple2 (__unbox2_first_mutable_array p) (STArray l u n (__unbox2_second_mutable_array p)) }) };
 
---  TWO NAMES, TWO ROLES — exactly GHC's split:
---
---      (!)   :: Ix i => Array i e -> i -> e   -- the accessor (element)
---      index :: Ix a => Tuple2 a a -> a -> Int  -- the `Ix` METHOD (offset)
---
---  They used to share the name `index`, so a call had to GUESS which one was
---  meant from its first argument's type. That guess degenerates whenever the
---  argument type still carries variables: `Array i e` before `i`/`e` are solved
---  bound the element type to the index type and produced "no instance of Ix
---  for type Double". Nothing guesses now — `!` is the accessor and `index` is
---  the class method, so each call's meaning is structural.
---
---  The offset is computed by `checkedOffset` (the PRIMITIVE `arrayBounds`, not
---  the `bounds` definition: a plain definition is lowered through its
---  (polymorphic) scheme, so its index type would stay a variable and the
---  METHOD dispatch would be lost).
-(!) a ix :: Ix i => Array i e -> i -> e = arrayIndexFlat a (checkedOffset (arrayBounds a) ix);
+checkedOffset :: Ix i => Tuple2 i i -> i -> Int;
+checkedOffset b ix = if inRange b ix then index b ix else -1;
 
---  `checkedOffset bounds ix`: the flat offset of `ix`, or `-1` when the cell is
---  outside the bounds. Every flat primitive rejects a negative offset, so an
---  out-of-range CELL takes the same clean fault channel as an out-of-range flat
---  offset. Without the check a 2-D cell such as `(0, 3)` in a 3x3 grid would
---  compute the in-range offset `3` and silently read the next row's first
---  element — a wrapped read the storage layer cannot detect, because a flat
---  offset carries no information about the cell it came from.
-checkedOffset b ix :: Ix i => Tuple2 i i -> i -> Int = if inRange b ix then index b ix else -1;
+fillFlatMut :: forall s i e. STArray s i e -> [Tuple2 Int e] -> ST s ();
+fillFlatMut a xs = case a of { STArray l u n m -> case xs of {
+    [] -> ST (\s -> __mk_unboxed_tuple2 s ());
+    (p : ps) -> case p of { (off, v) -> do {
+        ST (\s -> case __write_array m off v s of { s2 -> __mk_unboxed_tuple2 s2 () });
+        fillFlatMut a ps
+    } }
+} };
 
---  Lenient constructor (GHC-faithful) :: a list SHORTER than `rangeSize` pads
---  the tail with the shared lazy hole (forcing it faults "array: undefined
---  array element"); a list LONGER than `rangeSize` is silently truncated.
---  `arrayFromListChecked` carries the pre-computed size to the interpreter,
---  which pads or truncates.
-listArray b es :: Ix i => Tuple2 i i -> [e] -> Array i e = arrayFromListChecked b (rangeSize b) es;
+accumFlatMut :: forall s i e. (e -> e -> e) -> STArray s i e -> [Tuple2 Int e] -> ST s ();
+accumFlatMut f a xs = case a of { STArray l u n m -> case xs of {
+    [] -> ST (\s -> __mk_unboxed_tuple2 s ());
+    (p : ps) -> case p of { (off, v) -> do {
+        old <- ST (\s -> __read_array m off s);
+        ST (\s -> case __write_array m off (f old v) s of { s2 -> __mk_unboxed_tuple2 s2 () });
+        accumFlatMut f a ps
+    } }
+} };
 
---  `array assocs`: every unlisted position is ONE SHARED lazy hole whose
---  FORCE latches the clean fault "array: undefined array element" (GHC's
---  `undefined` for unlisted positions — not a `0.0` fill). Associations are
---  applied in order; a repeated index leaves the last value.
---
---  OFFSETS ARE COMPUTED IN THE LANGUAGE, exactly as `Data.Array.Base` does it
---  (measured against array-0.5.8.0):
---
---      array (l,u) ies = let n = safeRangeSize (l,u)
---                        in unsafeArray (l,u) [(safeIndex (l,u) n i, e) | (i,e) <- ies]
---
---  `safeIndex` calls the `Ix` method `index` through its DICTIONARY, so the
---  primitive receives `[(Int, e)]` and never inspects the bounds' shape. The
---  bounds travel only so the array can STORE them.
---
---  rill used to pass `[(i, e)]` and let the interpreter infer the flat offsets
---  from the bounds shape, which worked only for `Int` and `Tuple2 Int Int`: a
---  user `Ix` instance (or any type with two fields, such as `Idx Double
---  Double`) faulted with "unsupported index type". The two shapes are not
---  distinguishable by value, so no inference can be correct.
-array b xs :: Ix i => Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayFromAssocs b (rangeSize b) (map (\ p -> (checkedOffset b (fst p), snd p)) xs);
+fillListMut :: forall s i e. STArray s i e -> Int -> [e] -> ST s ();
+fillListMut a i xs = case a of { STArray l u n m ->
+    if i >= n then ST (\s -> __mk_unboxed_tuple2 s ()) else case xs of {
+        [] -> ST (\s -> __mk_unboxed_tuple2 s ());
+        (y : ys) -> do {
+            ST (\s -> case __write_array m i y s of { s2 -> __mk_unboxed_tuple2 s2 () });
+            fillListMut a (i + 1) ys
+        }
+    }
+};
 
---  `accumArray f init assocs`: seed every position with `init`, then fold the
---  associations in order (`f old new`). `arraySeed` fills all positions, so
---  an `accumArray` has no holes. The flat offset comes from `index`, as above.
-accumArray f init b xs :: Ix i => (e -> (e -> e)) -> e -> Tuple2 i i -> [Tuple2 i e] -> Array i e = arrayAccum (arraySeed b (rangeSize b) init) f (map (\ p -> (checkedOffset b (fst p), snd p)) xs);
+newArray :: Ix i => Tuple2 i i -> e -> ST s (STArray s i e);
+newArray b e = case b of { (l, u) -> ST (\s -> case __new_array (rangeSize b) e s of {
+    p -> __mk_unboxed_tuple2 (__unbox2_first_mutable_array p) (STArray l u (rangeSize b) (__unbox2_second_mutable_array p))
+}) };
 
---  `(//)` — apply (index, value) associations, last wins, source untouched.
---  `Data.Array.Base` computes the offsets in the language too, by calling
---  `safeIndex (l,u) (numElements arr) i`, so the primitive again receives
---  `[(Int, e)]` and never inspects the stored bounds' shape.
-update a xs :: Ix i => Array i e -> [Tuple2 i e] -> Array i e = arrayUpdate a (map (\ p -> (checkedOffset (arrayBounds a) (fst p), snd p)) xs);
+newListArray :: Ix i => Tuple2 i i -> [e] -> ST s (STArray s i e);
+newListArray b es = do {
+    a <- newArray b (__array_hole);
+    fillListMut a 0 es;
+    return a
+};
 
---  `accum f` — fold associations into an existing array.
-accum f a xs :: Ix i => (e -> (e -> e)) -> Array i e -> [Tuple2 i e] -> Array i e = arrayAccum a f (map (\ p -> (checkedOffset (arrayBounds a) (fst p), snd p)) xs);
+array :: Ix i => Tuple2 i i -> [Tuple2 i e] -> Array i e;
+array b xs = runST (do {
+    a <- newArray b (__array_hole);
+    fillFlatMut a (map (\ p -> (checkedOffset b (fst p), snd p)) xs);
+    unsafeFreezeSTArray a
+});
 
-indices a :: Ix i => Array i e -> [i] = range (arrayBounds a);
+listArray :: Ix i => Tuple2 i i -> [e] -> Array i e;
+listArray b es = runST (do {
+    a <- newArray b (__array_hole);
+    fillListMut a 0 es;
+    unsafeFreezeSTArray a
+});
 
-assocs a :: Ix i => Array i e -> [Tuple2 i e] = map (\ ix -> (ix, a ! ix)) (indices a);
+readArray :: Ix i => STArray s i e -> i -> ST s e;
+readArray arr ix = case arr of { STArray l u n m -> ST (\s -> __read_array m (index ((l, u)) ix) s) };
 
---  §14.6 spells both instances over `assocs`, and `assocs` is the list of
---  (index, value) PAIRS — so the comparison is lexicographic over those pairs,
---  NOT "bounds first, then elements".
---
---      instance (Ix a, Eq b)  => Eq (Array a b)  where  a ==  a' =  assocs a ==  assocs a'
---      instance (Ix a, Ord b) => Ord (Array a b) where  a <= a' =  assocs a <= assocs a'
---
---  The two rules DISAGREE, and the difference is observable — measured on two
---  arrays whose first index matches but whose values differ:
---
---      a: bounds (0,0)-(0,0), elems [9]      assocs a = [(0,9)]
---      b: bounds (0,0)-(0,1), elems [1,0]    assocs b = [(0,1),(1,0)]
---      §14.6 (assocs):   a <= b  is FALSE      — (0,9) > (0,1)
---      bounds-first:     a <= b  is TRUE       — bounds (0,0) < (0,1)
---
---  `Eq` happens to agree either way (the indices are part of the pairs), but
---  `Ord` does not, so `compare`, `(<)`, `max` and `min` all answered backwards
---  for arrays of different shapes.
+writeArray :: Ix i => STArray s i e -> i -> e -> ST s ();
+writeArray arr ix v = case arr of { STArray l u n m -> ST (\s -> case __write_array m (index ((l, u)) ix) v s of { s2 -> __mk_unboxed_tuple2 s2 () }) };
+
+modifyArray :: Ix i => STArray s i e -> i -> (e -> e) -> ST s ();
+modifyArray arr ix f = case readArray arr ix of { ST run -> ST (\s -> case run s of { p -> case writeArray arr ix (f (__unbox2_second p)) of { ST run2 -> run2 (__unbox2_first p) } }) };
+
+(!) :: Ix i => Array i e -> i -> e;
+(!) a ix = case a of { Array l u n arr -> __unbox1_first (__index_array arr (checkedOffset (l, u) ix)) };
+
+indices :: Ix i => Array i e -> [i];
+indices a = case a of { Array l u n arr -> range (l, u) };
+
+rawAt :: forall i e. Array i e -> Int -> e;
+rawAt a i = case a of { Array l u n arr -> __unbox1_first (__index_array arr i) };
+
+elemsLoop :: forall i e. Array i e -> Int -> Int -> [e];
+elemsLoop a n i = case a of { Array l u nn arr ->
+    if i >= n then [] else rawAt a i : elemsLoop a n (i + 1)
+};
+
+elems :: Ix i => Array i e -> [e];
+elems a = case a of { Array l u n arr -> elemsLoop a n 0 };
+
+assocs :: Ix i => Array i e -> [Tuple2 i e];
+assocs a = map (\ ix -> (ix, a ! ix)) (indices a);
+
+update :: Ix i => Array i e -> [Tuple2 i e] -> Array i e;
+update a xs = case a of { Array l u n arr -> runST (do {
+    m <- unsafeThawSTArray a;
+    fillFlatMut m (map (\ p -> (checkedOffset (l, u) (fst p), snd p)) xs);
+    unsafeFreezeSTArray m
+}) };
+
+accum :: Ix i => (e -> e -> e) -> Array i e -> [Tuple2 i e] -> Array i e;
+accum f a xs = case a of { Array l u n arr -> runST (do {
+    m <- unsafeThawSTArray a;
+    accumFlatMut f m (map (\ p -> (checkedOffset (l, u) (fst p), snd p)) xs);
+    unsafeFreezeSTArray m
+}) };
+
+accumArray :: Ix i => (e -> e -> e) -> e -> Tuple2 i i -> [Tuple2 i e] -> Array i e;
+accumArray f init b xs = runST (do {
+    a <- newArray b init;
+    accumFlatMut f a (map (\ p -> (checkedOffset b (fst p), snd p)) xs);
+    unsafeFreezeSTArray a
+});
+
+ixmap :: (Ix i, Ix j) => Tuple2 i i -> (i -> j) -> Array j e -> Array i e;
+ixmap b f a = array b (map (\ ix -> (ix, a ! (f ix))) (range b));
+
+runSTArray :: forall i e. (forall s. ST s (STArray s i e)) -> Array i e;
+runSTArray act = runST (do {
+    a <- act;
+    unsafeFreezeSTArray a
+});
+
 instance (Ix i, Eq e) => Eq (Array i e) where {
-    (==) a b = assocs a == assocs b;
+    (==) a b = assocs a == assocs b
 };
---  The ANCHOR is `compare`, not `(<=)`.
---
---  Haskell 2010 §6.3.2 names exactly two legal anchors for an `Ord` instance: a
---  type-specific `compare`, or type-specific `==` and `<=`. `(<=)` alone IS one
---  of them — but only for an implementation that derives `compare` FROM it, as
---  GHC does (`$ccompare` is built from the instance's own body: measured,
---  `case <= $fOrdInt a b of …`). Here `(<=)` is a DEFAULT that routes through
---  `compare`, so supplying `(<=)` alone leaves `compare` reaching for `(<=)` and
---  `(<=)` reaching back for `compare`: MEASURED as
---  ``recursive class method `<` for type `Array` ``.
---
---  `compare` is therefore the spelling that closes the loop in this
---  implementation, and it is the Report's first anchor. The comparison itself is
---  §14.6's: `assocs` compares the bounds first (they are the list's leading
---  INDICES) and then the elements, which is why the bounds are part of the
---  value's order.
+
 instance (Ix i, Ord e) => Ord (Array i e) where {
-    compare a b = compare (assocs a) (assocs b);
+    compare a b = compare (assocs a) (assocs b)
 };
-
---  `ixmap b f a`: reindex — the result is indexed by `Tuple2 i i`, and position
---  `ix` takes `a`'s element at `f ix`. TWO `Ix` instances are in play, one per
---  index type.
-ixmap b f a :: (Ix i, Ix j) => Tuple2 i i -> (i -> j) -> Array j e -> Array i e = arrayFromList b (map (\ ix -> a ! (f ix)) (range b));
-
---  --- Mutable arrays (ST) ---------------------------------------------------
---  The wrappers compute the flat offset with `Ix.index` on the handle's own
---  bounds (`getBounds`) and then call the corresponding `…Flat` effect.
-
---  GHC's signatures quantify `s` ONCE over the whole arrow
---  (`newArray :: Ix i => (i,i) -> e -> ST s (STArray s i e)`), so the region
---  variable of the argument and of the result is the SAME `s` — an implicit
---  signature variable here, not a nested `forall s.` (which would be a fresh
---  rigid `s` per position and is rejected under the general rank-N rules).
-newArray b e :: Ix i => Tuple2 i i -> e -> ST s (STArray s i e) = newArrayFlat b (rangeSize b) e;
-
---  Lenient, like `listArray`: a short list pads the tail with the shared lazy
---  hole; a long list is silently truncated to `rangeSize`.
-newListArray b es :: Ix i => Tuple2 i i -> [e] -> ST s (STArray s i e) = newArrayFromListFlat b (rangeSize b) es;
-
-readArray arr ix :: Ix i => STArray s i e -> i -> ST s e = getBounds arr >>= (\ b -> readArrayFlat arr (index b ix));
-
-writeArray arr ix v :: Ix i => STArray s i e -> i -> e -> ST s () = getBounds arr >>= (\ b -> writeArrayFlat arr (index b ix) v);
-
-modifyArray arr ix f :: Ix i => STArray s i e -> i -> (e -> e) -> ST s () = getBounds arr >>= (\ b -> modifyArrayFlat arr (index b ix) f);
 "#;
-
-/// The IMPLICIT import list: every `import` a rill module gets without writing
+/// The IMPLICIT import list/// The IMPLICIT import list: every `import` a rill module gets without writing
 /// one, in order. `primitives` comes first because the others may name what it
 /// introduces.
 ///
@@ -6615,7 +6491,6 @@ pub const BUILTIN_CTOR_KINDS: &[(&str, usize)] = &[
     // arity, beside the other language types — a table entry here would be a
     // SECOND registration of one name (§4.1.2: a declaration brings its own
     // kind) and measured as `Multiple declarations of Tuple2`.
-    ("Array", 2),       // i e
     ("FixedBuffer", 1), // elem
     // `Tape elem` is the second BUFFER type — an ordinary constructor
     // application whose physical storage is rill-core's heap-backed
@@ -7141,6 +7016,33 @@ impl TypeEnv {
                 span: crate::types::ty::Span::new(0, 0),
             });
         }
+        // `data Array i e = Array !i !i !Int (Array# e)` (GHC's array
+        // representation). The payload type `Array#` carries `#`, so the
+        // declaration is built in Rust beside the other compiler vocabulary.
+        compiler_defs.push(Decl::Data {
+            module: compiler_module,
+            name: "Array".to_string(),
+            tyvars: vec!["i".to_string(), "e".to_string()],
+            ctors: vec![crate::ast::Constructor {
+                name: "Array".to_string(),
+                fields: vec![
+                    (None, crate::ast::TypeExpr::TName("i".to_string()), true),
+                    (None, crate::ast::TypeExpr::TName("i".to_string()), true),
+                    (None, crate::ast::TypeExpr::TName("Int".to_string()), true),
+                    (
+                        None,
+                        crate::ast::TypeExpr::TApp(
+                            "Array#".to_string(),
+                            vec![crate::ast::TypeExpr::TName("e".to_string())],
+                        ),
+                        false,
+                    ),
+                ],
+                is_record: false,
+            }],
+            deriving: Vec::new(),
+            span: crate::types::ty::Span::new(0, 0),
+        });
         // The `RLC.base` module's own declarations carry their owner too. A
         // `Decl::Builtin` is assembled in Rust and has NO span, so this field is
         // the ONLY way to say which module wrote it.
@@ -7242,6 +7144,36 @@ impl TypeEnv {
         // name (measured: `Prelude` imported the empty one, so `ST` resolved to
         // nothing and every `do` in `ST` reported `cannot resolve method '>>='`).
         let mut internal_st_bodies = crate::types::compiler::st_family_instances();
+        // `data STArray s i e = STArray !i !i !Int (MutableArray# s e)` — the
+        // GHC representation, built in Rust because its payload names
+        // `MutableArray#` (a `#`-bearing hidden type).
+        internal_st_bodies.push(Decl::Data {
+            module: internal_st_module,
+            name: "STArray".to_string(),
+            tyvars: vec!["s".to_string(), "i".to_string(), "e".to_string()],
+            ctors: vec![crate::ast::Constructor {
+                name: "STArray".to_string(),
+                fields: vec![
+                    (None, crate::ast::TypeExpr::TName("i".to_string()), true),
+                    (None, crate::ast::TypeExpr::TName("i".to_string()), true),
+                    (None, crate::ast::TypeExpr::TName("Int".to_string()), true),
+                    (
+                        None,
+                        crate::ast::TypeExpr::TApp(
+                            "MutableArray#".to_string(),
+                            vec![
+                                crate::ast::TypeExpr::TName("s".to_string()),
+                                crate::ast::TypeExpr::TName("e".to_string()),
+                            ],
+                        ),
+                        false,
+                    ),
+                ],
+                is_record: false,
+            }],
+            deriving: Vec::new(),
+            span: Span::new(0, 0),
+        });
         for d in internal_st_bodies.iter_mut() {
             // ADOPT, not `set_module`: the difference is the PATTERNS.
             //
@@ -14875,106 +14807,113 @@ mod funcsig_tests {
 mod builtin_array_sig_tests {
     use super::*;
 
-    /// A module whose import chain reaches every compiler module — the reader a
-    /// name query needs (`TypeEnv::signature_of` resolves §5.5.2-style, so a
-    /// query from "no module" walks an empty chain).
     fn top_scope(env: &TypeEnv) -> ModuleId {
         env.module_named("RLC.lazy")
             .or_else(|| env.module_named("Prelude"))
             .expect("the compiler registry has a top prelude module")
     }
 
-    /// Navigate a builtin sig entry `forall i e. TFunc(args, ret)` down to its
-    /// argument list, panicking on any other shape.
-    fn tfunc_args(sig: &crate::ast::TypeExpr) -> &[crate::ast::TypeExpr] {
+    fn prim_sig(env: &TypeEnv, name: &str) -> Vec<crate::ast::TypeExpr> {
+        let from = top_scope(env);
+        let compiler = env
+            .module_named(crate::types::ty::COMPILER_MODULE)
+            .expect("RLC.base exists");
+        let decl = env
+            .value_decl(name, compiler)
+            .map(|(_, d)| d)
+            .unwrap_or_else(|| panic!("`{name}` must be a compiler declaration"));
+        let sig = decl
+            .sig()
+            .unwrap_or_else(|| panic!("`{name}` must carry a signature"));
+        // Read from the prelude scope too, the way a source signature is read.
+        assert!(
+            env.value_decl(name, from).is_some(),
+            "`{name}` is declared in the compiler module"
+        );
         match sig {
             crate::ast::TypeExpr::TForall(_, inner) => match inner.as_ref() {
-                crate::ast::TypeExpr::TFunc(args, _) => args.as_slice(),
-                other => panic!("expected a TFunc under the forall, got {other:?}"),
+                crate::ast::TypeExpr::TFunc(args, _) => args.clone(),
+                other => panic!("expected TFunc under forall for `{name}`, got {other:?}"),
             },
-            other => panic!("expected a TForall sig, got {other:?}"),
+            crate::ast::TypeExpr::TFunc(args, _) => args.clone(),
+            other => panic!("expected a function signature for `{name}`, got {other:?}"),
         }
     }
 
-    #[test]
-    fn array_construction_ops_register_index_typed_signatures() {
-        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
-        // Ask from a module with an IMPORT CHAIN: `signature` resolves a name
-        // the way §5.5.2 requires, so a query from "no module" walks nothing
-        // and finds nothing. `top_scope` is the chain's top, which reaches the
-        // module that declares these builtins.
-        let from = top_scope(&env);
-        for name in ["arrayFromAssocs", "arraySeed"] {
-            // The signature lives on the DECLARATION, which is a `Builtin`
-            // (`Compiler` assembles these in Rust — there is no written
-            // `foreign`/signature line). `value_decl` is the one name→body
-            // lookup, so it is what a reader uses here too.
-            let sig = match env.value_decl(name, from).map(|(_, d)| d) {
-                Some(crate::ast::Decl::Foreign { sig, .. }) => sig.clone(),
-                other => panic!("{name} must be a declared builtin, got {other:?}"),
-            };
-            let sig = &sig;
-            let args = tfunc_args(sig);
-            // `(bounds, size, init/assocs)`: the SIZE is a separate `Int`, as
-            // `Data.Array.Base` hands `unsafeArray` a `[(Int, e)]` plus the
-            // extent it computed in the language.
-            assert_eq!(args.len(), 3, "{name} takes (bounds, size, init/assocs)");
-            // Arg 0 is the bounds pair `Tuple2 i i`.
-            assert!(
-                matches!(&args[0], crate::ast::TypeExpr::TApp(n, inner)
-                    if n == "Tuple2" && inner.len() == 2),
-                "{name}: first argument must be the `Tuple2 i i` bounds"
-            );
-        }
-        // arrayFromAssocs's THIRD argument is the index-typed assoc list.
-        let sig = match env.value_decl("arrayFromAssocs", from).map(|(_, d)| d) {
-            Some(crate::ast::Decl::Foreign { sig, .. }) => sig.clone(),
-            other => panic!("arrayFromAssocs must be a declared builtin, got {other:?}"),
-        };
-        let sig = &sig;
-        let args = tfunc_args(sig);
-        assert!(
-            matches!(
-                &args[2],
-                crate::ast::TypeExpr::TApp(n, inner)
-                    if n.as_str() == crate::types::ty::LIST_TY && inner.len() == 1
-                        && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
-                            if p == "Tuple2" && el.len() == 2)
-            ),
-            "arrayFromAssocs: second argument must be `List (Tuple2 i e)`, got {:?}",
-            args[1]
-        );
+    fn is_ta(te: &crate::ast::TypeExpr, head: &str, arity: usize) -> bool {
+        matches!(te, crate::ast::TypeExpr::TApp(h, args) if h == head && args.len() == arity)
     }
 
     #[test]
-    fn array_update_accum_signatures_take_flat_offsets() {
-        // `arrayUpdate`/`arrayAccum` take FLAT `(Int offset, value)`
-        // associations: `Data.Array` computes each offset in the language with
-        // `checkedOffset` (`Ix.index`), and the interpreter resolves no index
-        // shape. An index-typed `List (Tuple2 i e)` signature contradicts the
-        // contract (and is rejected once `i` is a rigid signature variable).
-        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
+    fn hidden_array_primitives_declare_ghc_shapes() {
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
+        let new = prim_sig(&env, "__new_array");
+        assert_eq!(new.len(), 3);
+        assert!(matches!(&new[0], crate::ast::TypeExpr::TName(n) if n == "Int"));
+        assert!(matches!(&new[1], crate::ast::TypeExpr::TName(_)));
+        assert!(is_ta(&new[2], "State#", 1));
+
+        let read = prim_sig(&env, "__read_array");
+        assert_eq!(read.len(), 3);
+        assert!(is_ta(&read[0], "MutableArray#", 2));
+        assert!(matches!(&read[1], crate::ast::TypeExpr::TName(n) if n == "Int"));
+        assert!(is_ta(&read[2], "State#", 1));
+
+        let write = prim_sig(&env, "__write_array");
+        assert_eq!(write.len(), 4);
+        assert!(is_ta(&write[0], "MutableArray#", 2));
+        assert!(matches!(&write[1], crate::ast::TypeExpr::TName(n) if n == "Int"));
+        assert!(is_ta(&write[3], "State#", 1));
+
+        let index = prim_sig(&env, "__index_array");
+        assert_eq!(index.len(), 2);
+        assert!(is_ta(&index[0], "Array#", 1));
+        assert!(matches!(&index[1], crate::ast::TypeExpr::TName(n) if n == "Int"));
+
+        let freeze = prim_sig(&env, "__unsafe_freeze_array");
+        assert_eq!(freeze.len(), 2);
+        assert!(is_ta(&freeze[0], "MutableArray#", 2));
+        assert!(is_ta(&freeze[1], "State#", 1));
+
+        let thaw = prim_sig(&env, "__unsafe_thaw_array");
+        assert_eq!(thaw.len(), 2);
+        assert!(is_ta(&thaw[0], "Array#", 1));
+        assert!(is_ta(&thaw[1], "State#", 1));
+
+        let sizeof = prim_sig(&env, "__sizeof_array");
+        assert_eq!(sizeof.len(), 1);
+        assert!(is_ta(&sizeof[0], "Array#", 1));
+
+        let sizeof_mut = prim_sig(&env, "__sizeof_mutable_array");
+        assert_eq!(sizeof_mut.len(), 1);
+        assert!(is_ta(&sizeof_mut[0], "MutableArray#", 2));
+    }
+
+    #[test]
+    fn flat_array_primitives_are_not_declared() {
+        let env = TypeEnv::with_builtins_mode(crate::mode::Mode::Complete);
         let from = top_scope(&env);
-        for name in ["arrayUpdate", "arrayAccum"] {
-            let sig = match env.value_decl(name, from).map(|(_, d)| d) {
-                Some(crate::ast::Decl::Foreign { sig, .. }) => sig.clone(),
-                other => panic!("{name} must be a declared builtin, got {other:?}"),
-            };
-            let sig = &sig;
-            let args = tfunc_args(sig);
-            let assoc_idx = if name == "arrayUpdate" { 1 } else { 2 };
+        for name in [
+            "arrayFromList",
+            "arrayBounds",
+            "arrayElems",
+            "arrayIndexFlat",
+            "arrayUpdate",
+            "arrayAccum",
+            "arrayFromAssocs",
+            "arraySeed",
+            "arrayFromListChecked",
+            "newArrayFlat",
+            "newArrayFromListFlat",
+            "readArrayFlat",
+            "writeArrayFlat",
+            "modifyArrayFlat",
+            "getBounds",
+            "getElems",
+        ] {
             assert!(
-                matches!(
-                    &args[assoc_idx],
-                    crate::ast::TypeExpr::TApp(n, inner)
-                        if n.as_str() == crate::types::ty::LIST_TY && inner.len() == 1
-                            && matches!(&inner[0], crate::ast::TypeExpr::TApp(p, el)
-                                if p == "Tuple2" && el.len() == 2
-                                    && matches!(&el[0], crate::ast::TypeExpr::TName(t)
-                                        if t == "Int"))
-                ),
-                "{name}: association list must be flat `List (Tuple2 Int e)`, got {:?}",
-                args[assoc_idx]
+                env.value_decl(name, from).is_none(),
+                "flat array primitive `{name}` must not be declared"
             );
         }
     }
@@ -15337,7 +15276,7 @@ mod eq_ord_tests {
         let mut env = TypeEnv::with_builtins_mode(crate::mode::Mode::default());
         let main = top_scope(&env);
         env.derive_eq_ord();
-        for handle in ["World", "STRef", "STArray", "InputStream", "OutputStream"] {
+        for handle in ["World", "STRef", "InputStream", "OutputStream"] {
             assert!(
                 env.is_handle(handle, main),
                 "`{handle}` must be a HANDLE declaration for this test to mean anything"
@@ -15351,6 +15290,14 @@ mod eq_ord_tests {
                 "`{handle}` is a handle: no derived Ord"
             );
         }
+        // `STArray` is now an ordinary GHC-shape data declaration over the
+        // hidden unlifted `MutableArray#`, with no derived instances.
+        assert!(
+            matches!(env.data_of("STArray", main), Some(DataInfo::Data(_))),
+            "STArray is a declared GHC-shape data type"
+        );
+        assert!(env.instance_of("Eq", "STArray", main).is_none());
+        assert!(env.instance_of("Ord", "STArray", main).is_none());
         // Control: a RECORD and a SUM still derive, so the exclusion is about
         // the declaration's shape and not about dropping data types wholesale.
         let catalog = env.module_named("Rill").expect("the catalog");

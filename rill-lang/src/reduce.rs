@@ -1186,6 +1186,38 @@ fn reduce_decl(
     result
 }
 
+/// Whether a declaration's signature has a higher-rank (nested `forall`)
+/// parameter. Such a function is instantiated from the CALL SITE's types;
+/// inlining its body in Complete mode would lose that call-site instantiation
+/// and leave the result type generic, so it stays a call for lowering.
+fn sig_has_nested_forall(decl: &Decl) -> bool {
+    fn contains_forall(te: &crate::ast::TypeExpr) -> bool {
+        match te {
+            crate::ast::TypeExpr::TForall(_, _) => true,
+            crate::ast::TypeExpr::TConstrained(_, inner) => contains_forall(inner),
+            crate::ast::TypeExpr::TFunc(args, ret) => {
+                args.iter().any(contains_forall) || contains_forall(ret)
+            }
+            crate::ast::TypeExpr::TApp(_, args) => args.iter().any(contains_forall),
+            _ => false,
+        }
+    }
+    let Some(sig) = decl.sig() else {
+        return false;
+    };
+    fn after_root(te: &crate::ast::TypeExpr) -> &crate::ast::TypeExpr {
+        match te {
+            crate::ast::TypeExpr::TForall(_, inner)
+            | crate::ast::TypeExpr::TConstrained(_, inner) => after_root(inner),
+            other => other,
+        }
+    }
+    match after_root(sig) {
+        crate::ast::TypeExpr::TFunc(args, _) => args.iter().any(contains_forall),
+        _ => false,
+    }
+}
+
 fn reduce_expr(
     e: &Expr,
     resolve: Resolve<'_>,
@@ -1314,12 +1346,15 @@ fn reduce_expr(
                         decl.is_some_and(|d| !d.is_type_declaration() && !is_inlinable(&d));
                     let bang_param = decl.is_some_and(has_bang_param);
                     let needs_type = decl.is_some_and(needs_caller_type);
+                    let rank_n =
+                        decl.is_some_and(sig_has_nested_forall) && decl_name != Some("runST");
                     if param != "_"
                         && !recursive
                         && !self_recursive
                         && !too_big
                         && !bang_param
                         && !needs_type
+                        && !rank_n
                     {
                         let mut subst = HashMap::new();
                         subst.insert(param.to_string(), reduced_args[0].clone());

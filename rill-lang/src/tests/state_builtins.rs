@@ -46,9 +46,11 @@ fn state_builtin_signatures_use_state_hash() {
         "__new_st_ref",
         "__read_st_ref",
         "__write_st_ref",
-        "__new_array_flat",
-        "__read_array_flat",
-        "__write_array_flat",
+        "__new_array",
+        "__read_array",
+        "__write_array",
+        "__unsafe_freeze_array",
+        "__unsafe_thaw_array",
         "__new_st_buffer",
         "__buffer_fill_in_place",
         "__new_tvar",
@@ -70,12 +72,21 @@ fn state_builtin_signatures_use_state_hash() {
         );
     }
 
+    for sym in ["__index_array", "__sizeof_array", "__sizeof_mutable_array"] {
+        let (_, decl) = env
+            .value_decl(sym, compiler)
+            .unwrap_or_else(|| panic!("`{sym}` must be a compiler declaration"));
+        assert!(
+            decl.sig().is_some(),
+            "`{sym}` must carry a declared signature"
+        );
+    }
+
     // The public surface is ordinary library code, not a second signature
     // store: each wrapper is a text declaration with a signature.
     let prelude = env.module_named("Prelude").expect("Prelude exists");
     for name in [
         "runST",
-        "runSTArray",
         "newSTRef",
         "readSTRef",
         "writeSTRef",
@@ -91,6 +102,37 @@ fn state_builtin_signatures_use_state_hash() {
         let (_, decl) = env
             .value_decl(name, prelude)
             .unwrap_or_else(|| panic!("`{name}` must be a Prelude declaration"));
+        assert!(
+            matches!(decl, crate::ast::Decl::Eval { .. }),
+            "`{name}` must be an ordinary source definition"
+        );
+        assert!(
+            decl.sig().is_some(),
+            "`{name}` must carry its signature on the declaration"
+        );
+    }
+    let data_array = env.module_named("Data.Array").expect("Data.Array exists");
+    for name in [
+        "array",
+        "listArray",
+        "bounds",
+        "elems",
+        "assocs",
+        "indices",
+        "accumArray",
+        "ixmap",
+        "update",
+        "accum",
+        "newArray",
+        "newListArray",
+        "readArray",
+        "writeArray",
+        "modifyArray",
+        "runSTArray",
+    ] {
+        let (_, decl) = env
+            .value_decl(name, data_array)
+            .unwrap_or_else(|| panic!("`{name}` must be a Data.Array declaration"));
         assert!(
             matches!(decl, crate::ast::Decl::Eval { .. }),
             "`{name}` must be an ordinary source definition"
@@ -247,8 +289,8 @@ fn stg_state_operations_use_frames_no_callbacks() {
     assert_eq!(double_payload(&m), Some(1.0));
 
     let mut runner = TestRunner::<f32, 256>::from_source(
-        "",
-        "runST (do { a <- newArrayFlat ((0, 1)) 2 0.0; writeArrayFlat a 1 5.0; readArrayFlat a 1 })",
+        "import Data.Array\n",
+        "runST (do { a <- newArray ((0 :: Int, 1 :: Int)) 0.0; writeArray a 1 5.0; readArray a 1 })",
         Mode::Complete,
         WorldConfig::default(),
     )

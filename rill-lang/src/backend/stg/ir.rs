@@ -362,18 +362,6 @@ pub(crate) enum Prim {
     DivBuffer,
     /// `/` on `Double`.
     DivDouble,
-    /// Build an immutable array from bounds and elements.
-    ArrayFromList,
-    /// Read an array's stored bounds.
-    ArrayBounds,
-    /// Read an array's flat elements as a list.
-    ArrayElems,
-    /// Read an element at a flat offset.
-    ArrayIndexFlat,
-    /// Update an array at flat offsets.
-    ArrayUpdate,
-    /// Accumulate into an array at flat offsets.
-    ArrayAccum,
     /// Build an array from a buffer.
     ArrayFromBuffer,
     /// Build a buffer from an array.
@@ -384,12 +372,6 @@ pub(crate) enum Prim {
     BufferFromDouble,
     /// Inclusive `Int` range of a bounds pair.
     ListRange,
-    /// Lenient `arrayFromList` with a range-size check.
-    ArrayFromListChecked,
-    /// Build an array from index-typed associations.
-    ArrayFromAssocs,
-    /// Build an array with every position seeded.
-    ArraySeed,
     /// Greatest common divisor of two `Integer`s.
     Gcd,
     /// `Data.Ratio`'s smart constructor `(%)`.
@@ -405,20 +387,6 @@ pub(crate) enum Prim {
     WriteStRef,
     /// Modify an STRef cell with a closure.
     ModifyStRef,
-    /// Allocate an STArray cell.
-    NewArrayFlat,
-    /// Read an STArray element.
-    ReadArrayFlat,
-    /// Write an STArray element.
-    WriteArrayFlat,
-    /// Modify an STArray element with a closure.
-    ModifyArrayFlat,
-    /// Read an STArray cell's bounds.
-    GetArrayBounds,
-    /// Read an STArray cell's elements.
-    GetArrayElems,
-    /// Allocate an STArray cell seeded from a list.
-    NewArrayFromListFlat,
     /// `runSTArray`: run ST and freeze the STArray result.
     RunSTArray,
     /// Allocate an STBuffer cell.
@@ -555,20 +523,11 @@ impl Prim {
             B::MulBuffer => Prim::MulBuffer,
             B::DivBuffer => Prim::DivBuffer,
             B::DivDouble => Prim::DivDouble,
-            B::ArrayFromList => Prim::ArrayFromList,
-            B::ArrayBounds => Prim::ArrayBounds,
-            B::ArrayElems => Prim::ArrayElems,
-            B::ArrayIndexFlat => Prim::ArrayIndexFlat,
-            B::ArrayUpdate => Prim::ArrayUpdate,
-            B::ArrayAccum => Prim::ArrayAccum,
             B::ArrayFromBuffer => Prim::ArrayFromBuffer,
             B::BufferFromArray => Prim::BufferFromArray,
             B::BufferCompare => Prim::BufferCompare,
             B::BufferFromDouble => Prim::BufferFromDouble,
             B::ListRange => Prim::ListRange,
-            B::ArrayFromListChecked => Prim::ArrayFromListChecked,
-            B::ArrayFromAssocs => Prim::ArrayFromAssocs,
-            B::ArraySeed => Prim::ArraySeed,
             B::Gcd => Prim::Gcd,
             B::RatioPercent => Prim::RatioPercent,
         }
@@ -583,13 +542,6 @@ impl Prim {
             E::ReadStRef => Prim::ReadStRef,
             E::WriteStRef => Prim::WriteStRef,
             E::ModifyStRef => Prim::ModifyStRef,
-            E::NewArrayFlat => Prim::NewArrayFlat,
-            E::ReadArrayFlat => Prim::ReadArrayFlat,
-            E::WriteArrayFlat => Prim::WriteArrayFlat,
-            E::ModifyArrayFlat => Prim::ModifyArrayFlat,
-            E::GetArrayBounds => Prim::GetArrayBounds,
-            E::GetArrayElems => Prim::GetArrayElems,
-            E::NewArrayFromListFlat => Prim::NewArrayFromListFlat,
             E::RunSTArray => Prim::RunSTArray,
             E::NewBuffer => Prim::NewBuffer,
             E::BufferFill => Prim::BufferFillEffect,
@@ -684,20 +636,11 @@ impl Prim {
             Prim::MulBuffer => "__mul_buffer".into(),
             Prim::DivBuffer => "__div_buffer".into(),
             Prim::DivDouble => "__div_double".into(),
-            Prim::ArrayFromList => "arrayFromList".into(),
-            Prim::ArrayBounds => "arrayBounds".into(),
-            Prim::ArrayElems => "arrayElems".into(),
-            Prim::ArrayIndexFlat => "arrayIndexFlat".into(),
-            Prim::ArrayUpdate => "arrayUpdate".into(),
-            Prim::ArrayAccum => "arrayAccum".into(),
             Prim::ArrayFromBuffer => "arrayFromBuffer".into(),
             Prim::BufferFromArray => "bufferFromArray".into(),
             Prim::BufferCompare => "bufferCompare".into(),
             Prim::BufferFromDouble => "bufferFromDouble".into(),
             Prim::ListRange => "listRange".into(),
-            Prim::ArrayFromListChecked => "arrayFromListChecked".into(),
-            Prim::ArrayFromAssocs => "arrayFromAssocs".into(),
-            Prim::ArraySeed => "arraySeed".into(),
             Prim::Gcd => "__gcd".into(),
             Prim::RatioPercent => "__ratio_percent".into(),
             Prim::RunST => "runST".into(),
@@ -705,13 +648,6 @@ impl Prim {
             Prim::ReadStRef => "readSTRef".into(),
             Prim::WriteStRef => "writeSTRef".into(),
             Prim::ModifyStRef => "modifySTRef".into(),
-            Prim::NewArrayFlat => "newArrayFlat".into(),
-            Prim::ReadArrayFlat => "readArrayFlat".into(),
-            Prim::WriteArrayFlat => "writeArrayFlat".into(),
-            Prim::ModifyArrayFlat => "modifyArrayFlat".into(),
-            Prim::GetArrayBounds => "getBounds".into(),
-            Prim::GetArrayElems => "getElems".into(),
-            Prim::NewArrayFromListFlat => "newArrayFromListFlat".into(),
             Prim::RunSTArray => "runSTArray".into(),
             Prim::NewBuffer => "newBuffer".into(),
             Prim::BufferFillEffect => "bufferFillInPlace".into(),
@@ -758,8 +694,6 @@ impl Prim {
             Prim::Length
             | Prim::Head
             | Prim::Tail
-            | Prim::ArrayBounds
-            | Prim::ArrayElems
             | Prim::ListRange
             | Prim::ArrayFromBuffer
             | Prim::BufferFromArray
@@ -801,11 +735,8 @@ impl Prim {
             | Prim::ConcatMap
             | Prim::AppendList
             | Prim::ConcatString
-            | Prim::ArrayFromList
-            | Prim::ArrayIndexFlat
             | Prim::Gcd
             | Prim::RatioPercent
-            | Prim::ArrayUpdate
             | Prim::AddInt
             | Prim::AddInteger
             | Prim::AddDouble
@@ -840,10 +771,6 @@ impl Prim {
             | Prim::Compare(_)
             | Prim::BufferBin(_)
             | Prim::BufferScan => 2,
-            Prim::ArrayFromListChecked
-            | Prim::ArrayAccum
-            | Prim::ArraySeed
-            | Prim::ArrayFromAssocs => 3,
             // `runST`/`runSTArray` take the ST computation directly (the region
             // token is supplied by the primitive itself); other effect
             // primitives take their source operands AND the threading token as
@@ -855,8 +782,6 @@ impl Prim {
             | Prim::NewTVar
             | Prim::ReadTVar
             | Prim::Atomically
-            | Prim::GetArrayBounds
-            | Prim::GetArrayElems
             | Prim::StreamMakeInput
             | Prim::StreamMakeOutput
             | Prim::StreamToList
@@ -871,13 +796,8 @@ impl Prim {
             | Prim::OrElse
             | Prim::StreamWrite
             | Prim::StreamConnect
-            | Prim::ReadArrayFlat
             | Prim::BufferFillEffect => 3,
-            Prim::NewArrayFlat
-            | Prim::NewArrayFromListFlat
-            | Prim::WriteArrayFlat
-            | Prim::ModifyArrayFlat
-            | Prim::NewBuffer => 4,
+            Prim::NewBuffer => 4,
         }
     }
 }

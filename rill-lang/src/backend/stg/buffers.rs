@@ -344,35 +344,71 @@ fn array_from_buffer<T: Transcendental, const BUF: usize>(
             }
         }
     }
-    let bounds = match alloc_int_pair(vm, 0, n as i64 - 1) {
-        Ok(b) => b,
-        Err(f) => {
-            for e in elems {
-                vm.heap.arena.drop_ref(e);
-            }
-            return PrimResult::Fault(f);
-        }
+    let hash = match alloc(vm, Value::ArrayHash { elems }) {
+        Ok(r) => r,
+        Err(f) => return PrimResult::Fault(f),
     };
-    match alloc(vm, Value::Array { bounds, elems }) {
+    let mut fields = Vec::with_capacity(4);
+    for v in [0i64, n as i64 - 1, n as i64] {
+        match prim::alloc_int(vm, v) {
+            Ok(r) => fields.push(r),
+            Err(f) => {
+                for r in fields {
+                    vm.heap.arena.drop_ref(r);
+                }
+                vm.heap.arena.drop_ref(hash);
+                return PrimResult::Fault(f);
+            }
+        }
+    }
+    fields.push(hash);
+    match alloc(vm, Value::Sum(0, fields)) {
         Ok(r) => PrimResult::Value(r),
         Err(f) => PrimResult::Fault(f),
     }
 }
 
-fn alloc_int_pair<T: Transcendental, const BUF: usize>(
+fn buffer_from_array<T: Transcendental, const BUF: usize>(
     vm: &mut Vm<T, BUF>,
-    lo: i64,
-    hi: i64,
-) -> Result<ArenaRef, Fault> {
-    let lo_ref = prim::alloc_int(vm, lo)?;
-    let hi_ref = match prim::alloc_int(vm, hi) {
-        Ok(r) => r,
-        Err(f) => {
-            vm.heap.arena.drop_ref(lo_ref);
-            return Err(f);
-        }
+    args: &[ArenaRef],
+) -> PrimResult {
+    let Some(&ar) = args.first() else {
+        return fault("bufferFromArray: operand is not an array");
     };
-    alloc(vm, Value::Sum(0, vec![lo_ref, hi_ref]))
+    let hash_ref = match vm.heap.arena.get(ar) {
+        Some(Value::Sum(0, fields)) if fields.len() == 4 => fields[3],
+        _ => return fault("bufferFromArray: operand is not an array"),
+    };
+    let elems = match vm.heap.arena.get(hash_ref) {
+        Some(Value::ArrayHash { elems }) => elems.clone(),
+        _ => return fault("bufferFromArray: operand is not an array"),
+    };
+    if elems.len() > BUF {
+        return fault("bufferFromArray: array exceeds the buffer capacity");
+    }
+    let mut scratch = [T::ZERO; BUF];
+    for (i, &r) in elems.iter().enumerate() {
+        match prim::un_double(&vm.heap.arena, r) {
+            Some(f) => scratch[i] = T::from_f64(f),
+            None => return fault("bufferFromArray: array element is not a Double"),
+        }
+    }
+    let mut out = match take_page(vm) {
+        Ok(p) => p,
+        Err(f) => return PrimResult::Fault(f),
+    };
+    let n = vm.heap.block_len.min(BUF).min(out.len());
+    out.with_data_mut(|b| {
+        let copy = elems.len().min(n);
+        b[..copy].copy_from_slice(&scratch[..copy]);
+        if copy < n {
+            b[copy..n].fill(T::ZERO);
+        }
+    });
+    match alloc(vm, Value::Buffer(out)) {
+        Ok(r) => PrimResult::Value(r),
+        Err(f) => PrimResult::Fault(f),
+    }
 }
 
 /// Run one buffer-family symbol. Returns `None` for symbols outside this family.
@@ -421,6 +457,7 @@ pub(crate) fn run_symbol<T: Transcendental, const BUF: usize>(
         }
         "bufferCompare" => buffer_compare(vm, args),
         "arrayFromBuffer" => array_from_buffer(vm, args),
+        "bufferFromArray" => buffer_from_array(vm, args),
         _ => return None,
     })
 }

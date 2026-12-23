@@ -447,7 +447,7 @@ fn runst_esc_param_accepted() {
 
 #[test]
 fn runst_array_non_starray_rejected_general() {
-    let msg = eval_err_msg("probe = runSTArray (do { return 1.0 });");
+    let msg = eval_err_msg("import Data.Array\nprobe = runSTArray (do { return 1.0 });");
     assert!(
         msg.contains("STArray") && (msg.contains("cannot unify") || msg.contains("no instance")),
         "expected an ordinary mismatch naming STArray, got: {msg}"

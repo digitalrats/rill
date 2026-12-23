@@ -131,10 +131,22 @@ fn only_the_returned_result_crosses_the_region_boundary() {
                 Some(Value::Sum(_, fs)) | Some(Value::Set { elems: fs }) => {
                     stack.extend(fs.iter().copied());
                 }
-                Some(Value::Sum(_, ps)) => stack.extend(ps.iter().copied()),
                 Some(Value::Array { bounds, elems }) => {
                     stack.push(*bounds);
                     stack.extend(elems.iter().copied());
+                }
+                Some(Value::ArrayHash { elems }) | Some(Value::MutableArrayHash { elems, .. }) => {
+                    stack.extend(elems.iter().copied());
+                }
+                Some(Value::UnboxedTuple1(a)) => stack.push(*a),
+                Some(Value::UnboxedTuple2(a, b)) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Some(Value::UnboxedTuple3(a, b, c)) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                    stack.push(*c);
                 }
                 Some(Value::Cons(h, t)) => {
                     stack.push(*h);

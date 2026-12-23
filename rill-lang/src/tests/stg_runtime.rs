@@ -152,7 +152,11 @@ fn stg_buffer_builtins_via_registry() {
     let v = r.eval("entry").expect("eval arrayFromBuffer");
     let m = r.materialize(v).expect("materialize");
     match m {
-        MaterializedValue::Array { elems, .. } => {
+        MaterializedValue::Sum(0, fields) if fields.len() == 4 => {
+            let elems = match fields.get(3) {
+                Some(MaterializedValue::ArrayHash(elems)) => elems,
+                other => panic!("expected ArrayHash payload, got {other:?}"),
+            };
             assert_eq!(elems.len(), 256, "one array element per block sample");
             assert!(
                 elems.iter().all(|e| matches!(
@@ -164,7 +168,7 @@ fn stg_buffer_builtins_via_registry() {
                 "every array element is the lifted sample 2.0"
             );
         }
-        other => panic!("expected Array, got {other:?}"),
+        other => panic!("expected GHC-shape Array constructor, got {other:?}"),
     }
 }
 
